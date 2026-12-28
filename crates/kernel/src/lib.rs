@@ -5253,11 +5253,24 @@ impl Kernel {
         server_handle: u32,
         object_id: u32,
     ) -> Result<(), KernelError> {
+        self.release_domain_object_for_process(
+            self.current_process_id,
+            server_handle,
+            object_id,
+        )
+    }
+
+    fn release_domain_object_for_process(
+        &mut self,
+        server_process_id: ProcessId,
+        server_handle: u32,
+        object_id: u32,
+    ) -> Result<(), KernelError> {
         let index = self
             .sessions
             .iter()
             .position(|session| {
-                session.server_process_id == self.current_process_id
+                session.server_process_id == server_process_id
                     && session.server_handle == server_handle
                     && session.server_open
             })
@@ -5283,6 +5296,20 @@ impl Kernel {
         }
         Ok(())
     }
+
+    fn encode_cmif_domain_release_reply() -> Result<Vec<u8>, KernelError> {
+        let mut message = Vec::new();
+        message
+            .try_reserve_exact(ipc::HIPC_MESSAGE_BUFFER_SIZE)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        message.resize(ipc::HIPC_MESSAGE_BUFFER_SIZE, 0);
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&8_u32.to_le_bytes());
+        message[16..32].copy_from_slice(&ipc::encode_cmif_domain_reply_header(0));
+        message[32..48].copy_from_slice(&ipc::encode_cmif_reply_header(1, RESULT_SUCCESS, 0));
+        Ok(message)
+    }
+
 
     /// Returns whether an object ID is live in a session owned by the caller.
     pub fn domain_object_exists(&self, server_handle: u32, object_id: u32) -> bool {
