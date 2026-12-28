@@ -3199,6 +3199,7 @@ mod tests {
         let mut memory = GuestMemory::try_new(0x20_000)?;
         let source = 0x1000;
         let destination = 0x8000;
+        memory.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0x1234_5678)?;
         let mut cpu = Aarch64Cpu::new(0);
 
