@@ -414,7 +414,10 @@ impl MemoryPoolAccountant {
                 applet_bytes: 0,
                 system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES,
             },
-            borrowed: MemoryPoolBorrowUsage::default(),
+            borrowed: MemoryPoolBorrowUsage {
+                applet_bytes: 0,
+                system_bytes: 0,
+            },
         }
     }
 
@@ -5669,7 +5672,7 @@ mod temporary_pool_borrow_tests {
         ));
 
         kernel.release_process_memory(id, ProcessMemoryClass::Gpu, 6 * 1024 * 1024)?;
-        kernel.release_temporary_memory_borrow(borrow)?;
+        kernel.release_temporary_memory_borrow(&borrow)?;
         assert_eq!(
             kernel.effective_memory_pool_limit(MemoryPoolKind::Applet),
             limits.applet_bytes
@@ -5693,14 +5696,14 @@ mod temporary_pool_borrow_tests {
             kernel.borrow_temporary_memory_from_application(MemoryPoolKind::System, 1024 * 1024)?;
         kernel.reserve_process_system_resources(id, 33 * 1024 * 1024)?;
         assert!(matches!(
-            kernel.release_temporary_memory_borrow(borrow),
+            kernel.release_temporary_memory_borrow(&borrow),
             Err(KernelError::TemporaryMemoryBorrowInUse {
                 pool: MemoryPoolKind::System,
                 ..
             })
         ));
         kernel.release_process_system_resources(id, 1024 * 1024)?;
-        kernel.release_temporary_memory_borrow(borrow)?;
+        kernel.release_temporary_memory_borrow(&borrow)?;
         assert_eq!(
             kernel.effective_memory_pool_limit(MemoryPoolKind::System),
             DEFAULT_SYSTEM_POOL_BYTES
