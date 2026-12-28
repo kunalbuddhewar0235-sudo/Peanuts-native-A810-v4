@@ -49,6 +49,10 @@ pub const MEMORY_STATE_STACK: u32 = 0x005C_3C0B;
 pub const MEMORY_STATE_TRANSFER_ISOLATED: u32 = 0x015C_3C0D;
 /// Transfer-memory mapping for non-zero owner permissions.
 pub const MEMORY_STATE_SHARED_TRANSFERRED: u32 = 0x005C_38_0E;
+/// State flag permitting SetMemoryPermission.
+pub const MEMORY_STATE_FLAG_CAN_REPROTECT: u32 = 1 << 8;
+/// State flag permitting SetMemoryAttribute.
+pub const MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
 
 /// A half-open guest virtual-address range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1303,6 +1307,7 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
+                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -1490,6 +1495,7 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
+                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -1771,6 +1777,30 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Applies R/W/X permissions while enforcing Horizon's CanReprotect state flag.
+    pub fn set_permissions_horizon(
+        &mut self,
+        address: u64,
+        length: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_REPROTECT,
+                    actual: self.page_memory_state[page],
+                });
+            }
+        }
+        self.set_permissions(address, length, permissions)
+    }
+
     /// Applies R/W/X permissions to a page-aligned range.
     pub fn set_permissions(
         &mut self,
@@ -1783,6 +1813,13 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
         for page in first_page..first_page + page_count {
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: (page as u64) * PAGE_SIZE as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE,
+                    actual: self.page_memory_state[page],
+                });
+            }
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
