@@ -3717,20 +3717,20 @@ impl Kernel {
         }
 
         for (descriptor, destination, _, bytes) in &planned {
-            if !bytes.is_empty() {
-                if let Err(error) = server_memory.write(*destination, bytes) {
-                    for (rollback_descriptor, rollback_address, original, _) in planned.iter() {
-                        if !original.is_empty() {
-                            let _ = server_memory.write(*rollback_address, original);
-                        }
-                        let _ = ipc::rewrite_pointer_descriptor_address(
-                            &mut request.message,
-                            rollback_descriptor,
-                            rollback_descriptor.address,
-                        );
+            if !bytes.is_empty()
+                && let Err(error) = server_memory.write(*destination, bytes)
+            {
+                for (rollback_descriptor, rollback_address, original, _) in planned.iter() {
+                    if !original.is_empty() {
+                        let _ = server_memory.write(*rollback_address, original);
                     }
-                    return Err(error.into());
+                    let _ = ipc::rewrite_pointer_descriptor_address(
+                        &mut request.message,
+                        rollback_descriptor,
+                        rollback_descriptor.address,
+                    );
                 }
+                return Err(error.into());
             }
             ipc::rewrite_pointer_descriptor_address(
                 &mut request.message,
