@@ -657,10 +657,14 @@ impl Kernel {
             });
         }
         if affinity_mask == 0 || affinity_mask & !VALID_CORE_AFFINITY_MASK != 0 {
-            return Err(KernelError::InvalidAffinityMask { mask: affinity_mask });
+            return Err(KernelError::InvalidAffinityMask {
+                mask: affinity_mask,
+            });
         }
         if preferred_core >= 0 && affinity_mask & (1_u64 << preferred_core) == 0 {
-            return Err(KernelError::InvalidAffinityMask { mask: affinity_mask });
+            return Err(KernelError::InvalidAffinityMask {
+                mask: affinity_mask,
+            });
         }
         self.set_thread_affinity(handle, affinity_mask)
     }
@@ -717,7 +721,9 @@ impl Kernel {
         if raw == 0 {
             return Err(KernelError::HandleSpaceExhausted);
         }
-        self.next_handle = raw.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
+        self.next_handle = raw
+            .checked_add(1)
+            .ok_or(KernelError::HandleSpaceExhausted)?;
         let handle = EventHandle(raw);
         self.events.insert(handle, KernelEvent::new(mode));
         Ok(handle)
@@ -725,9 +731,12 @@ impl Kernel {
 
     /// Signals an event and wakes its eligible synchronization waiters.
     pub fn signal_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
-        let waking = self.events
+        let waking = self
+            .events
             .get_mut(&handle)
-            .ok_or(KernelError::InvalidEventHandle { handle: handle.raw() })?
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?
             .signal()?;
         for thread in waking {
             self.complete_wait_for_signal(thread, handle.raw())?;
@@ -739,7 +748,9 @@ impl Kernel {
     pub fn clear_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
         self.events
             .get_mut(&handle)
-            .ok_or(KernelError::InvalidEventHandle { handle: handle.raw() })?
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?
             .clear();
         Ok(())
     }
@@ -775,30 +786,35 @@ impl Kernel {
         }
     }
 
-    fn query_memory(
-        &self,
-        address: u64,
-        memory: &GuestMemory,
-    ) -> Result<[u8; 0x28], MemoryError> {
+    fn query_memory(&self, address: u64, memory: &GuestMemory) -> Result<[u8; 0x28], MemoryError> {
         let region = memory.query_region(address)?;
         let heap_end = self.heap_base.saturating_add(self.heap_size);
-        let (base, size, memory_type) = if self.heap_size != 0
-            && address >= self.heap_base
-            && address < heap_end
-        {
-            (
-                region.base_address.max(self.heap_base),
-                region.size.min(heap_end.saturating_sub(region.base_address.max(self.heap_base))),
-                0x037E_BD05_u32,
-            )
-        } else {
-            let (base, end) = if address < self.heap_base {
-                (region.base_address, region.base_address.saturating_add(region.size).min(self.heap_base))
+        let (base, size, memory_type) =
+            if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
+                (
+                    region.base_address.max(self.heap_base),
+                    region
+                        .size
+                        .min(heap_end.saturating_sub(region.base_address.max(self.heap_base))),
+                    0x037E_BD05_u32,
+                )
             } else {
-                (region.base_address.max(heap_end), region.base_address.saturating_add(region.size))
+                let (base, end) = if address < self.heap_base {
+                    (
+                        region.base_address,
+                        region
+                            .base_address
+                            .saturating_add(region.size)
+                            .min(self.heap_base),
+                    )
+                } else {
+                    (
+                        region.base_address.max(heap_end),
+                        region.base_address.saturating_add(region.size),
+                    )
+                };
+                (base, end.saturating_sub(base), 0)
             };
-            (base, end.saturating_sub(base), 0)
-        };
 
         let mut bytes = [0_u8; 0x28];
         bytes[0..8].copy_from_slice(&base.to_le_bytes());
@@ -816,7 +832,8 @@ impl Kernel {
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
         if let Some(handle) = self.current_thread {
-            if let Some((result, index)) = self.threads
+            if let Some((result, index)) = self
+                .threads
                 .get_mut(&handle)
                 .and_then(|thread| thread.pending_svc_result.take())
             {
@@ -874,8 +891,8 @@ impl Kernel {
             }
             SVC_SET_MEMORY_PERMISSION => {
                 let address = cpu.register(0).unwrap_or_default();
-                let length = usize::try_from(cpu.register(1).unwrap_or_default())
-                    .unwrap_or(usize::MAX);
+                let length =
+                    usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(2).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
@@ -883,7 +900,8 @@ impl Kernel {
                 let result = match MemoryPermissions::from_bits(raw_permissions as u8)
                     .filter(|_| raw_permissions <= 7)
                 {
-                    Some(permissions) => memory.set_permissions(address, length, permissions)
+                    Some(permissions) => memory
+                        .set_permissions(address, length, permissions)
                         .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS),
                     None => 0xD801,
                 };
@@ -892,14 +910,15 @@ impl Kernel {
             }
             SVC_SET_MEMORY_ATTRIBUTE => {
                 let address = cpu.register(0).unwrap_or_default();
-                let length = usize::try_from(cpu.register(1).unwrap_or_default())
-                    .unwrap_or(usize::MAX);
+                let length =
+                    usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
                 let mask = cpu.register(2).unwrap_or_default() as u32;
                 let value = cpu.register(3).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                let result = memory.set_attributes(address, length, mask, value)
+                let result = memory
+                    .set_attributes(address, length, mask, value)
                     .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS);
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
@@ -1149,30 +1168,26 @@ impl Kernel {
             .get(&waiter)
             .and_then(|thread| thread.pending_wait.as_ref())
             .and_then(|pending| {
-                pending
-                    .handles
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, raw)| {
-                        if *raw == signaled_handle {
-                            return Some((index, *raw));
-                        }
-                        if self
-                            .events
-                            .get(&EventHandle(*raw))
-                            .is_some_and(KernelEvent::is_signaled)
-                        {
-                            return Some((index, *raw));
-                        }
-                        if self
-                            .threads
-                            .get(&ThreadHandle(*raw))
-                            .is_some_and(|thread| thread.state == ThreadState::Terminated)
-                        {
-                            return Some((index, *raw));
-                        }
-                        None
-                    })
+                pending.handles.iter().enumerate().find_map(|(index, raw)| {
+                    if *raw == signaled_handle {
+                        return Some((index, *raw));
+                    }
+                    if self
+                        .events
+                        .get(&EventHandle(*raw))
+                        .is_some_and(KernelEvent::is_signaled)
+                    {
+                        return Some((index, *raw));
+                    }
+                    if self
+                        .threads
+                        .get(&ThreadHandle(*raw))
+                        .is_some_and(|thread| thread.state == ThreadState::Terminated)
+                    {
+                        return Some((index, *raw));
+                    }
+                    None
+                })
             });
 
         let Some((index, ready_handle)) = ready else {
@@ -1204,9 +1219,10 @@ impl Kernel {
             .threads
             .values()
             .filter(|thread| {
-                thread.pending_wait.as_ref().is_some_and(|pending| {
-                    pending.handles.iter().any(|handle| *handle == raw)
-                })
+                thread
+                    .pending_wait
+                    .as_ref()
+                    .is_some_and(|pending| pending.handles.iter().any(|handle| *handle == raw))
             })
             .map(KernelThread::handle)
             .collect();
@@ -1537,7 +1553,6 @@ mod tests {
         ));
     }
 
-
     #[test]
     fn heap_and_memory_svc_calls_update_guest_memory_metadata() -> Result<(), Box<dyn Error>> {
         use super::{
@@ -1572,7 +1587,10 @@ mod tests {
 
         let mut info = [0_u8; 0x28];
         memory.read(0x2000, &mut info)?;
-        assert_eq!(u64::from_le_bytes(info[0..8].try_into()?), super::DEFAULT_HEAP_BASE);
+        assert_eq!(
+            u64::from_le_bytes(info[0..8].try_into()?),
+            super::DEFAULT_HEAP_BASE
+        );
         assert_eq!(u64::from_le_bytes(info[8..16].try_into()?), 0x1000);
         assert_eq!(u32::from_le_bytes(info[16..20].try_into()?), 0x037E_BD05);
         assert_eq!(u32::from_le_bytes(info[20..24].try_into()?), 0x08);
@@ -1581,11 +1599,9 @@ mod tests {
     }
 
     #[test]
-    fn wait_synchronization_blocks_signals_and_resumes_with_handle_index(
-    ) -> Result<(), Box<dyn Error>> {
-        use super::{
-            SVC_WAIT_SYNCHRONIZATION, SvcAction, RESULT_SUCCESS,
-        };
+    fn wait_synchronization_blocks_signals_and_resumes_with_handle_index()
+    -> Result<(), Box<dyn Error>> {
+        use super::{RESULT_SUCCESS, SVC_WAIT_SYNCHRONIZATION, SvcAction};
 
         let mut kernel = Kernel::new(0);
         let thread = kernel.create_thread(thread_info(5, -2))?;
@@ -1623,9 +1639,9 @@ mod tests {
     }
 
     #[test]
-    fn wait_synchronization_reports_zero_timeout_and_invalid_handles(
-    ) -> Result<(), Box<dyn Error>> {
-        use super::{SVC_WAIT_SYNCHRONIZATION, RESULT_INVALID_HANDLE, RESULT_TIMEOUT};
+    fn wait_synchronization_reports_zero_timeout_and_invalid_handles() -> Result<(), Box<dyn Error>>
+    {
+        use super::{RESULT_INVALID_HANDLE, RESULT_TIMEOUT, SVC_WAIT_SYNCHRONIZATION};
 
         let mut kernel = Kernel::new(0);
         let thread = kernel.create_thread(thread_info(5, -2))?;

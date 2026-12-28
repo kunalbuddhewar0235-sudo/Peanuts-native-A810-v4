@@ -263,10 +263,7 @@ impl Aarch64Cpu {
         }
     }
 
-    fn execute_add_sub_shifted_register(
-        &mut self,
-        instruction: u32,
-    ) -> Result<(), CpuError> {
+    fn execute_add_sub_shifted_register(&mut self, instruction: u32) -> Result<(), CpuError> {
         let is_64_bit = instruction & (1 << 31) != 0;
         let subtract = instruction & (1 << 30) != 0;
         let set_flags = instruction & (1 << 29) != 0;
@@ -694,7 +691,6 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
     fn adr_and_adrp_calculate_pc_relative_addresses() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x4000)?;
@@ -710,8 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn add_shifted_register_and_byte_halfword_load_store_work(
-    ) -> Result<(), Box<dyn Error>> {
+    fn add_shifted_register_and_byte_halfword_load_store_work() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x1000)?;
         memory.write_u32(0, 0x8B02_0020)?; // ADD X0, X1, X2
         memory.write_u32(4, 0x3900_0020)?; // STRB W0, [X1]

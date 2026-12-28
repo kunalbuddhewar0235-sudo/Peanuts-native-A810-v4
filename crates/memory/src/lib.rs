@@ -34,7 +34,11 @@ impl MemoryPermissions {
 
     /// Constructs permissions from Horizon's low three permission bits.
     pub const fn from_bits(bits: u8) -> Option<Self> {
-        if bits & !7 == 0 { Some(Self(bits)) } else { None }
+        if bits & !7 == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
     }
 
     /// Returns the raw low three permission bits.
@@ -84,7 +88,11 @@ pub enum MemoryError {
     /// The requested range is not page aligned.
     InvalidAlignment { address: u64, length: usize },
     /// The requested access is not permitted for the range.
-    PermissionDenied { address: u64, length: usize, required: u8 },
+    PermissionDenied {
+        address: u64,
+        length: usize,
+        required: u8,
+    },
     /// A requested permission or attribute contains unsupported bits.
     InvalidPermission { bits: u32 },
 }
@@ -109,13 +117,26 @@ impl fmt::Display for MemoryError {
                 formatter.write_str("guest-memory backing-store invariant was violated")
             }
             Self::InvalidAlignment { address, length } => {
-                write!(formatter, "guest range {address:#x}+{length:#x} is not page aligned")
+                write!(
+                    formatter,
+                    "guest range {address:#x}+{length:#x} is not page aligned"
+                )
             }
-            Self::PermissionDenied { address, length, required } => {
-                write!(formatter, "guest range {address:#x}+{length:#x} lacks permission bits {required:#x}")
+            Self::PermissionDenied {
+                address,
+                length,
+                required,
+            } => {
+                write!(
+                    formatter,
+                    "guest range {address:#x}+{length:#x} lacks permission bits {required:#x}"
+                )
             }
             Self::InvalidPermission { bits } => {
-                write!(formatter, "guest permission or attribute bits {bits:#x} are unsupported")
+                write!(
+                    formatter,
+                    "guest permission or attribute bits {bits:#x} are unsupported"
+                )
             }
         }
     }
@@ -397,8 +418,7 @@ impl GuestMemory {
         let first_page = usize::try_from(address / PAGE_SIZE as u64)
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
-        self.page_permissions[first_page..first_page + page_count]
-            .fill(permissions.bits());
+        self.page_permissions[first_page..first_page + page_count].fill(permissions.bits());
         Ok(())
     }
 
@@ -450,8 +470,8 @@ impl GuestMemory {
 
         let base_address = (first as u64) * PAGE_SIZE as u64;
         let end_address = ((end_page as u64) * PAGE_SIZE as u64).min(self.guest_size);
-        let page_permissions = MemoryPermissions::from_bits(permissions)
-            .ok_or(MemoryError::BackingStoreInvariant)?;
+        let page_permissions =
+            MemoryPermissions::from_bits(permissions).ok_or(MemoryError::BackingStoreInvariant)?;
 
         Ok(MemoryRegionInfo {
             base_address,
@@ -463,10 +483,7 @@ impl GuestMemory {
 
     fn validate_page_range(&self, address: u64, length: usize) -> Result<(), MemoryError> {
         self.checked_end(address, length)?;
-        if length == 0
-            || address % PAGE_SIZE as u64 != 0
-            || length % PAGE_SIZE != 0
-        {
+        if length == 0 || address % PAGE_SIZE as u64 != 0 || length % PAGE_SIZE != 0 {
             return Err(MemoryError::InvalidAlignment { address, length });
         }
         Ok(())
@@ -517,9 +534,7 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, PAGE_SIZE,
-    };
+    use super::{GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, PAGE_SIZE};
     use std::error::Error;
 
     #[test]
@@ -557,10 +572,9 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
-    fn permission_changes_are_enforced_for_reads_writes_and_instruction_fetches(
-    ) -> Result<(), Box<dyn Error>> {
+    fn permission_changes_are_enforced_for_reads_writes_and_instruction_fetches()
+    -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 2) as u64)?;
         memory.write_u32(0, 0xD503_201F)?;
         memory.set_permissions(0, PAGE_SIZE, MemoryPermissions::READ)?;
