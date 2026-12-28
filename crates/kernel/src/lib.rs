@@ -569,13 +569,15 @@ pub enum SvcAction {
 pub struct Kernel {
     threads: BTreeMap<ThreadHandle, KernelThread>,
     events: BTreeMap<EventHandle, KernelEvent>,
-    shared_memories: BTreeMap<MemoryHandle, SharedMemory>,
-    transfer_memories: BTreeMap<MemoryHandle, TransferMemory>,
+    processes: Vec<KernelProcess>,
+    shared_memories: Vec<KernelSharedMemoryObject>,
+    transfer_memories: Vec<KernelTransferMemoryObject>,
     arbitration_waiters: Vec<ArbitrationWaiter>,
     process_wide_key_waiters: Vec<ProcessWideKeyWaiter>,
     next_handle: u32,
     next_ready_order: u64,
     current_thread: Option<ThreadHandle>,
+    current_process_id: ProcessId,
     current_processor: u8,
     clock_ns: u64,
     process_exited: bool,
@@ -595,19 +597,125 @@ impl Kernel {
         Self {
             threads: BTreeMap::new(),
             events: BTreeMap::new(),
-            shared_memories: BTreeMap::new(),
-            transfer_memories: BTreeMap::new(),
+            processes: vec![KernelProcess::new(ProcessId(1), DEFAULT_PROCESS_MEMORY_LIMIT)],
+            shared_memories: Vec::new(),
+            transfer_memories: Vec::new(),
             arbitration_waiters: Vec::new(),
             process_wide_key_waiters: Vec::new(),
             next_handle: 1,
             next_ready_order: 1,
             current_thread: None,
+            current_process_id: ProcessId(1),
             current_processor: current_processor.min(3),
             clock_ns: 0,
             process_exited: false,
             heap_base: DEFAULT_HEAP_BASE,
             heap_size: 0,
         }
+    }
+
+    /// Returns the process currently selected by the kernel execution context.
+    pub const fn current_process_id(&self) -> ProcessId {
+        self.current_process_id
+    }
+
+    /// Looks up a process resource table.
+    pub fn process(&self, id: ProcessId) -> Result<&KernelProcess, KernelError> {
+        self.processes.iter().find(|process| process.id == id)
+            .ok_or(KernelError::InvalidProcessId { id: id.raw() })
+    }
+
+    /// Registers a process with its own memory-object handle table and quota.
+    pub fn create_process(
+        &mut self,
+        id: ProcessId,
+        memory_limit_bytes: u64,
+    ) -> Result<(), KernelError> {
+        if id.raw() == 0 || self.processes.iter().any(|process| process.id == id) {
+            return Err(KernelError::ProcessAlreadyExists { id: id.raw() });
+        }
+        if memory_limit_bytes == 0 || memory_limit_bytes > MAX_GUEST_ADDRESS_SPACE {
+            return Err(KernelError::ProcessMemoryLimitExceeded {
+                requested: memory_limit_bytes,
+                limit: MAX_GUEST_ADDRESS_SPACE,
+            });
+        }
+        self.processes.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        self.processes.push(KernelProcess::new(id, memory_limit_bytes));
+        Ok(())
+    }
+
+    /// Selects the process context used by subsequent direct SVC dispatches.
+    pub fn set_current_process(&mut self, id: ProcessId) -> Result<(), KernelError> {
+        self.process(id)?;
+        self.current_process_id = id;
+        Ok(())
+    }
+
+    /// Creates another process-local handle to a memory object.
+    ///
+    /// This is the kernel-side primitive used by IPC handle transfer. The new
+    /// handle is distinct from the sender's handle and is stored only in the
+    /// receiver's handle table.
+    pub fn duplicate_memory_handle(
+        &mut self,
+        source_process: ProcessId,
+        destination_process: ProcessId,
+        source_handle: MemoryHandle,
+    ) -> Result<MemoryHandle, KernelError> {
+        let source_index = self.processes.iter().position(|process| process.id == source_process)
+            .ok_or(KernelError::InvalidProcessId { id: source_process.raw() })?;
+        let destination_index = self.processes.iter().position(|process| process.id == destination_process)
+            .ok_or(KernelError::InvalidProcessId { id: destination_process.raw() })?;
+        let entry = self.processes[source_index].handles.iter()
+            .find(|entry| entry.handle == source_handle)
+            .copied()
+            .ok_or(KernelError::InvalidMemoryHandle { handle: source_handle.raw() })?;
+        if !entry.rights.contains(MemoryHandleRights::DUPLICATE) {
+            return Err(KernelError::MemoryHandleRightsViolation {
+                handle: source_handle.raw(),
+            });
+        }
+        self.processes[destination_index].handles
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        match entry.object {
+            ProcessMemoryObject::Shared(id) => {
+                let object = self.shared_memories.iter_mut().find(|object| object.id == id)
+                    .ok_or(KernelError::InvalidMemoryHandle { handle: source_handle.raw() })?;
+                object.handle_count = object.handle_count.checked_add(1)
+                    .ok_or(KernelError::HandleSpaceExhausted)?;
+            }
+            ProcessMemoryObject::Transfer(id) => {
+                let object = self.transfer_memories.iter_mut().find(|object| object.id == id)
+                    .ok_or(KernelError::InvalidMemoryHandle { handle: source_handle.raw() })?;
+                object.handle_count = object.handle_count.checked_add(1)
+                    .ok_or(KernelError::HandleSpaceExhausted)?;
+            }
+        }
+        let handle = MemoryHandle(self.allocate_handle()?);
+        self.processes[destination_index].handles.push(ProcessMemoryHandle {
+            handle,
+            object: entry.object,
+            rights: entry.rights,
+        });
+        Ok(handle)
+    }
+
+    fn process_handle_entry(
+        &self,
+        process_id: ProcessId,
+        handle: MemoryHandle,
+        required: MemoryHandleRights,
+    ) -> Result<ProcessMemoryObject, KernelError> {
+        let process = self.process(process_id)?;
+        let entry = process.handles.iter()
+            .find(|entry| entry.handle == handle)
+            .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+        if !entry.rights.contains(required) {
+            return Err(KernelError::MemoryHandleRightsViolation { handle: handle.raw() });
+        }
+        Ok(entry.object)
     }
 
     /// Creates a thread in the Created state.
@@ -647,6 +755,7 @@ impl Kernel {
             handle,
             KernelThread {
                 handle,
+                process_id: self.current_process_id,
                 entry_pc: info.entry_pc,
                 argument: info.argument,
                 stack_top: info.stack_top,
@@ -729,6 +838,9 @@ impl Kernel {
             .map(KernelThread::handle);
 
         if let Some(handle) = selected {
+            let process_id = self.threads.get(&handle)
+                .map(KernelThread::process_id)
+                .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
             let thread = self
                 .threads
                 .get_mut(&handle)
@@ -737,6 +849,7 @@ impl Kernel {
                 })?;
             thread.state = ThreadState::Running;
             self.current_thread = Some(handle);
+            self.current_process_id = process_id;
         }
         Ok(selected)
     }
