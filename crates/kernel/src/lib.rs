@@ -1026,6 +1026,8 @@ struct KernelPortObject {
     server_open: bool,
     client_open: bool,
     name: Option<String>,
+    /// None permits all processes; Some is an explicit allow-list.
+    allowed_clients: Option<Vec<ProcessId>>,
     max_sessions: usize,
     is_light: bool,
     pending_sessions: VecDeque<u64>,
@@ -1253,6 +1255,13 @@ pub enum KernelError {
     },
     /// A named port string is invalid or is not registered.
     InvalidPortName,
+    /// The current process is not authorized to connect to a named port.
+    NamedPortAccessDenied {
+        /// Process that attempted the connection.
+        process_id: u64,
+        /// Named port whose policy denied the connection.
+        port_name: String,
+    },
     /// The requested named port is already registered.
     PortNameAlreadyRegistered,
     /// A server port has no queued connection to accept.
@@ -1545,6 +1554,13 @@ impl fmt::Display for KernelError {
                 )
             }
             Self::InvalidPortName => write!(f, "named port is missing or has an invalid name"),
+            Self::NamedPortAccessDenied {
+                process_id,
+                port_name,
+            } => write!(
+                f,
+                "process {process_id} is not authorized to connect to named port {port_name}"
+            ),
             Self::PortNameAlreadyRegistered => write!(f, "named port is already registered"),
             Self::InvalidThreadLocalRegion { address } => {
                 write!(
@@ -3315,6 +3331,7 @@ impl Kernel {
             server_open: true,
             client_open: create_client_handle,
             name,
+            allowed_clients: None,
             max_sessions,
             is_light,
             pending_sessions: VecDeque::new(),
@@ -3324,6 +3341,44 @@ impl Kernel {
         Ok((server_handle, client_handle.unwrap_or(0)))
     }
 
+    /// Restricts a named server port to a process allow-list.
+    ///
+    /// Some(empty) denies every client. None clears the policy and restores
+    /// public named-port access. Only the server endpoint owner may change it.
+    pub fn set_named_port_access_list(
+        &mut self,
+        server_handle: u32,
+        allowed_clients: Option<&[ProcessId]>,
+    ) -> Result<(), KernelError> {
+        let index = self
+            .ports
+            .iter()
+            .position(|port| {
+                port.owner_process_id == self.current_process_id
+                    && port.server_open
+                    && port.server_handle == server_handle
+                    && port.name.is_some()
+            })
+            .ok_or(KernelError::InvalidPortHandle {
+                handle: server_handle,
+            })?;
+        let mut copied = Vec::new();
+        if let Some(allowed) = allowed_clients {
+            copied
+                .try_reserve_exact(allowed.len())
+                .map_err(|_| KernelError::AllocationFailed)?;
+            for process_id in allowed.iter().copied() {
+                self.process(process_id)?;
+                if copied.contains(&process_id) {
+                    continue;
+                }
+                copied.push(process_id);
+            }
+        }
+        self.ports[index].allowed_clients = allowed_clients.map(|_| copied);
+        Ok(())
+    }
+
     /// Creates a client session by connecting through a registered named port.
     pub fn connect_to_named_port(&mut self, name: &str) -> Result<u32, KernelError> {
         let index = self
@@ -3331,6 +3386,16 @@ impl Kernel {
             .iter()
             .position(|port| port.server_open && port.name.as_deref() == Some(name))
             .ok_or(KernelError::InvalidPortName)?;
+        if self.ports[index]
+            .allowed_clients
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&self.current_process_id))
+        {
+            return Err(KernelError::NamedPortAccessDenied {
+                process_id: self.current_process_id.raw(),
+                port_name: name.to_owned(),
+            });
+        }
         self.connect_to_port_index(index)
     }
 
@@ -5630,6 +5695,7 @@ impl Kernel {
                         memory.write_u32(output, handle)?;
                         RESULT_SUCCESS
                     }
+                    Err(KernelError::NamedPortAccessDenied { .. }) => RESULT_INVALID_STATE,
                     Err(_) => RESULT_INVALID_HANDLE,
                 };
                 cpu.set_register(0, u64::from(result))?;
@@ -10066,6 +10132,48 @@ mod hipc_transport_tests {
             priority,
             processor_id: -2,
         }
+    }
+
+    #[test]
+    fn named_port_access_list_restricts_clients_and_can_be_cleared()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let allowed_process = process_id(2)?;
+        let denied_process = process_id(3)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(allowed_process, 0x10000)?;
+        kernel.create_process(denied_process, 0x10000)?;
+
+        let port = kernel.manage_named_port("test:access-policy", 3)?;
+        kernel.set_named_port_access_list(port, Some(&[allowed_process, allowed_process]))?;
+
+        kernel.set_current_process(denied_process)?;
+        assert!(matches!(
+            kernel.connect_to_named_port("test:access-policy"),
+            Err(KernelError::NamedPortAccessDenied { process_id, .. })
+                if process_id == denied_process.raw()
+        ));
+
+        kernel.set_current_process(allowed_process)?;
+        let client_session = kernel.connect_to_named_port("test:access-policy")?;
+        assert_ne!(client_session, 0);
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(port)?;
+        assert_ne!(server_session, 0);
+
+        kernel.set_named_port_access_list(port, Some(&[]))?;
+        kernel.set_current_process(allowed_process)?;
+        assert!(matches!(
+            kernel.connect_to_named_port("test:access-policy"),
+            Err(KernelError::NamedPortAccessDenied { .. })
+        ));
+
+        kernel.set_current_process(server_process)?;
+        kernel.set_named_port_access_list(port, None)?;
+        kernel.set_current_process(denied_process)?;
+        let public_session = kernel.connect_to_named_port("test:access-policy")?;
+        assert_ne!(public_session, 0);
+        Ok(())
     }
 
     #[test]
