@@ -6955,8 +6955,13 @@ impl Kernel {
                         RESULT_INVALID_HANDLE
                     } else if let Some(canonical) = self.canonical_event_handle(handle) {
                         match self.events.get_mut(&canonical) {
-                            Some(event) if event.clear_if_signaled() => RESULT_SUCCESS,
-                            Some(_) => RESULT_INVALID_STATE,
+                            Some(event) => {
+                                if event.clear_if_signaled() {
+                                    RESULT_SUCCESS
+                                } else {
+                                    RESULT_INVALID_STATE
+                                }
+                            }
                             None => RESULT_INVALID_HANDLE,
                         }
                     } else {
@@ -10303,7 +10308,8 @@ mod session_resource_limit_tests {
 mod hipc_transport_tests {
     use super::{
         Aarch64Cpu, EventHandle, EventResetMode, Kernel, KernelError, MemoryHandle, ProcessId,
-        RESULT_INTERRUPTED, RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE,
+        RESULT_INTERRUPTED, RESULT_INVALID_HANDLE, RESULT_SUCCESS, RESULT_TIMEOUT,
+        SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE,
         SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE,
         SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER, SVC_SEND_SYNC_REQUEST,
         SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
