@@ -50,7 +50,7 @@ pub const MEMORY_STATE_STACK: u32 = 0x005C_3C0B;
 /// Transfer-memory mapping for owner permissions equal to zero.
 pub const MEMORY_STATE_TRANSFER_ISOLATED: u32 = 0x015C_3C0D;
 /// Transfer-memory mapping for non-zero owner permissions.
-pub const MEMORY_STATE_SHARED_TRANSFERRED: u32 = 0x005C_38_0E;
+pub const MEMORY_STATE_SHARED_TRANSFERRED: u32 = 0x005C_380E;
 /// State flag permitting SetMemoryPermission.
 pub const MEMORY_STATE_FLAG_CAN_REPROTECT: u32 = 1 << 8;
 /// State flag permitting MapMemory to alias source pages.
