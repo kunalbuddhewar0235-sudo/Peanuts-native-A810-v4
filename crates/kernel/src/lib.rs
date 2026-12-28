@@ -9,7 +9,10 @@
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
-use switch1_memory::{GuestMemory, MemoryError, MemoryPermissions, SharedMemory, TransferMemory};
+use switch1_memory::{
+    GuestMemory, MemoryError, MemoryPermissions, SharedMemory, TransferMemory,
+    MAX_GUEST_ADDRESS_SPACE,
+};
 
 /// Horizon SVC number: create a thread.
 pub const SVC_CREATE_THREAD: u16 = 0x08;
@@ -83,6 +86,8 @@ pub const DEFAULT_HEAP_BASE: u64 = 0x1000_0000;
 pub const HEAP_ALIGNMENT: u64 = 0x20_0000;
 /// Horizon maximum heap size (4 GiB).
 pub const MAX_HEAP_SIZE: u64 = 0x1_0000_0000;
+/// Default per-process managed memory budget (4 GiB).
+pub const DEFAULT_PROCESS_MEMORY_LIMIT: u64 = MAX_GUEST_ADDRESS_SPACE;
 /// Horizon result: success.
 pub const RESULT_SUCCESS: u32 = 0;
 /// Horizon result: invalid size or alignment.
@@ -195,6 +200,109 @@ impl MemoryHandle {
     }
 }
 
+/// Stable kernel process identity used to scope memory-object handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProcessId(u64);
+
+impl ProcessId {
+    /// Constructs a process identity. Zero is reserved.
+    pub const fn new(raw: u64) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
+    }
+
+    /// Returns the raw process identity.
+    pub const fn raw(self) -> u64 { self.0 }
+}
+
+/// Rights carried by a process-local memory-object handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryHandleRights(u8);
+
+impl MemoryHandleRights {
+    /// Map the object into the process address space.
+    pub const MAP: Self = Self(1);
+    /// Unmap an existing mapping.
+    pub const UNMAP: Self = Self(2);
+    /// Duplicate the handle to another process.
+    pub const DUPLICATE: Self = Self(4);
+    /// Close this handle.
+    pub const CLOSE: Self = Self(8);
+    /// Standard rights for memory objects created by this kernel model.
+    pub const ALL: Self = Self(15);
+
+    /// Returns the raw right bits.
+    pub const fn bits(self) -> u8 { self.0 }
+
+    const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessMemoryObject {
+    Shared(u64),
+    Transfer(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessMemoryHandle {
+    handle: MemoryHandle,
+    object: ProcessMemoryObject,
+    rights: MemoryHandleRights,
+}
+
+/// Process-owned memory accounting and memory-object handle table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelProcess {
+    id: ProcessId,
+    handles: Vec<ProcessMemoryHandle>,
+    memory_limit_bytes: u64,
+    owned_memory_bytes: u64,
+    mapped_memory_bytes: u64,
+}
+
+impl KernelProcess {
+    fn new(id: ProcessId, memory_limit_bytes: u64) -> Self {
+        Self {
+            id,
+            handles: Vec::new(),
+            memory_limit_bytes,
+            owned_memory_bytes: 0,
+            mapped_memory_bytes: 0,
+        }
+    }
+
+    /// Returns the process identity.
+    pub const fn id(&self) -> ProcessId { self.id }
+
+    /// Returns the configured memory resource limit.
+    pub const fn memory_limit_bytes(&self) -> u64 { self.memory_limit_bytes }
+
+    /// Returns logical memory owned by this process, plus remote mappings.
+    pub const fn memory_usage_bytes(&self) -> u64 {
+        self.owned_memory_bytes.saturating_add(self.mapped_memory_bytes)
+    }
+
+    /// Returns the number of process-local memory-object handles.
+    pub fn memory_handle_count(&self) -> usize { self.handles.len() }
+}
+
+#[derive(Clone)]
+struct KernelSharedMemoryObject {
+    id: u64,
+    owner: ProcessId,
+    memory: SharedMemory,
+    handle_count: usize,
+}
+
+#[derive(Clone)]
+struct KernelTransferMemoryObject {
+    id: u64,
+    owner: ProcessId,
+    memory: TransferMemory,
+    handle_count: usize,
+}
+
 /// A typed handle for a kernel event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventHandle(u32);
@@ -210,6 +318,7 @@ impl EventHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelThread {
     handle: ThreadHandle,
+    process_id: ProcessId,
     entry_pc: u64,
     argument: u64,
     stack_top: u64,
@@ -227,6 +336,10 @@ impl KernelThread {
     /// Returns this thread's guest-visible handle.
     pub const fn handle(&self) -> ThreadHandle {
         self.handle
+    }
+    /// Returns the process that owns this thread.
+    pub const fn process_id(&self) -> ProcessId {
+        self.process_id
     }
     /// Returns its entry address.
     pub const fn entry_pc(&self) -> u64 {
@@ -322,6 +435,16 @@ pub enum KernelError {
     AllocationFailed,
     /// A guest-memory SVC requires an attached guest address space.
     MemoryUnavailable,
+    /// A process identity is not registered with the kernel.
+    InvalidProcessId { id: u64 },
+    /// A process identity is already registered.
+    ProcessAlreadyExists { id: u64 },
+    /// A process memory resource limit would be exceeded.
+    ProcessMemoryLimitExceeded { requested: u64, limit: u64 },
+    /// A memory-object handle is not present in the calling process table.
+    InvalidMemoryHandle { handle: u32 },
+    /// A process-local memory-object handle does not grant the requested right.
+    MemoryHandleRightsViolation { handle: u32 },
     /// The requested event handle does not exist.
     InvalidEventHandle {
         /// Rejected guest-visible event handle.
@@ -387,6 +510,18 @@ impl fmt::Display for KernelError {
             }
             Self::AllocationFailed => f.write_str("synchronization queue allocation failed"),
             Self::MemoryUnavailable => f.write_str("guest memory is required for this SVC"),
+            Self::InvalidProcessId { id } => write!(f, "process {id} does not exist"),
+            Self::ProcessAlreadyExists { id } => write!(f, "process {id} already exists"),
+            Self::ProcessMemoryLimitExceeded { requested, limit } => write!(
+                f,
+                "process memory request {requested} exceeds its {limit}-byte limit"
+            ),
+            Self::InvalidMemoryHandle { handle } => {
+                write!(f, "memory handle {handle:#x} does not exist in this process")
+            }
+            Self::MemoryHandleRightsViolation { handle } => {
+                write!(f, "memory handle {handle:#x} does not grant the requested right")
+            }
             Self::InvalidEventHandle { handle } => {
                 write!(f, "event handle {handle:#x} does not exist")
             }
