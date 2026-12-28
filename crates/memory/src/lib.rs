@@ -826,6 +826,121 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Releases several reserved ranges as one metadata transaction.
+    ///
+    /// Every range is validated and all host metadata capacity is reserved
+    /// before any page-table entry or accounting field is changed.
+    pub fn release_memory_states_atomic(
+        &mut self,
+        ranges: &[(u64, usize, u32)],
+    ) -> Result<(), MemoryError> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+
+        let mut page_count = 0_usize;
+        let mut page_ranges = Vec::new();
+        page_ranges
+            .try_reserve_exact(ranges.len())
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        for (address, length, expected_state) in ranges.iter().copied() {
+            if expected_state == MEMORY_STATE_FREE {
+                return Err(MemoryError::InvalidMemoryState {
+                    address,
+                    expected: 1,
+                    actual: expected_state,
+                });
+            }
+            self.validate_page_range(address, length)?;
+            let start = usize::try_from(address / PAGE_SIZE as u64)
+                .map_err(|_| MemoryError::AddressOverflow)?;
+            let count = length / PAGE_SIZE;
+            let end = start
+                .checked_add(count)
+                .ok_or(MemoryError::AddressOverflow)?;
+            for (other_start, other_end) in &page_ranges {
+                if start < *other_end && *other_start < end {
+                    return Err(MemoryError::MappingConflict {
+                        address: (start.max(*other_start) as u64) * PAGE_SIZE as u64,
+                    });
+                }
+            }
+            page_count = page_count
+                .checked_add(count)
+                .ok_or(MemoryError::AllocationFailed)?;
+            page_ranges.push((start, end, expected_state));
+        }
+
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for (start, end, expected_state) in page_ranges.iter().copied() {
+            for page in start..end {
+                if self.page_memory_state[page] != expected_state {
+                    return Err(MemoryError::InvalidMemoryState {
+                        address: (page as u64) * PAGE_SIZE as u64,
+                        expected: expected_state,
+                        actual: self.page_memory_state[page],
+                    });
+                }
+                if self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    return Err(MemoryError::MappingConflict {
+                        address: (page as u64) * PAGE_SIZE as u64,
+                    });
+                }
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                if let Some(frame) = self.segments[segment_index]
+                    .as_ref()
+                    .and_then(|segment| segment[page_index])
+                {
+                    if frame >= self.physical_pages.len() {
+                        return Err(MemoryError::BackingStoreInvariant);
+                    }
+                    frames.push((page, frame));
+                }
+                pages.push(page);
+            }
+        }
+
+        let new_active_count = self
+            .active_physical_pages
+            .checked_sub(frames.len())
+            .ok_or(MemoryError::BackingStoreInvariant)?;
+        self.free_physical_pages
+            .try_reserve(frames.len())
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for (page, frame) in frames {
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            self.segments[segment_index]
+                .as_mut()
+                .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = None;
+            self.physical_pages[frame] = empty_backing_page();
+            self.free_physical_pages.push(frame);
+        }
+        for page in pages {
+            self.page_permissions[page] = MemoryPermissions::ALL.bits();
+            self.page_attributes[page] = 0;
+            self.page_saved_permissions[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
+        }
+        self.active_physical_pages = new_active_count;
+        Ok(())
+    }
+
     /// Releases a range only when all pages still have the expected memory state.
     pub fn release_memory_state(
         &mut self,
@@ -2246,6 +2361,37 @@ mod tests {
         MEMORY_STATE_STACK, MemoryError, MemoryPermissions, MemoryRange, PAGE_SIZE, SharedMemory,
     };
     use std::error::Error;
+
+    #[test]
+    fn batch_memory_state_release_validates_every_range_before_mutation()
+    -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 8) as u64)?;
+        let first = memory.reserve_highest_free_range(PAGE_SIZE, MEMORY_STATE_IPC)?;
+        let second = memory.reserve_highest_free_range(PAGE_SIZE, MEMORY_STATE_IPC)?;
+        memory.write_u32(first, 0x1122_3344)?;
+        memory.write_u32(second, 0x5566_7788)?;
+        assert_eq!(memory.resident_pages(), 2);
+
+        assert!(matches!(
+            memory.release_memory_states_atomic(&[
+                (first, PAGE_SIZE, MEMORY_STATE_IPC),
+                (second, PAGE_SIZE, MEMORY_STATE_HEAP),
+            ]),
+            Err(MemoryError::InvalidMemoryState { .. })
+        ));
+        assert_eq!(memory.query_region(first)?.memory_state, MEMORY_STATE_IPC);
+        assert_eq!(memory.query_region(second)?.memory_state, MEMORY_STATE_IPC);
+        assert_eq!(memory.resident_pages(), 2);
+
+        memory.release_memory_states_atomic(&[
+            (first, PAGE_SIZE, MEMORY_STATE_IPC),
+            (second, PAGE_SIZE, MEMORY_STATE_IPC),
+        ])?;
+        assert_eq!(memory.resident_pages(), 0);
+        assert_eq!(memory.query_region(first)?.memory_state, MEMORY_STATE_FREE);
+        assert_eq!(memory.query_region(second)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
 
     #[test]
     fn highest_free_range_reserves_from_top_and_rejects_exhaustion_atomically()
