@@ -594,7 +594,7 @@ mod tests {
             Err(NpdmError::TruncatedMeta { .. })
         ));
         let mut overlap = synthetic_npdm();
-        put_u32(&mut overlap, 0x78, 0x110);
+        put_u32(&mut overlap, 0x78, 0x120);
         assert!(matches!(
             NpdmInfo::parse(&overlap),
             Err(NpdmError::OverlappingSections)
