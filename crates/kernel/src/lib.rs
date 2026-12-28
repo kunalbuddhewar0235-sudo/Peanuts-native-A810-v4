@@ -2626,7 +2626,10 @@ impl Kernel {
                     .position(|object| object.id == object_id)
                     .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
                 let object = &self.shared_memories[object_index];
-                if object.handle_count == 1 && object.memory.mapping_count() != 0 {
+                if self.process_has_object_mapping(
+                    process_id,
+                    ProcessMemoryObject::Shared(object_id),
+                ) || (object.handle_count == 1 && object.memory.mapping_count() != 0) {
                     return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
                 }
                 self.processes[process_index].handles.remove(handle_index);
@@ -2646,15 +2649,22 @@ impl Kernel {
                 let object_index = self.transfer_memories.iter()
                     .position(|object| object.id == object_id)
                     .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
-                if self.transfer_memories[object_index].handle_count > 1 {
+                let transfer_object = self.transfer_memories[object_index].clone();
+                if self.process_has_object_mapping(
+                    process_id,
+                    ProcessMemoryObject::Transfer(object_id),
+                ) {
+                    return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
+                }
+                if transfer_object.handle_count > 1 {
+                    if transfer_object.owner == process_id {
+                        return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
+                    }
                     self.processes[process_index].handles.remove(handle_index);
                     self.transfer_memories[object_index].handle_count -= 1;
                 } else {
-                    let object = self.transfer_memories[object_index].clone();
-                    if (object.owner == process_id && object.handle_count > 1)
-                        || object.owner != process_id
-                        || object.memory.mapping_count() != 0
-                    {
+                    let object = transfer_object;
+                    if object.owner != process_id || object.memory.mapping_count() != 0 {
                         return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
                     }
                     let memory = memory.ok_or(KernelError::MemoryUnavailable)?;
