@@ -5041,3 +5041,246 @@ mod tests {
         Ok(())
     }
 }
+
+
+#[cfg(test)]
+mod pool_accounting_tests {
+    use super::{
+        Kernel, KernelError, MemoryPoolKind, MemoryPoolLimits, MemoryPoolUsage,
+        ProcessId, ProcessMemoryClass, ProcessResourceLimits, DEFAULT_APPLET_POOL_BYTES,
+        DEFAULT_PROCESS_MEMORY_LIMIT, DEFAULT_SYSTEM_POOL_BYTES,
+    };
+    use std::error::Error;
+    use switch1_loader::{AslrSelectedRegions, NpdmInfo, ProcessAddressSpaceLayout};
+    use switch1_memory::MemoryRange;
+
+    fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
+        ProcessId::new(raw).ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
+    }
+
+    fn synthetic_npdm() -> Vec<u8> {
+        let mut data = vec![0_u8; 0x140];
+        data[0..4].copy_from_slice(b"META");
+        data[0x0E] = 0x20;
+        data[0x0F] = 0;
+        data[0x14..0x18].copy_from_slice(&0x1000_u32.to_le_bytes());
+        data[0x1C..0x20].copy_from_slice(&0x1000_u32.to_le_bytes());
+        data[0x70..0x74].copy_from_slice(&0x100_u32.to_le_bytes());
+        data[0x74..0x78].copy_from_slice(&0x40_u32.to_le_bytes());
+        data[0x78..0x7C].copy_from_slice(&0x80_u32.to_le_bytes());
+        data[0x7C..0x80].copy_from_slice(&0x40_u32.to_le_bytes());
+        data[0x80..0x84].copy_from_slice(b"ACID");
+        data[0x100..0x104].copy_from_slice(b"ACI0");
+        data[0x110..0x118].copy_from_slice(&0x0100_0000_0000_0001_u64.to_le_bytes());
+        data
+    }
+
+    fn process_layout(process_id: u64) -> Result<ProcessAddressSpaceLayout, Box<dyn Error>> {
+        let npdm = NpdmInfo::parse(&synthetic_npdm())?;
+        let regions = AslrSelectedRegions {
+            heap_region: Some(MemoryRange {
+                base_address: 0x10000,
+                size: 0x20000,
+            }),
+            stack_region: Some(MemoryRange {
+                base_address: 0x40000,
+                size: 0x10000,
+            }),
+            static_code: Some(MemoryRange {
+                base_address: 0x1000,
+                size: 0x1000,
+            }),
+            main_stack: Some(MemoryRange {
+                base_address: 0x4000,
+                size: 0x2000,
+            }),
+            tls: Some(MemoryRange {
+                base_address: 0x8000,
+                size: 0x1000,
+            }),
+            ipc: Some(MemoryRange {
+                base_address: 0x9000,
+                size: 0x1000,
+            }),
+            gpu: Some(MemoryRange {
+                base_address: 0xA000,
+                size: 0x1000,
+            }),
+            ..AslrSelectedRegions::default()
+        };
+        Ok(ProcessAddressSpaceLayout::build(&npdm, process_id, 0x80000, regions)?)
+    }
+
+    #[test]
+    fn fixed_four_gib_mode_splits_all_capacity_into_three_pools() {
+        let limits = MemoryPoolLimits::four_gib_mode();
+        assert_eq!(limits.total_bytes(), Some(DEFAULT_PROCESS_MEMORY_LIMIT));
+        assert_eq!(limits.applet_bytes, DEFAULT_APPLET_POOL_BYTES);
+        assert_eq!(limits.system_bytes, DEFAULT_SYSTEM_POOL_BYTES);
+        assert_eq!(
+            limits.application_bytes + limits.applet_bytes + limits.system_bytes,
+            0x1_0000_0000
+        );
+    }
+
+    #[test]
+    fn per_process_category_limits_and_global_pool_limits_are_independent()
+    -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        kernel.set_memory_pool_limits(MemoryPoolLimits {
+            application_bytes: 0x1000,
+            applet_bytes: 0x1000,
+            system_bytes: 0x1000,
+        })?;
+        let first = process_id(2)?;
+        let second = process_id(3)?;
+        kernel.create_process_in_pool(first, 0x2000, MemoryPoolKind::Application)?;
+        kernel.create_process_in_pool(second, 0x2000, MemoryPoolKind::Application)?;
+
+        kernel.set_process_resource_limits(
+            first,
+            ProcessResourceLimits {
+                static_code_bytes: 0x1000,
+                stack_bytes: 0x1000,
+                tls_bytes: 0x1000,
+                ipc_bytes: 0x1000,
+                gpu_bytes: 0x1000,
+            },
+        )?;
+        kernel.reserve_process_memory(first, ProcessMemoryClass::StaticCode, 0x1000)?;
+
+        assert!(matches!(
+            kernel.reserve_process_memory(first, ProcessMemoryClass::StaticCode, 1),
+            Err(KernelError::ProcessResourceLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            kernel.reserve_process_memory(second, ProcessMemoryClass::Stack, 1),
+            Err(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                ..
+            })
+        ));
+
+        assert_eq!(
+            kernel.memory_pool_usage(),
+            MemoryPoolUsage {
+                application_bytes: 0x1000,
+                applet_bytes: 0,
+                system_bytes: 0,
+            }
+        );
+        kernel.release_process_memory(first, ProcessMemoryClass::StaticCode, 0x1000)?;
+        kernel.reserve_process_memory(second, ProcessMemoryClass::Stack, 0x1000)?;
+        assert_eq!(kernel.process(second)?.resource_usage(ProcessMemoryClass::Stack), 0x1000);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
+        Ok(())
+    }
+
+    #[test]
+    fn system_resource_heap_uses_system_pool_and_releases_cleanly()
+    -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        kernel.set_memory_pool_limits(MemoryPoolLimits {
+            application_bytes: DEFAULT_PROCESS_MEMORY_LIMIT - 0x1000,
+            applet_bytes: 0,
+            system_bytes: 0x1000,
+        })?;
+        let first = process_id(4)?;
+        let second = process_id(5)?;
+        kernel.create_process(first, 0x4000)?;
+        kernel.create_process(second, 0x4000)?;
+        kernel.reserve_process_system_resources(first, 0x1000)?;
+        assert!(matches!(
+            kernel.reserve_process_system_resources(second, 1),
+            Err(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::System,
+                ..
+            })
+        ));
+        assert_eq!(kernel.process(first)?.system_resource_bytes(), 0x1000);
+        kernel.release_process_system_resources(first, 0x1000)?;
+        assert_eq!(kernel.memory_pool_usage().system_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn process_layout_charges_static_stack_tls_ipc_gpu_and_system_resources()
+    -> Result<(), Box<dyn Error>> {
+        let id = process_id(9)?;
+        let layout = process_layout(id.raw())?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process_with_layout(
+            id,
+            0x10000,
+            MemoryPoolKind::Application,
+            &layout,
+        )?;
+
+        let process = kernel.process(id)?;
+        assert_eq!(process.resource_usage(ProcessMemoryClass::StaticCode), 0x1000);
+        assert_eq!(process.resource_usage(ProcessMemoryClass::Stack), 0x2000);
+        assert_eq!(process.resource_usage(ProcessMemoryClass::Tls), 0x1000);
+        assert_eq!(process.resource_usage(ProcessMemoryClass::Ipc), 0x1000);
+        assert_eq!(process.resource_usage(ProcessMemoryClass::Gpu), 0x1000);
+        assert_eq!(process.system_resource_bytes(), 0x1000);
+        assert_eq!(process.memory_usage_bytes(), 0x7000);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x6000);
+        assert_eq!(kernel.memory_pool_usage().system_bytes, 0x1000);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_layout_reservation_rolls_back_process_and_every_pool_charge()
+    -> Result<(), Box<dyn Error>> {
+        let id = process_id(10)?;
+        let layout = process_layout(id.raw())?;
+        let mut kernel = Kernel::new(0);
+        kernel.set_memory_pool_limits(MemoryPoolLimits {
+            application_bytes: 0,
+            applet_bytes: DEFAULT_PROCESS_MEMORY_LIMIT,
+            system_bytes: 0,
+        })?;
+
+        assert!(matches!(
+            kernel.create_process_with_layout(id, 0x10000, MemoryPoolKind::Application, &layout),
+            Err(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                ..
+            })
+        ));
+        assert!(matches!(kernel.process(id), Err(KernelError::InvalidProcessId { .. })));
+        assert_eq!(kernel.memory_pool_usage(), MemoryPoolUsage::default());
+        Ok(())
+    }
+
+    #[test]
+    fn pool_limits_cannot_exceed_four_gib_or_shrink_below_live_usage()
+    -> Result<(), Box<dyn Error>> {
+        let id = process_id(11)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(id, 0x4000)?;
+        kernel.reserve_process_memory(id, ProcessMemoryClass::Gpu, 0x1000)?;
+
+        assert!(matches!(
+            kernel.set_memory_pool_limits(MemoryPoolLimits {
+                application_bytes: DEFAULT_PROCESS_MEMORY_LIMIT,
+                applet_bytes: 1,
+                system_bytes: 0,
+            }),
+            Err(KernelError::ProcessMemoryLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            kernel.set_memory_pool_limits(MemoryPoolLimits {
+                application_bytes: 0,
+                applet_bytes: 0,
+                system_bytes: 0,
+            }),
+            Err(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                ..
+            })
+        ));
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
+        Ok(())
+    }
+}
