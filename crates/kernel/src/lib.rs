@@ -1657,12 +1657,13 @@ impl Kernel {
                         .filter(|_| raw_permissions <= 7)
                     {
                         let is_remote = transfer.owner != pid;
-                        let reserve = if is_remote {
+                        let record_reserve = self.reserve_process_mapping_record(pid);
+                        let quota_reserve = if is_remote {
                             self.reserve_process_mapping(pid, size as u64)
                         } else {
                             Ok(())
                         };
-                        match reserve {
+                        match record_reserve.and(quota_reserve) {
                             Err(_) => RESULT_INVALID_MEMORY_STATE,
                             Ok(()) => {
                                 let mapped = memory.as_deref_mut()
@@ -1671,7 +1672,15 @@ impl Kernel {
                                         address, &transfer.memory, size, permissions
                                     ));
                                 match mapped {
-                                    Ok(()) => RESULT_SUCCESS,
+                                    Ok(()) => {
+                                        self.record_process_mapping(
+                                            pid,
+                                            ProcessMemoryObject::Transfer(transfer.id),
+                                            address,
+                                            size as u64,
+                                        )?;
+                                        RESULT_SUCCESS
+                                    }
                                     Err(KernelError::Memory(error)) => {
                                         if is_remote {
                                             let _ = self.release_process_mapping(pid, size as u64);
@@ -1709,20 +1718,33 @@ impl Kernel {
                         ProcessMemoryObject::Shared(_) => None,
                     });
                 let result = if let Some(transfer) = object {
-                    let unmap = memory.as_deref_mut()
-                        .ok_or(KernelError::MemoryUnavailable)
-                        .and_then(|guest| guest.unmap_transfer_memory(
-                            address, &transfer.memory, size
-                        ));
-                    match unmap {
-                        Ok(()) => {
-                            if transfer.owner != pid {
-                                let _ = self.release_process_mapping(pid, size as u64);
+                    let object = ProcessMemoryObject::Transfer(transfer.id);
+                    let has_mapping = self.process(pid).ok().is_some_and(|process| {
+                        process.mappings.iter().any(|mapping| {
+                            mapping.object == object
+                                && mapping.address == address
+                                && mapping.size == size as u64
+                        })
+                    });
+                    if !has_mapping {
+                        RESULT_INVALID_STATE
+                    } else {
+                        let unmap = memory.as_deref_mut()
+                            .ok_or(KernelError::MemoryUnavailable)
+                            .and_then(|guest| guest.unmap_transfer_memory(
+                                address, &transfer.memory, size
+                            ));
+                        match unmap {
+                            Ok(()) => {
+                                self.remove_process_mapping(pid, object, address, size as u64)?;
+                                if transfer.owner != pid {
+                                    self.release_process_mapping(pid, size as u64)?;
+                                }
+                                RESULT_SUCCESS
                             }
-                            RESULT_SUCCESS
+                            Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                            Err(_) => RESULT_INVALID_MEMORY_STATE,
                         }
-                        Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
-                        Err(_) => RESULT_INVALID_MEMORY_STATE,
                     }
                 } else {
                     RESULT_INVALID_HANDLE
