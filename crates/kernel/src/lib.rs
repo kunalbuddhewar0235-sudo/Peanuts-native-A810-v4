@@ -1011,6 +1011,12 @@ struct PendingIpcWait {
     receive_list: IpcReceiveListSpec,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcTransferredHandle {
+    Memory(u32),
+    Event(EventHandle),
+}
+
 struct IpcHandleTransfer<'a> {
     copy_handles: &'a [u32],
     copy_offsets: &'a [usize],
@@ -4383,56 +4389,74 @@ impl Kernel {
         moving_seen
             .try_reserve_exact(move_handles.len())
             .map_err(|_| KernelError::AllocationFailed)?;
+
         for raw in copy_handles.iter().chain(move_handles.iter()).copied() {
-            let entry = self.processes[source_index]
+            let memory_entry = self.processes[source_index]
                 .handles
                 .iter()
                 .find(|entry| entry.handle.raw() == raw)
-                .copied()
-                .ok_or(KernelError::UnsupportedIpcHandles)?;
-            if !entry.rights.contains(MemoryHandleRights::DUPLICATE) {
-                return Err(KernelError::MemoryHandleRightsViolation { handle: raw });
+                .copied();
+            if let Some(entry) = memory_entry {
+                if !entry.rights.contains(MemoryHandleRights::DUPLICATE) {
+                    return Err(KernelError::MemoryHandleRightsViolation { handle: raw });
+                }
+            } else {
+                let event_handle = EventHandle(raw);
+                if self.event_handle_owners.get(&event_handle) != Some(&source_process)
+                    || self.canonical_event_handle(event_handle).is_none()
+                {
+                    return Err(KernelError::UnsupportedIpcHandles);
+                }
             }
         }
+
         for raw in move_handles.iter().copied() {
             if moving_seen.contains(&raw) {
                 return Err(KernelError::UnsupportedIpcHandles);
             }
             moving_seen.push(raw);
-            let entry = self.processes[source_index]
+            let memory_entry = self.processes[source_index]
                 .handles
                 .iter()
                 .find(|entry| entry.handle.raw() == raw)
-                .copied()
-                .ok_or(KernelError::UnsupportedIpcHandles)?;
-            if !entry.rights.contains(MemoryHandleRights::CLOSE) {
-                return Err(KernelError::MemoryHandleRightsViolation { handle: raw });
-            }
-            match entry.object {
-                ProcessMemoryObject::Shared(id) => {
-                    if self
-                        .process_has_object_mapping(source_process, ProcessMemoryObject::Shared(id))
-                    {
-                        return Err(KernelError::MemoryObjectBusy { handle: raw });
+                .copied();
+            if let Some(entry) = memory_entry {
+                if !entry.rights.contains(MemoryHandleRights::CLOSE) {
+                    return Err(KernelError::MemoryHandleRightsViolation { handle: raw });
+                }
+                match entry.object {
+                    ProcessMemoryObject::Shared(id) => {
+                        if self.process_has_object_mapping(
+                            source_process,
+                            ProcessMemoryObject::Shared(id),
+                        ) {
+                            return Err(KernelError::MemoryObjectBusy { handle: raw });
+                        }
+                    }
+                    ProcessMemoryObject::Transfer(id) => {
+                        let object = self
+                            .transfer_memories
+                            .iter()
+                            .find(|object| object.id == id)
+                            .ok_or(KernelError::UnsupportedIpcHandles)?;
+                        if object.owner == source_process
+                            || self.process_has_object_mapping(
+                                source_process,
+                                ProcessMemoryObject::Transfer(id),
+                            )
+                        {
+                            return Err(KernelError::MemoryObjectBusy { handle: raw });
+                        }
                     }
                 }
-                ProcessMemoryObject::Transfer(id) => {
-                    let object = self
-                        .transfer_memories
-                        .iter()
-                        .find(|object| object.id == id)
-                        .ok_or(KernelError::UnsupportedIpcHandles)?;
-                    if object.owner == source_process
-                        || self.process_has_object_mapping(
-                            source_process,
-                            ProcessMemoryObject::Transfer(id),
-                        )
-                    {
-                        return Err(KernelError::MemoryObjectBusy { handle: raw });
-                    }
+            } else {
+                let event_handle = EventHandle(raw);
+                if self.event_handle_is_in_use(event_handle) {
+                    return Err(KernelError::EventHandleBusy { handle: raw });
                 }
             }
         }
+
         if source_process == destination_process
             && copy_handles.iter().chain(move_handles.iter()).any(|raw| {
                 self.processes[source_index]
@@ -4453,20 +4477,57 @@ impl Kernel {
         translated
             .try_reserve_exact(total)
             .map_err(|_| KernelError::AllocationFailed)?;
+        let mut duplicates = Vec::new();
+        duplicates
+            .try_reserve_exact(total)
+            .map_err(|_| KernelError::AllocationFailed)?;
+
         for raw in copy_handles.iter().chain(move_handles.iter()).copied() {
-            match self.duplicate_memory_handle(
-                source_process,
-                destination_process,
-                MemoryHandle(raw),
-            ) {
-                Ok(handle) => translated.push(handle.raw()),
+            let is_memory_handle = self.processes[source_index]
+                .handles
+                .iter()
+                .any(|entry| entry.handle.raw() == raw);
+            let duplicate = if is_memory_handle {
+                self.duplicate_memory_handle(
+                    source_process,
+                    destination_process,
+                    MemoryHandle(raw),
+                )
+                .map(|handle| IpcTransferredHandle::Memory(handle.raw()))
+            } else {
+                self.duplicate_event_handle(
+                    source_process,
+                    destination_process,
+                    EventHandle(raw),
+                )
+                .map(IpcTransferredHandle::Event)
+            };
+            match duplicate {
+                Ok(created) => {
+                    let raw_duplicate = match created {
+                        IpcTransferredHandle::Memory(raw) => raw,
+                        IpcTransferredHandle::Event(handle) => handle.raw(),
+                    };
+                    translated.push(raw_duplicate);
+                    duplicates.push(created);
+                }
                 Err(error) => {
-                    for created in translated.iter().copied() {
-                        let _ = self.close_process_memory_handle(
-                            destination_process,
-                            MemoryHandle(created),
-                            None,
-                        );
+                    for created in duplicates.iter().copied() {
+                        match created {
+                            IpcTransferredHandle::Memory(raw) => {
+                                let _ = self.close_process_memory_handle(
+                                    destination_process,
+                                    MemoryHandle(raw),
+                                    None,
+                                );
+                            }
+                            IpcTransferredHandle::Event(handle) => {
+                                let _ = self.close_event_handle_for_process(
+                                    destination_process,
+                                    handle,
+                                );
+                            }
+                        }
                     }
                     return Err(error);
                 }
@@ -4474,15 +4535,32 @@ impl Kernel {
         }
 
         for raw in move_handles.iter().copied() {
-            if let Err(error) =
+            let is_memory_handle = self.processes[source_index]
+                .handles
+                .iter()
+                .any(|entry| entry.handle.raw() == raw);
+            let close_result = if is_memory_handle {
                 self.close_process_memory_handle(source_process, MemoryHandle(raw), None)
-            {
-                for created in translated.iter().copied() {
-                    let _ = self.close_process_memory_handle(
-                        destination_process,
-                        MemoryHandle(created),
-                        None,
-                    );
+            } else {
+                self.close_event_handle_for_process(source_process, EventHandle(raw))
+            };
+            if let Err(error) = close_result {
+                for created in duplicates.iter().copied() {
+                    match created {
+                        IpcTransferredHandle::Memory(raw) => {
+                            let _ = self.close_process_memory_handle(
+                                destination_process,
+                                MemoryHandle(raw),
+                                None,
+                            );
+                        }
+                        IpcTransferredHandle::Event(handle) => {
+                            let _ = self.close_event_handle_for_process(
+                                destination_process,
+                                handle,
+                            );
+                        }
+                    }
                 }
                 return Err(error);
             }
