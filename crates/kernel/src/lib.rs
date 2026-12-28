@@ -1643,23 +1643,28 @@ impl Kernel {
             }
             SVC_QUERY_MEMORY => {
                 let info_address = cpu.register(0).unwrap_or_default();
+                let page_info_address = cpu.register(1).unwrap_or_default();
                 let query_address = cpu.register(2).unwrap_or_default();
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                match self.query_memory(query_address, memory) {
-                    Ok(info) => {
-                        if let Err(error) = memory.write(info_address, &info) {
-                            cpu.set_register(0, u64::from(Self::memory_result_code(&error)))?;
-                        } else {
-                            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
-                            cpu.set_register(1, 0)?;
-                        }
-                    }
-                    Err(error) => {
-                        cpu.set_register(0, u64::from(Self::memory_result_code(&error)))?;
-                    }
-                }
+                let result = match self.query_memory(query_address, memory) {
+                    Ok((info, page_info)) => memory
+                        .write(info_address, &info)
+                        .and_then(|()| {
+                            if page_info_address == 0 {
+                                Ok(())
+                            } else {
+                                memory.write(page_info_address, &page_info)
+                            }
+                        })
+                        .map_or_else(
+                            |error| Self::memory_result_code(&error),
+                            |_| RESULT_SUCCESS,
+                        ),
+                    Err(error) => Self::memory_result_code(&error),
+                };
+                cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             0x07 => {
