@@ -3926,6 +3926,74 @@ impl Kernel {
         Ok(())
     }
 
+    fn collect_ipc_pointer_outputs(
+        request: &KernelIpcRequest,
+        response: &mut [u8],
+        server_memory: &GuestMemory,
+    ) -> Result<Vec<PendingIpcBufferWrite>, KernelError> {
+        let response_hipc = ipc::HipcMessage::parse(response)?;
+        if response_hipc.pointer_descriptors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let message_end = response_hipc
+            .raw_data_offset
+            .checked_add(response_hipc.raw_data.len())
+            .ok_or(KernelError::AllocationFailed)?;
+        let mut writes = Vec::new();
+        writes
+            .try_reserve_exact(response_hipc.pointer_descriptors.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let mut pointer_key = 0_usize;
+
+        for descriptor in &response_hipc.pointer_descriptors {
+            let size = usize::from(descriptor.size);
+            if size == 0 {
+                ipc::rewrite_pointer_descriptor_address(response, descriptor, 0)?;
+                continue;
+            }
+            Self::validate_ipc_pointer_range(
+                server_memory,
+                descriptor.address,
+                size,
+                MemoryPermissions::READ.bits(),
+            )?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            bytes.resize(size, 0);
+            server_memory.read(descriptor.address, &mut bytes)?;
+
+            if request.client_receive_list.count > 2 {
+                pointer_key = usize::from(descriptor.index);
+            }
+            let destination = Self::allocate_ipc_receive_buffer(
+                &request.client_receive_list,
+                request.client_tls_address,
+                ipc::HIPC_MESSAGE_BUFFER_SIZE,
+                message_end,
+                &mut pointer_key,
+                size,
+            )?;
+            if destination >= (1_u64 << 39)
+                || destination
+                    .checked_add(size as u64)
+                    .is_none_or(|end| end > (1_u64 << 39))
+            {
+                return Err(KernelError::IpcPointerBufferOutOfRange {
+                    address: destination,
+                    size,
+                });
+            }
+            ipc::rewrite_pointer_descriptor_address(response, descriptor, destination)?;
+            writes.push(PendingIpcBufferWrite {
+                client_address: destination,
+                bytes,
+            });
+        }
+        Ok(writes)
+    }
+
     fn collect_ipc_buffer_outputs(
         request: &KernelIpcRequest,
         server_memory: &mut GuestMemory,
