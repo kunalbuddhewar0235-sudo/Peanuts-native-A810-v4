@@ -10846,7 +10846,7 @@ mod hipc_transport_tests {
         kernel.set_current_process(client_process)?;
         let client_session = kernel.connect_to_named_port("test:cancel-queued")?;
         kernel.set_current_process(server_process)?;
-        let server_session = kernel.accept_session(server_port)?;
+        let _server_session = kernel.accept_session(server_port)?;
 
         let mut client_memory = GuestMemory::try_new(0x10000)?;
         client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
