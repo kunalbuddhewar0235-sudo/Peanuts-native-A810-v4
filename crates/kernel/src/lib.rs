@@ -1134,11 +1134,19 @@ pub enum KernelError {
     /// A temporary borrow requested an invalid destination pool.
 
     /// A session endpoint handle is not owned by the caller or is already closed.
-    InvalidSessionHandle {    /// A port handle is invalid for the calling process or endpoint role.
+    InvalidSessionHandle {
+        /// Rejected session endpoint handle.
+        handle: u32,
+    },
+    /// A port handle is invalid for the calling process or endpoint role.
     InvalidPortHandle {
         /// Rejected port handle.
         handle: u32,
     },
+    /// A named port string is invalid or is not registered.
+    InvalidPortName,
+    /// The requested named port is already registered.
+    PortNameAlreadyRegistered,
     /// A server port has no queued connection to accept.
     NoPendingSession,
     /// A port has reached its configured active-session capacity.
@@ -1150,16 +1158,17 @@ pub enum KernelError {
     IpcFormat(ipc::IpcFormatError),
     /// The current thread has no configured ThreadLocalRegion.
     ThreadLocalRegionUnavailable,
+    /// A ThreadLocalRegion address is not aligned to the required 0x200 bytes.
+    InvalidThreadLocalRegion {
+        /// Rejected guest virtual address.
+        address: u64,
+    },
     /// The session has no live remote endpoint.
     SessionRemoteClosed,
     /// The session has no active request to reply to.
     NoActiveSessionRequest,
     /// The current transport path cannot process map/pointer/receive-list descriptors.
     UnsupportedIpcDescriptors,
-
-        /// Rejected session endpoint handle.
-        handle: u32,
-    },
     /// A ResourceLimit handle is not registered with the kernel.
     InvalidResourceLimitHandle {
         /// Rejected guest-visible ResourceLimit handle.
@@ -1348,6 +1357,14 @@ impl fmt::Display for KernelError {
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
 
+            Self::InvalidPortHandle { handle } => {
+                write!(f, "port handle {handle:#x} is invalid for the current process")
+            }
+            Self::InvalidPortName => write!(f, "named port is missing or has an invalid name"),
+            Self::PortNameAlreadyRegistered => write!(f, "named port is already registered"),
+            Self::InvalidThreadLocalRegion { address } => {
+                write!(f, "ThreadLocalRegion {address:#x} is not 0x200-byte aligned")
+            }
             Self::InvalidSessionHandle { handle } => {            Self::InvalidPortHandle { handle } => {
                 write!(f, "port handle {handle:#x} is invalid for the current process")
             }
