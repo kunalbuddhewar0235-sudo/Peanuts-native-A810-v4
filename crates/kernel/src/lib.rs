@@ -9244,6 +9244,4 @@ mod hipc_transport_tests {
 
         Ok(())
     }
-
-    }
 }
