@@ -4741,6 +4741,8 @@ impl Kernel {
         if !self.sessions[session_index].server_open {
             return Err(KernelError::SessionRemoteClosed);
         }
+        let server_process = self.sessions[session_index].server_process_id;
+        let server_handle = self.sessions[session_index].server_handle;
         if let Some(domain_request) = domain.as_ref() {
             let session = &self.sessions[session_index];
             if !session.domain_enabled {
@@ -4765,12 +4767,46 @@ impl Kernel {
                     });
                 }
             }
+            if domain_request.request_kind == ipc::CmifDomainRequestKind::Release {
+                if !copy_handles.is_empty()
+                    || !move_handles.is_empty()
+                    || !map_descriptors.is_empty()
+                    || !pointer_descriptors.is_empty()
+                    || client_receive_list.count != 0
+                {
+                    return Err(KernelError::UnsupportedIpcDescriptors);
+                }
+                self.release_domain_object_for_process(
+                    server_process,
+                    server_handle,
+                    domain_request.target_object_id,
+                )?;
+                let response = Self::encode_cmif_domain_release_reply()?;
+                if client_thread.is_some() {
+                    memory.write(client_buffer_address, &response)?;
+                } else {
+                    let event = async_event_handle.ok_or(KernelError::SessionRemoteClosed)?;
+                    self.pending_async_ipc_responses
+                        .try_reserve(1)
+                        .map_err(|_| KernelError::AllocationFailed)?;
+                    self.pending_async_ipc_responses
+                        .push(PendingAsyncIpcResponse {
+                            client_process_id: self.current_process_id,
+                            message_address: client_buffer_address,
+                            message: response,
+                            buffer_writes: Vec::new(),
+                            event_handle: event,
+                        });
+                    self.signal_event_internal(event)?;
+                }
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                return Ok(SvcAction::Returned);
+            }
         }
         self.sessions[session_index]
             .pending_requests
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
-        let server_process = self.sessions[session_index].server_process_id;
         let request_id = self.next_ipc_request_id;
         let next_request_id = request_id
             .checked_add(1)
@@ -4837,7 +4873,6 @@ impl Kernel {
             .push_back(request);
         self.next_ipc_request_id = next_request_id;
 
-        let server_handle = self.sessions[session_index].server_handle;
         let waiting_server = self
             .threads
             .values()
