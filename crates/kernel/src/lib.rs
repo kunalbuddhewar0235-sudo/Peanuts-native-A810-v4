@@ -4278,7 +4278,7 @@ impl Kernel {
         let Some(handle) = self.current_thread else {
             return Ok(());
         };
-        let (incoming, response, tls, wait, pending_result) = {
+        let (incoming, response, tls, wait) = {
             let thread = self
                 .threads
                 .get_mut(&handle)
@@ -4290,21 +4290,76 @@ impl Kernel {
                 thread.pending_ipc_response.take(),
                 thread.thread_local_region,
                 thread.pending_ipc_wait.take(),
-                thread.pending_svc_result.take(),
             )
         };
-        if let Some((_request_id, message, index)) = incoming {
+
+        if let Some((request_id, index)) = incoming {
             let wait = wait.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
-            if !message.is_empty() {
-                memory.write(wait.tls_address, &message)?;
+            if request_id == 0 {
+                memory.write_u32(wait.index_address, index as u32)?;
+            } else {
+                let session_index = self
+                    .sessions
+                    .iter()
+                    .position(|session| {
+                        session
+                            .active_request
+                            .as_ref()
+                            .is_some_and(|request| request.id == request_id)
+                    })
+                    .ok_or(KernelError::NoActiveSessionRequest)?;
+                let mut request = self.sessions[session_index]
+                    .active_request
+                    .take()
+                    .ok_or(KernelError::NoActiveSessionRequest)?;
+                let map_result = Self::map_ipc_buffers_to_server(&mut request, memory);
+                self.sessions[session_index].active_request = Some(request);
+                if let Err(error) = map_result {
+                    if let Some(thread) = self.threads.get_mut(&handle) {
+                        thread.pending_ipc_incoming = Some((request_id, index));
+                        thread.pending_ipc_wait = Some(wait);
+                    }
+                    return Err(error);
+                }
+                let request = self.sessions[session_index]
+                    .active_request
+                    .as_ref()
+                    .ok_or(KernelError::NoActiveSessionRequest)?;
+                let write_result = memory
+                    .write(wait.tls_address, &request.message)
+                    .and_then(|()| memory.write_u32(wait.index_address, index as u32));
+                if let Err(error) = write_result {
+                    if let Some(thread) = self.threads.get_mut(&handle) {
+                        thread.pending_ipc_incoming = Some((request_id, index));
+                        thread.pending_ipc_wait = Some(wait);
+                    }
+                    return Err(error.into());
+                }
             }
-            memory.write_u32(wait.index_address, index as u32)?;
             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
-        } else if let Some((_request_id, response)) = response {
+        } else if let Some(response) = response {
             let tls = tls.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
-            memory.write(tls, &response)?;
+            let write_result = (|| -> Result<(), KernelError> {
+                for buffer in &response.buffer_writes {
+                    memory.write(buffer.client_address, &buffer.bytes)?;
+                }
+                memory.write(tls, &response.message)?;
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                if let Some(thread) = self.threads.get_mut(&handle) {
+                    thread.pending_ipc_response = Some(response);
+                }
+                return Err(error);
+            }
+            let _completed_request_id = response.request_id;
             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
         }
+
+        let pending_result = self
+            .threads
+            .get_mut(&handle)
+            .and_then(|thread| thread.pending_svc_result.take());
         if let Some((result, index)) = pending_result {
             cpu.set_register(0, u64::from(result))?;
             if result == RESULT_SUCCESS {
