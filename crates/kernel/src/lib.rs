@@ -51,6 +51,18 @@ pub const SVC_RESET_SIGNAL: u16 = 0x17;
 pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
 /// Horizon SVC number: cancel a thread's synchronization wait.
 pub const SVC_CANCEL_SYNCHRONIZATION: u16 = 0x19;
+/// Horizon SVC number: arbitrate a contended userspace mutex lock.
+pub const SVC_ARBITRATE_LOCK: u16 = 0x1A;
+/// Horizon SVC number: release a userspace mutex and hand off to a waiter.
+pub const SVC_ARBITRATE_UNLOCK: u16 = 0x1B;
+/// Horizon SVC number: atomically wait on a process-wide condition key.
+pub const SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC: u16 = 0x1C;
+/// Horizon SVC number: wake process-wide condition-key waiters.
+pub const SVC_SIGNAL_PROCESS_WIDE_KEY: u16 = 0x1D;
+/// User mutex word bit indicating that arbitration waiters exist.
+pub const ARBITRATION_WAITERS_BIT: u32 = 0x4000_0000;
+/// Result: condition-variable wait timed out after mutex reacquisition.
+pub const RESULT_TIMEOUT: u32 = 0xEA01;
 /// Deterministic synthetic heap base used by this early process-layout model.
 pub const DEFAULT_HEAP_BASE: u64 = 0x1000_0000;
 /// Horizon heap allocation granularity (2 MiB).
@@ -68,7 +80,6 @@ pub const RESULT_INVALID_ADDRESS: u32 = 0xE601;
 /// Horizon result: invalid handle.
 pub const RESULT_INVALID_HANDLE: u32 = 0xE401;
 /// Horizon result: timed out.
-pub const RESULT_TIMEOUT: u32 = 0xEA01;
 /// Horizon result: synchronization wait was interrupted.
 pub const RESULT_INTERRUPTED: u32 = 0xEC01;
 /// Horizon result: invalid event state.
@@ -102,6 +113,10 @@ pub enum WaitReason {
     Event(u32),
     /// The thread is waiting on a Horizon synchronization handle set.
     Synchronization,
+    /// The thread is waiting for a userspace mutex at this guest address.
+    Arbitration(u64),
+    /// The thread is waiting on a process-wide condition key.
+    ProcessWideKey(u64),
 }
 
 /// Current lifecycle state of a kernel thread.
@@ -137,6 +152,22 @@ pub struct ThreadCreateInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingWait {
     handles: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArbitrationWaiter {
+    thread: ThreadHandle,
+    address: u64,
+    tag: u32,
+    result: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessWideKeyWaiter {
+    thread: ThreadHandle,
+    key_address: u64,
+    mutex_address: u64,
+    tag: u32,
 }
 
 /// A typed handle for a kernel event.
@@ -378,6 +409,8 @@ pub enum SvcAction {
 pub struct Kernel {
     threads: BTreeMap<ThreadHandle, KernelThread>,
     events: BTreeMap<EventHandle, KernelEvent>,
+    arbitration_waiters: Vec<ArbitrationWaiter>,
+    process_wide_key_waiters: Vec<ProcessWideKeyWaiter>,
     next_handle: u32,
     next_ready_order: u64,
     current_thread: Option<ThreadHandle>,
@@ -400,6 +433,8 @@ impl Kernel {
         Self {
             threads: BTreeMap::new(),
             events: BTreeMap::new(),
+            arbitration_waiters: Vec::new(),
+            process_wide_key_waiters: Vec::new(),
             next_handle: 1,
             next_ready_order: 1,
             current_thread: None,
@@ -633,6 +668,51 @@ impl Kernel {
         Ok(expired)
     }
 
+    /// Advances time and resolves process-wide-key timeouts by reacquiring their mutex.
+    ///
+    /// Use this entry point when the scheduler may have threads blocked in
+    /// WaitProcessWideKeyAtomic; the guest memory is needed to perform the
+    /// mutex hand-off before the waiter is made runnable.
+    pub fn advance_time_with_memory(
+        &mut self,
+        new_time_ns: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<Vec<ThreadHandle>, KernelError> {
+        let mut expired = self.advance_time(new_time_ns)?;
+        let timed_out: Vec<ThreadHandle> = self
+            .process_wide_key_waiters
+            .iter()
+            .filter(|waiter| {
+                self.threads.get(&waiter.thread).is_some_and(|thread| {
+                    thread
+                        .wake_deadline_ns
+                        .is_some_and(|deadline| deadline <= new_time_ns)
+                })
+            })
+            .map(|waiter| waiter.thread)
+            .collect();
+
+        for handle in timed_out {
+            let Some(index) = self
+                .process_wide_key_waiters
+                .iter()
+                .position(|waiter| waiter.thread == handle)
+            else {
+                continue;
+            };
+            let waiter = self.process_wide_key_waiters.remove(index);
+            self.queue_mutex_reacquire(
+                waiter.thread,
+                waiter.mutex_address,
+                waiter.tag,
+                RESULT_TIMEOUT,
+                memory,
+            )?;
+            expired.push(handle);
+        }
+        Ok(expired)
+    }
+
     /// Exits the current thread and removes it from scheduling.
     pub fn exit_current_thread(&mut self) -> Result<(), KernelError> {
         let handle = self
@@ -647,6 +727,9 @@ impl Kernel {
             })?;
         thread.state = ThreadState::Terminated;
         thread.wake_deadline_ns = None;
+        self.arbitration_waiters.retain(|waiter| waiter.thread != handle);
+        self.process_wide_key_waiters
+            .retain(|waiter| waiter.thread != handle);
         self.wake_waiters_for_terminated_thread(handle)?;
         Ok(())
     }
@@ -1122,12 +1205,372 @@ impl Kernel {
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
+            SVC_ARBITRATE_LOCK => {
+                let owner = cpu.register(0).unwrap_or_default() as u32;
+                let address = cpu.register(1).unwrap_or_default();
+                let tag = cpu.register(2).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                match self.arbitrate_lock(owner, address, tag, memory)? {
+                    SvcAction::Returned => cpu.set_register(0, u64::from(RESULT_SUCCESS))?,
+                    action @ SvcAction::Reschedule => return Ok(action),
+                    action => return Ok(action),
+                }
+                Ok(SvcAction::Returned)
+            }
+            SVC_ARBITRATE_UNLOCK => {
+                let address = cpu.register(0).unwrap_or_default();
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                self.handoff_mutex(address, memory)?;
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => {
+                let Some(memory) = memory.take() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                self.wait_process_wide_key_atomic(cpu, memory)
+            }
+            SVC_SIGNAL_PROCESS_WIDE_KEY => {
+                let key_address = cpu.register(0).unwrap_or_default();
+                let count = cpu.register(1).unwrap_or_default() as u32 as i32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                self.signal_process_wide_key(key_address, count, memory)?;
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                Ok(SvcAction::Returned)
+            }
             SVC_GET_CURRENT_PROCESSOR_NUMBER => {
                 cpu.set_register(0, u64::from(self.current_processor))?;
                 Ok(SvcAction::Returned)
             }
             _ => Ok(SvcAction::Unhandled { immediate }),
         }
+    }
+
+    fn arbitration_error_result(error: &MemoryError) -> u32 {
+        match error {
+            MemoryError::UnalignedAddress { .. } => 0xCC01,
+            _ => Self::memory_result_code(error),
+        }
+    }
+
+    fn best_arbitration_waiter_index(&self, address: u64) -> Option<usize> {
+        self.arbitration_waiters
+            .iter()
+            .enumerate()
+            .filter(|(_, waiter)| waiter.address == address)
+            .min_by_key(|(_, waiter)| {
+                self.threads
+                    .get(&waiter.thread)
+                    .map_or(u8::MAX, KernelThread::priority)
+            })
+            .map(|(index, _)| index)
+    }
+
+    fn best_process_wide_key_waiter_index(&self, key_address: u64) -> Option<usize> {
+        self.process_wide_key_waiters
+            .iter()
+            .enumerate()
+            .filter(|(_, waiter)| waiter.key_address == key_address)
+            .min_by_key(|(_, waiter)| {
+                self.threads
+                    .get(&waiter.thread)
+                    .map_or(u8::MAX, KernelThread::priority)
+            })
+            .map(|(index, _)| index)
+    }
+
+    fn wake_thread_with_result(
+        &mut self,
+        handle: ThreadHandle,
+        result: u32,
+        index: u64,
+    ) -> Result<(), KernelError> {
+        let state = self.thread(handle)?.state;
+        if !matches!(state, ThreadState::Waiting(_)) {
+            return Err(KernelError::InvalidThreadState {
+                handle: handle.raw(),
+                state,
+            });
+        }
+        let order = self.allocate_ready_order()?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
+        thread.state = ThreadState::Runnable;
+        thread.ready_order = order;
+        thread.wake_deadline_ns = None;
+        thread.pending_svc_result = Some((result, index));
+        Ok(())
+    }
+
+    fn arbitrate_lock(
+        &mut self,
+        owner_handle: u32,
+        address: u64,
+        tag: u32,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        if address & 3 != 0 {
+            return Ok(SvcAction::Returned);
+        }
+        if !self.threads.contains_key(&ThreadHandle(owner_handle)) {
+            return Ok(SvcAction::Unhandled { immediate: SVC_ARBITRATE_LOCK });
+        }
+
+        let lock_word = match memory.read_u32(address) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = Self::arbitration_error_result(&error);
+                return Ok(SvcAction::Returned);
+            }
+        };
+        if lock_word != (owner_handle | ARBITRATION_WAITERS_BIT) {
+            return Ok(SvcAction::Returned);
+        }
+
+        let current = self.current_thread.ok_or(KernelError::NoCurrentThread)?;
+        if self
+            .arbitration_waiters
+            .iter()
+            .any(|waiter| waiter.thread == current && waiter.address == address)
+        {
+            return Err(KernelError::InvalidThreadState {
+                handle: current.raw(),
+                state: self.thread(current)?.state,
+            });
+        }
+        self.arbitration_waiters
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+
+        self.arbitration_waiters.push(ArbitrationWaiter {
+            thread: current,
+            address,
+            tag,
+            result: RESULT_SUCCESS,
+        });
+        let thread = self
+            .threads
+            .get_mut(&current)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: current.raw(),
+            })?;
+        thread.state = ThreadState::Waiting(WaitReason::Arbitration(address));
+        thread.wake_deadline_ns = None;
+        self.current_thread = None;
+        self.schedule_next()?;
+        Ok(SvcAction::Reschedule)
+    }
+
+    fn handoff_mutex(
+        &mut self,
+        address: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        if address & 3 != 0 {
+            return Err(KernelError::Memory(MemoryError::UnalignedAddress { address }));
+        }
+        let Some(index) = self.best_arbitration_waiter_index(address) else {
+            memory.write_u32(address, 0)?;
+            return Ok(());
+        };
+
+        let waiter = self.arbitration_waiters[index];
+        let remaining = self
+            .arbitration_waiters
+            .iter()
+            .enumerate()
+            .any(|(other_index, candidate)| {
+                other_index != index && candidate.address == address
+            });
+        let lock_word = waiter.tag
+            | if remaining {
+                ARBITRATION_WAITERS_BIT
+            } else {
+                0
+            };
+        let ready_order = self.allocate_ready_order()?;
+        memory.write_u32(address, lock_word)?;
+
+        self.arbitration_waiters.remove(index);
+        let thread = self
+            .threads
+            .get_mut(&waiter.thread)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: waiter.thread.raw(),
+            })?;
+        thread.state = ThreadState::Runnable;
+        thread.ready_order = ready_order;
+        thread.wake_deadline_ns = None;
+        thread.pending_svc_result = Some((waiter.result, 0));
+        Ok(())
+    }
+
+    fn queue_mutex_reacquire(
+        &mut self,
+        thread_handle: ThreadHandle,
+        mutex_address: u64,
+        tag: u32,
+        result: u32,
+        memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        if mutex_address & 3 != 0 {
+            return Err(KernelError::Memory(MemoryError::UnalignedAddress {
+                address: mutex_address,
+            }));
+        }
+        let lock_word = memory.read_u32(mutex_address)?;
+        let already_waiting = self
+            .arbitration_waiters
+            .iter()
+            .any(|waiter| waiter.thread == thread_handle);
+        if already_waiting {
+            return Ok(());
+        }
+
+        self.arbitration_waiters
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.arbitration_waiters.push(ArbitrationWaiter {
+            thread: thread_handle,
+            address: mutex_address,
+            tag,
+            result,
+        });
+
+        let state = self.thread(thread_handle)?.state;
+        if !matches!(state, ThreadState::Waiting(_)) {
+            return Err(KernelError::InvalidThreadState {
+                handle: thread_handle.raw(),
+                state,
+            });
+        }
+        if lock_word != 0 {
+            memory.write_u32(mutex_address, lock_word | ARBITRATION_WAITERS_BIT)?;
+            if let Some(thread) = self.threads.get_mut(&thread_handle) {
+                thread.state = ThreadState::Waiting(WaitReason::Arbitration(mutex_address));
+                thread.wake_deadline_ns = None;
+            }
+        } else {
+            if let Some(thread) = self.threads.get_mut(&thread_handle) {
+                thread.state = ThreadState::Waiting(WaitReason::Arbitration(mutex_address));
+                thread.wake_deadline_ns = None;
+            }
+            self.handoff_mutex(mutex_address, memory)?;
+        }
+        Ok(())
+    }
+
+    fn wait_process_wide_key_atomic(
+        &mut self,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        let mutex_address = cpu.register(0).unwrap_or_default();
+        let key_address = cpu.register(1).unwrap_or_default();
+        let tag = cpu.register(2).unwrap_or_default() as u32;
+        let timeout_ns = cpu.register(3).unwrap_or_default() as i64;
+        if mutex_address & 3 != 0 || key_address & 3 != 0 {
+            cpu.set_register(0, u64::from(0xCC01_u32))?;
+            return Ok(SvcAction::Returned);
+        }
+        if timeout_ns < -1 {
+            cpu.set_register(0, u64::from(RESULT_INVALID_SIZE))?;
+            return Ok(SvcAction::Returned);
+        }
+        if timeout_ns == 0 {
+            cpu.set_register(0, u64::from(RESULT_TIMEOUT))?;
+            return Ok(SvcAction::Returned);
+        }
+
+        // Validate both guest words before changing the condition key or mutex.
+        if let Err(error) = memory.read_u32(mutex_address) {
+            cpu.set_register(0, u64::from(Self::arbitration_error_result(&error)))?;
+            return Ok(SvcAction::Returned);
+        }
+        if let Err(error) = memory.read_u32(key_address) {
+            cpu.set_register(0, u64::from(Self::arbitration_error_result(&error)))?;
+            return Ok(SvcAction::Returned);
+        }
+        self.process_wide_key_waiters
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+
+        let current = self.current_thread.ok_or(KernelError::NoCurrentThread)?;
+        let deadline = if timeout_ns == -1 {
+            None
+        } else {
+            Some(
+                self.clock_ns
+                    .checked_add(timeout_ns as u64)
+                    .ok_or(KernelError::InvalidWaitTimeout { timeout_ns })?,
+            )
+        };
+
+        // Queue the condition waiter and publish the key before releasing the mutex.
+        memory.write_u32(key_address, 1)?;
+        self.process_wide_key_waiters.push(ProcessWideKeyWaiter {
+            thread: current,
+            key_address,
+            mutex_address,
+            tag,
+        });
+        self.handoff_mutex(mutex_address, memory)?;
+
+        let thread = self
+            .threads
+            .get_mut(&current)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: current.raw(),
+            })?;
+        thread.state = ThreadState::Waiting(WaitReason::ProcessWideKey(key_address));
+        thread.wake_deadline_ns = deadline;
+        self.current_thread = None;
+        self.schedule_next()?;
+        Ok(SvcAction::Reschedule)
+    }
+
+    fn signal_process_wide_key(
+        &mut self,
+        key_address: u64,
+        count: i32,
+        memory: &mut GuestMemory,
+    ) -> Result<usize, KernelError> {
+        if key_address & 3 != 0 {
+            return Err(KernelError::Memory(MemoryError::UnalignedAddress {
+                address: key_address,
+            }));
+        }
+        let wake_limit = if count <= 0 {
+            usize::MAX
+        } else {
+            count as usize
+        };
+        let mut woken = 0;
+        while woken < wake_limit {
+            let Some(index) = self.best_process_wide_key_waiter_index(key_address) else {
+                break;
+            };
+            let waiter = self.process_wide_key_waiters.remove(index);
+            self.queue_mutex_reacquire(
+                waiter.thread,
+                waiter.mutex_address,
+                waiter.tag,
+                RESULT_SUCCESS,
+                memory,
+            )?;
+            woken += 1;
+        }
+        Ok(woken)
     }
 
     fn dispatch_wait_synchronization(
@@ -1679,6 +2122,162 @@ mod tests {
             }),
             Err(KernelError::MisalignedEntry { .. })
         ));
+    }
+
+    #[test]
+    fn arbitrate_lock_waits_until_unlock_hands_off_the_mutex(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{ARBITRATION_WAITERS_BIT, SVC_ARBITRATE_LOCK, SVC_ARBITRATE_UNLOCK};
+
+        let mut kernel = Kernel::new(0);
+        let owner = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(owner)?;
+        assert_eq!(kernel.schedule_next()?, Some(owner));
+
+        let waiter = kernel.create_thread(thread_info(1, -2))?;
+        kernel.start_thread(waiter)?;
+        assert_eq!(kernel.yield_current()?, Some(waiter));
+
+        let address = 0x100;
+        let tag = 0x8000_0000 | waiter.raw();
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(address, owner.raw() | ARBITRATION_WAITERS_BIT)?;
+        let mut waiter_cpu = Aarch64Cpu::new(0);
+        waiter_cpu.set_register(0, u64::from(owner.raw()))?;
+        waiter_cpu.set_register(1, address)?;
+        waiter_cpu.set_register(2, u64::from(tag))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_ARBITRATE_LOCK,
+                &mut waiter_cpu,
+                &mut memory,
+            )?,
+            SvcAction::Reschedule
+        );
+        assert_eq!(
+            kernel.thread(waiter)?.state(),
+            ThreadState::Waiting(WaitReason::Arbitration(address))
+        );
+        assert_eq!(kernel.current_thread(), Some(owner));
+
+        memory.write_u32(address, 0)?;
+        let mut owner_cpu = Aarch64Cpu::new(0);
+        owner_cpu.set_register(0, address)?;
+        kernel.dispatch_svc_with_memory(
+            SVC_ARBITRATE_UNLOCK,
+            &mut owner_cpu,
+            &mut memory,
+        )?;
+        assert_eq!(memory.read_u32(address)?, tag);
+
+        assert_eq!(kernel.yield_current()?, Some(waiter));
+        memory.write_u32(0, 0xD503_201F)?;
+        kernel.step_guest(&mut waiter_cpu, &mut memory)?;
+        assert_eq!(waiter_cpu.register(0), Some(0));
+        assert_eq!(kernel.thread(waiter)?.state(), ThreadState::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn process_wide_key_signal_wakes_waiter_after_mutex_reacquisition(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{
+            SVC_SIGNAL_PROCESS_WIDE_KEY, SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, RESULT_SUCCESS,
+        };
+
+        let mut kernel = Kernel::new(0);
+        let signaler = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(signaler)?;
+        assert_eq!(kernel.schedule_next()?, Some(signaler));
+        let waiter = kernel.create_thread(thread_info(1, -2))?;
+        kernel.start_thread(waiter)?;
+        assert_eq!(kernel.yield_current()?, Some(waiter));
+
+        let mutex_address = 0x100;
+        let key_address = 0x104;
+        let tag = 0x8000_0000 | waiter.raw();
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(mutex_address, tag)?;
+        memory.write_u32(key_address, 0)?;
+
+        let mut waiter_cpu = Aarch64Cpu::new(0);
+        waiter_cpu.set_register(0, mutex_address)?;
+        waiter_cpu.set_register(1, key_address)?;
+        waiter_cpu.set_register(2, u64::from(tag))?;
+        waiter_cpu.set_register(3, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC,
+                &mut waiter_cpu,
+                &mut memory,
+            )?,
+            SvcAction::Reschedule
+        );
+        assert_eq!(memory.read_u32(key_address)?, 1);
+        assert_eq!(memory.read_u32(mutex_address)?, 0);
+        assert_eq!(
+            kernel.thread(waiter)?.state(),
+            ThreadState::Waiting(WaitReason::ProcessWideKey(key_address))
+        );
+        assert_eq!(kernel.current_thread(), Some(signaler));
+
+        let mut signaler_cpu = Aarch64Cpu::new(0);
+        signaler_cpu.set_register(0, key_address)?;
+        signaler_cpu.set_register(1, u64::MAX)?; // count <= 0 wakes all
+        kernel.dispatch_svc_with_memory(
+            SVC_SIGNAL_PROCESS_WIDE_KEY,
+            &mut signaler_cpu,
+            &mut memory,
+        )?;
+        assert_eq!(signaler_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(memory.read_u32(mutex_address)?, tag);
+        assert_eq!(kernel.yield_current()?, Some(waiter));
+
+        memory.write_u32(0, 0xD503_201F)?;
+        kernel.step_guest(&mut waiter_cpu, &mut memory)?;
+        assert_eq!(waiter_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(())
+    }
+
+    #[test]
+    fn process_wide_key_timeout_reacquires_mutex_before_returning_timeout(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, RESULT_TIMEOUT};
+
+        let mut kernel = Kernel::new(0);
+        let signaler = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(signaler)?;
+        assert_eq!(kernel.schedule_next()?, Some(signaler));
+        let waiter = kernel.create_thread(thread_info(1, -2))?;
+        kernel.start_thread(waiter)?;
+        assert_eq!(kernel.yield_current()?, Some(waiter));
+
+        let mutex_address = 0x100;
+        let key_address = 0x104;
+        let tag = 0x8000_0000 | waiter.raw();
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(mutex_address, tag)?;
+        memory.write_u32(key_address, 0)?;
+
+        let mut waiter_cpu = Aarch64Cpu::new(0);
+        waiter_cpu.set_register(0, mutex_address)?;
+        waiter_cpu.set_register(1, key_address)?;
+        waiter_cpu.set_register(2, u64::from(tag))?;
+        waiter_cpu.set_register(3, 100)?;
+        kernel.dispatch_svc_with_memory(
+            SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC,
+            &mut waiter_cpu,
+            &mut memory,
+        )?;
+        assert_eq!(kernel.current_thread(), Some(signaler));
+
+        kernel.advance_time_with_memory(100, &mut memory)?;
+        assert_eq!(memory.read_u32(mutex_address)?, tag);
+        assert_eq!(kernel.yield_current()?, Some(waiter));
+        memory.write_u32(0, 0xD503_201F)?;
+        kernel.step_guest(&mut waiter_cpu, &mut memory)?;
+        assert_eq!(waiter_cpu.register(0), Some(u64::from(RESULT_TIMEOUT)));
+        Ok(())
     }
 
     #[test]
