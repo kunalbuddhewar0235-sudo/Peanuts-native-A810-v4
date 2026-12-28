@@ -8,35 +8,45 @@ A clean Rust-first Nintendo Switch 1 emulator research and implementation worksp
 - C++ and Kotlin are prohibited. Do not add C++, Kotlin, Java, JNI, or CMake dependencies.
 
 ## Project status
-The repository now contains the first executable CPU and guest-memory foundations. It is still an early emulator implementation, not a complete or game-compatible emulator.
+The workspace has executable guest-memory, AArch64 interpreter, and early Horizon kernel foundations. It is not yet a bootable, complete, or game-compatible emulator. No Android APK or physical-device validation is currently provided.
 
-### Implemented foundation
-- Sparse guest memory with a hard 4 GiB address-space limit, 4 KiB pages, lazy backing, explicit allocation errors, and checked range access.
-- Initial AArch64 interpreter with instruction fetch, register/SP state, NZCV flags, MOVZ, ADD/SUB immediate, B/BL, CBZ/CBNZ, BR/BLR/RET, and 32-/64-bit unsigned-offset LDR/STR.
-- Unit tests cover sparse memory, page-boundary access, bounds rejection, arithmetic, branches, loads/stores, unsupported instructions, and misaligned PC handling.
-- The CPU instruction subset is intentionally incomplete; unsupported encodings return an error rather than being treated as no-ops.
+## Implemented foundation
+
+### Guest memory
+- Sparse guest address space capped at 4 GiB, using lazily backed 4 KiB pages and fallible host allocations.
+- Checked guest range arithmetic and all-or-nothing allocation of missing pages before a write is applied.
+- Per-page read, write, and execute permissions; instruction fetch checks execute permission.
+- Modeled Uncached and PermissionLocked attributes, and a contiguous region query over matching page metadata.
+- Little-endian byte, halfword, word, and doubleword access.
+
+### AArch64 interpreter
+- Architectural x0-x30, SP, PC, and NZCV state.
+- Current instruction subset: NOP; MOVN/MOVZ/MOVK; ADD/SUB immediate and shifted-register; logical shifted-register; ADR/ADRP; B/BL, B.cond, CBZ/CBNZ; BR/BLR/RET; unsigned-offset byte/halfword/word/doubleword loads and stores; SVC trap reporting.
+- Unsupported encodings return explicit errors. This is a bring-up subset, not full ARMv8-A coverage.
+
+### Horizon kernel foundation
+Implemented SVC dispatch currently includes:
+- Process/memory: ExitProcess (0x07), SetHeapSize (0x01), SetMemoryPermission (0x02), SetMemoryAttribute (0x03), QueryMemory (0x06).
+- Threads: CreateThread (0x08), StartThread (0x09), ExitThread (0x0A), SleepThread (0x0B), GetThreadPriority (0x0C), SetThreadPriority (0x0D), GetThreadCoreMask (0x0E), SetThreadCoreMask (0x0F), GetCurrentProcessorNumber (0x10).
+- Events/synchronization: SignalEvent (0x11), ClearEvent (0x12), ResetSignal (0x17), WaitSynchronization (0x18), CancelSynchronization (0x19).
+- Priority/FIFO runnable-thread scheduling with core-affinity filtering, monotonic sleep deadlines, thread lifecycle states, manual/auto-reset events, FIFO mutex hand-off, synchronization wait completion, timeout, and cancellation.
+
+## Known limitations
+
+- This is not a complete Horizon ABI. HIPC/CMIF, service-manager sessions, the process/handle table, full context switching, arbitration SVCs (0x1A-0x1D), multi-core preemption, and many other kernel calls are not implemented.
+- MapMemory/UnmapMemory shared-page aliasing is not implemented. The guest memory model currently stores per-address-space page backing rather than shared physical page objects.
+- SetHeapSize currently tracks a bounded synthetic heap at a fixed base. It does not yet reproduce Horizon's ASLR-selected heap region, physical allocation, resource-limit accounting, or full memory-state transitions.
+- SetMemoryPermission and SetMemoryAttribute validate a restricted subset of flags. Memory-block state such as CanReprotect, Locked, and Uncached interaction is not fully represented.
+- QueryMemory returns a 0x28-byte MemoryInfo-compatible layout, but page-state output, IPC/device reference counts, and the complete Horizon memory map are not modeled. Some non-heap regions are represented as free in this early model.
+- Thread scheduling is a deterministic single-core model. It does not yet save/restore full guest CPU contexts across real multi-core execution or implement Horizon's preemption model.
 
 ## Architecture
-- **CPU:** ARMv8-A/AArch64 interpreter first; initial support includes MOVN/MOVZ/MOVK, logical shifted-register operations, conditional/unconditional branches, loads/stores and SVC trap reporting. Later AArch64 host JIT using Cranelift or a custom IR where supported.
-- **Kernel:** Initial SVC dispatch for thread lifecycle, sleep/yield and priority; priority/FIFO thread scheduler, timer wakeups, mutex hand-off and manual/auto-reset event primitives.
-- **Horizon HLE:** SVC dispatch, threads, synchronization, HIPC/CMIF, and services including sm, fssrv, nvdrv, nvnflinger, hid, audren, and hwopus.
+- **CPU:** ARMv8-A/AArch64 interpreter first; a host JIT is a later milestone.
+- **Kernel:** SVC dispatch, thread scheduling, synchronization, and future HIPC/CMIF and HLE service registry.
+- **Memory:** bounded sparse guest address spaces, page permissions and attributes; shared/transfer memory is future work.
 - **GPU:** Tegra X1 / Maxwell GPFIFO, DMA, engine registers, and shader decoding through typed SSA IR to SPIR-V for Vulkan.
-- **Memory:** guest virtual address spaces, page tables, R/W/X permissions, shared memory, and transfer memory.
 - **Loading and crypto:** NRO, NSO, NCA, NSP, and XCI parsing; AES-128 CTR/XTS using keys supplied by the user from their own console.
 - **Frontend/audio:** Rust UI and input, Vulkan presentation, audio backend and Opus decoding.
-
-## Workspace plan
-The workspace will be split into focused crates:
-1. cpu
-2. kernel
-3. memory
-4. gpu
-5. loader
-6. crypto
-7. audio
-8. frontend
-9. common
-10. test-support
 
 ## Build prerequisites
 - Rust toolchain 1.101.0 (or a compatible newer stable toolchain when explicitly adopted)
@@ -44,15 +54,14 @@ The workspace will be split into focused crates:
 - Platform-appropriate Rust windowing, input, and audio dependencies
 
 ## Development sequence
-1. Establish workspace, error types, logging, and deterministic tests.
-2. Implement guest memory and CPU interpreter foundations.
-3. Build SVC, thread scheduling and synchronization foundations.
-3. Add SVC, scheduler, synchronization, and IPC primitives.
-4. Implement filesystem and content-container parsing.
-5. Build Maxwell command decoding and shader translation incrementally.
-6. Integrate Vulkan resource management and presentation.
-7. Add audio and frontend integration.
-8. Validate on host and Android ARM64 with reproducible CI.
+1. Keep the workspace, error types, and deterministic tests healthy.
+2. Expand CPU coverage and complete architectural exception/context support.
+3. Complete Horizon memory-map, shared memory, transfer memory, and synchronization semantics.
+4. Implement HIPC/CMIF and core Horizon services.
+5. Implement filesystem and content-container parsing.
+6. Build Maxwell command decoding and shader translation incrementally.
+7. Integrate Vulkan resource management and presentation, then audio/frontend integration.
+8. Validate on host and Android ARM64 with reproducible CI and physical-device tests.
 
 ## Legal and security notes
 Use only firmware, keys, and game data that you are legally entitled to use. Never commit console keys, firmware dumps, copyrighted game content, decrypted executables, or personal secrets. See [SECURITY.md](SECURITY.md).
