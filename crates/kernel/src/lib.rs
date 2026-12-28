@@ -4820,16 +4820,25 @@ impl Kernel {
                 .active_request
                 .take()
                 .ok_or(KernelError::NoActiveSessionRequest)?;
-            let Some(client_thread) = request.client_thread else {
-                self.sessions[session_index].active_request = Some(request);
-                return Err(KernelError::SessionRemoteClosed);
-            };
-            let client_valid = self.threads.get(&client_thread).is_some_and(|client| {
-                client.state == ThreadState::Waiting(WaitReason::Ipc)
-                    && client.process_id == request.client_process_id
-                    && client.thread_local_region == Some(request.client_tls_address)
-            });
-            if !client_valid {
+            let client_thread = request.client_thread;
+            if let Some(client_thread) = client_thread {
+                let client_valid = self.threads.get(&client_thread).is_some_and(|client| {
+                    client.state == ThreadState::Waiting(WaitReason::Ipc)
+                        && client.process_id == request.client_process_id
+                        && client.thread_local_region == Some(request.client_tls_address)
+                });
+                if !client_valid {
+                    self.sessions[session_index].active_request = Some(request);
+                    return Err(KernelError::SessionRemoteClosed);
+                }
+            } else if let Some(event) = request.async_event_handle {
+                if !self.events.get(&event).is_some_and(|entry| {
+                    entry.owner_process_id == request.client_process_id
+                }) {
+                    self.sessions[session_index].active_request = Some(request);
+                    return Err(KernelError::SessionRemoteClosed);
+                }
+            } else {
                 self.sessions[session_index].active_request = Some(request);
                 return Err(KernelError::SessionRemoteClosed);
             }
@@ -4872,18 +4881,37 @@ impl Kernel {
                 return Err(error);
             }
 
-            let client =
-                self.threads
+            if let Some(client_thread) = client_thread {
+                let client = self
+                    .threads
                     .get_mut(&client_thread)
                     .ok_or(KernelError::InvalidThreadHandle {
                         handle: client_thread.raw(),
                     })?;
-            client.pending_ipc_response = Some(PendingIpcResponse {
-                request_id: request.id,
-                message: response,
-                buffer_writes,
-            });
-            self.wake_thread(client_thread)?;
+                client.pending_ipc_response = Some(PendingIpcResponse {
+                    request_id: request.id,
+                    message_address: request.client_buffer_address,
+                    message: response,
+                    buffer_writes,
+                });
+                self.wake_thread(client_thread)?;
+            } else {
+                let event = request
+                    .async_event_handle
+                    .ok_or(KernelError::SessionRemoteClosed)?;
+                self.pending_async_ipc_responses
+                    .try_reserve(1)
+                    .map_err(|_| KernelError::AllocationFailed)?;
+                self.pending_async_ipc_responses
+                    .push(PendingAsyncIpcResponse {
+                        client_process_id: request.client_process_id,
+                        message_address: request.client_buffer_address,
+                        message: response,
+                        buffer_writes,
+                        event_handle: event,
+                    });
+                self.signal_event(event)?;
+            }
         }
 
         for (index, handle) in handles.iter().copied().enumerate() {
@@ -6380,7 +6408,18 @@ impl Kernel {
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
-                    if event.owner_process_id == self.current_process_id && event.waiters.is_empty()
+                    let event_in_use = self.pending_async_ipc_responses.iter().any(|response| {
+                        response.event_handle == EventHandle(raw_handle)
+                    }) || self.sessions.iter().any(|session| {
+                        session.active_request.as_ref().is_some_and(|request| {
+                            request.async_event_handle == Some(EventHandle(raw_handle))
+                        }) || session.pending_requests.iter().any(|request| {
+                            request.async_event_handle == Some(EventHandle(raw_handle))
+                        })
+                    });
+                    if event.owner_process_id == self.current_process_id
+                        && event.waiters.is_empty()
+                        && !event_in_use
                     {
                         let owner = event.owner_process_id;
                         match self.adjust_process_resource_limit(
