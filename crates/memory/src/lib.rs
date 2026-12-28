@@ -345,6 +345,13 @@ impl GuestMemory {
         Ok(bytes[0])
     }
 
+    /// Reads one little-endian 16-bit halfword.
+    pub fn read_u16(&self, address: u64) -> Result<u16, MemoryError> {
+        let mut bytes = [0; 2];
+        self.read(address, &mut bytes)?;
+        Ok(u16::from_le_bytes(bytes))
+    }
+
     /// Reads one little-endian 32-bit word.
     pub fn read_u32(&self, address: u64) -> Result<u32, MemoryError> {
         let mut bytes = [0; 4];
@@ -362,6 +369,11 @@ impl GuestMemory {
     /// Writes one little-endian byte.
     pub fn write_u8(&mut self, address: u64, value: u8) -> Result<(), MemoryError> {
         self.write(address, &[value])
+    }
+
+    /// Writes one little-endian 16-bit halfword.
+    pub fn write_u16(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
+        self.write(address, &value.to_le_bytes())
     }
 
     /// Writes one little-endian 32-bit word.
