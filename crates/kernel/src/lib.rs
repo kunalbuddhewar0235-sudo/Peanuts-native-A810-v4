@@ -4555,14 +4555,7 @@ impl Kernel {
                         )
                     })
                 {
-                    if request.ipc_charge_bytes != 0 {
-                        self.release_process_memory(
-                            request.server_process_id,
-                            ProcessMemoryClass::Ipc,
-                            request.ipc_charge_bytes,
-                        )?;
-                        request.ipc_charge_bytes = 0;
-                    }
+                    self.release_ipc_buffer_mappings(&mut request, memory)?;
                     self.sessions[session_index]
                         .pending_requests
                         .push_front(request);
@@ -4748,7 +4741,14 @@ impl Kernel {
                     .active_request
                     .take()
                     .ok_or(KernelError::NoActiveSessionRequest)?;
-                let map_result = Self::map_ipc_buffers_to_server(&mut request, memory);
+                let map_result = Self::map_ipc_buffers_to_server(&mut request, memory).and_then(|()| {
+                    Self::map_ipc_pointer_buffers_to_server(
+                        &mut request,
+                        &wait.receive_list,
+                        wait.tls_address,
+                        memory,
+                    )
+                });
                 self.sessions[session_index].active_request = Some(request);
                 if let Err(error) = map_result {
                     if let Some(thread) = self.threads.get_mut(&handle) {
@@ -4776,10 +4776,10 @@ impl Kernel {
         } else if let Some(response) = response {
             let tls = tls.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
             let write_result = (|| -> Result<(), KernelError> {
+                memory.write(tls, &response.message)?;
                 for buffer in &response.buffer_writes {
                     memory.write(buffer.client_address, &buffer.bytes)?;
                 }
-                memory.write(tls, &response.message)?;
                 Ok(())
             })();
             if let Err(error) = write_result {
