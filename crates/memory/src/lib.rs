@@ -263,10 +263,8 @@ impl SharedMemory {
         let mut pages = Vec::new();
         pages.try_reserve_exact(page_count).map_err(|_| MemoryError::AllocationFailed)?;
         for _ in 0..page_count {
-            let mut data = Vec::new();
-            data.try_reserve_exact(PAGE_SIZE).map_err(|_| MemoryError::AllocationFailed)?;
-            data.resize(PAGE_SIZE, 0);
-            pages.push(Arc::new(RwLock::new(data)));
+            // Keep shared objects sparse: page contents are allocated only on first write.
+            pages.push(Arc::new(RwLock::new(Vec::new())));
         }
 
         Ok(Self {
@@ -447,8 +445,12 @@ impl GuestMemory {
 
             if let Some(page) = backing {
                 let data = page.read().map_err(|_| MemoryError::BackingStoreInvariant)?;
-                output[output_offset..output_offset + count]
-                    .copy_from_slice(&data[page_offset..page_offset + count]);
+                if data.is_empty() {
+                    output[output_offset..output_offset + count].fill(0);
+                } else {
+                    output[output_offset..output_offset + count]
+                        .copy_from_slice(&data[page_offset..page_offset + count]);
+                }
             } else {
                 output[output_offset..output_offset + count].fill(0);
             }
@@ -500,6 +502,10 @@ impl GuestMemory {
         pending_pages
             .try_reserve_exact(pages_touched)
             .map_err(|_| MemoryError::AllocationFailed)?;
+        let mut pending_shared_pages: Vec<(usize, Vec<u8>)> = Vec::new();
+        pending_shared_pages
+            .try_reserve_exact(pages_touched)
+            .map_err(|_| MemoryError::AllocationFailed)?;
 
         for page_number in first_page..=last_page {
             let segment_index = page_number / PAGES_PER_SEGMENT;
@@ -515,6 +521,22 @@ impl GuestMemory {
                     .map_err(|_| MemoryError::AllocationFailed)?;
                 page.resize(PAGE_SIZE, 0);
                 pending_pages.push((segment_index, page_index, Arc::new(RwLock::new(page))));
+            } else {
+                let frame = self.segments[segment_index]
+                    .as_ref()
+                    .and_then(|segment| segment[page_index])
+                    .ok_or(MemoryError::BackingStoreInvariant)?;
+                let backing = self.physical_pages.get(frame)
+                    .ok_or(MemoryError::BackingStoreInvariant)?;
+                if backing.read().map_err(|_| MemoryError::BackingStoreInvariant)?.is_empty()
+                    && !pending_shared_pages.iter().any(|(pending_frame, _)| *pending_frame == frame)
+                {
+                    let mut page = Vec::new();
+                    page.try_reserve_exact(PAGE_SIZE)
+                        .map_err(|_| MemoryError::AllocationFailed)?;
+                    page.resize(PAGE_SIZE, 0);
+                    pending_shared_pages.push((frame, page));
+                }
             }
         }
 
@@ -529,6 +551,14 @@ impl GuestMemory {
                 return Err(MemoryError::BackingStoreInvariant);
             };
             segment[page_index] = Some(frame_index);
+        }
+        for (frame, data) in pending_shared_pages {
+            let backing = self.physical_pages.get(frame)
+                .ok_or(MemoryError::BackingStoreInvariant)?;
+            let mut page = backing.write().map_err(|_| MemoryError::BackingStoreInvariant)?;
+            if page.is_empty() {
+                *page = data;
+            }
         }
 
         let mut current = address;
