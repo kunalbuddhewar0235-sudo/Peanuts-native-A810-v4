@@ -3376,6 +3376,315 @@ impl Kernel {
         Ok(message)
     }
 
+    fn ipc_source_state_flag(transfer_attributes: u8) -> Result<u32, KernelError> {
+        match transfer_attributes {
+            0 => Ok(MEMORY_STATE_FLAG_IPC_SEND_ALLOWED),
+            1 => Ok(MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE1),
+            3 => Ok(MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE3),
+            _ => Err(KernelError::UnsupportedIpcDescriptors),
+        }
+    }
+
+    fn ipc_target_memory_state(transfer_attributes: u8) -> Result<u32, KernelError> {
+        match transfer_attributes {
+            0 => Ok(MEMORY_STATE_IPC),
+            1 => Ok(MEMORY_STATE_NON_SECURE_IPC),
+            3 => Ok(MEMORY_STATE_NON_DEVICE_IPC),
+            _ => Err(KernelError::UnsupportedIpcDescriptors),
+        }
+    }
+
+    fn ipc_server_permissions(kind: ipc::MapDescriptorKind) -> MemoryPermissions {
+        match kind {
+            ipc::MapDescriptorKind::Send => MemoryPermissions::READ,
+            ipc::MapDescriptorKind::Receive | ipc::MapDescriptorKind::Exchange => {
+                MemoryPermissions::from_bits(3).unwrap_or(MemoryPermissions::ALL)
+            }
+        }
+    }
+
+    fn prepare_ipc_map_buffers(
+        memory: &GuestMemory,
+        descriptors: &[ipc::MapDescriptor],
+    ) -> Result<(Vec<KernelIpcMapBuffer>, u64), KernelError> {
+        let mut buffers = Vec::new();
+        buffers
+            .try_reserve_exact(descriptors.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let mut charge_bytes = 0_u64;
+
+        for descriptor in descriptors {
+            let source_state_flag =
+                Self::ipc_source_state_flag(descriptor.transfer_attributes)?;
+            let size = usize::try_from(descriptor.size)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            let end = descriptor
+                .address
+                .checked_add(descriptor.size)
+                .ok_or(KernelError::IpcBufferOutOfRange {
+                    address: descriptor.address,
+                    size: descriptor.size,
+                })?;
+            if descriptor.size == 0 || end > memory.guest_size() {
+                return Err(KernelError::IpcBufferOutOfRange {
+                    address: descriptor.address,
+                    size: descriptor.size,
+                });
+            }
+
+            let page_size = PAGE_SIZE as u64;
+            let page_mask = !(page_size - 1);
+            let first_page = descriptor.address & page_mask;
+            let last_page = (end - 1) & page_mask;
+            let client_offset = usize::try_from(descriptor.address - first_page)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            let span = client_offset
+                .checked_add(size)
+                .ok_or(KernelError::AllocationFailed)?;
+            let allocation_size = span
+                .div_ceil(PAGE_SIZE)
+                .checked_mul(PAGE_SIZE)
+                .ok_or(KernelError::AllocationFailed)?;
+
+            let required_permissions = match descriptor.kind {
+                ipc::MapDescriptorKind::Send => MemoryPermissions::READ.bits(),
+                ipc::MapDescriptorKind::Receive => MemoryPermissions::WRITE.bits(),
+                ipc::MapDescriptorKind::Exchange => {
+                    MemoryPermissions::READ.bits() | MemoryPermissions::WRITE.bits()
+                }
+            };
+            let mut page_address = first_page;
+            loop {
+                let region = memory.query_region(page_address)?;
+                if region.memory_state & source_state_flag == 0 {
+                    return Err(KernelError::IpcBufferStateDenied {
+                        address: page_address,
+                        actual: region.memory_state,
+                        required: source_state_flag,
+                    });
+                }
+                if region.attributes & 0x09 != 0 {
+                    return Err(KernelError::IpcBufferStateDenied {
+                        address: page_address,
+                        actual: u32::from(region.attributes),
+                        required: 0,
+                    });
+                }
+                let actual_permissions = region.permissions.bits();
+                if actual_permissions & required_permissions != required_permissions {
+                    return Err(KernelError::IpcBufferPermissionDenied {
+                        address: page_address,
+                        actual: actual_permissions,
+                        required: required_permissions,
+                    });
+                }
+                if page_address == last_page {
+                    break;
+                }
+                page_address = page_address
+                    .checked_add(page_size)
+                    .ok_or(KernelError::IpcBufferOutOfRange {
+                        address: descriptor.address,
+                        size: descriptor.size,
+                    })?;
+            }
+
+            charge_bytes = charge_bytes
+                .checked_add(
+                    u64::try_from(allocation_size)
+                        .map_err(|_| KernelError::AllocationFailed)?,
+                )
+                .ok_or(KernelError::AllocationFailed)?;
+            buffers.push(KernelIpcMapBuffer {
+                descriptor: *descriptor,
+                client_address: descriptor.address,
+                client_offset,
+                size,
+                allocation_size,
+                input_data: None,
+                server_base: None,
+                server_address: None,
+            });
+        }
+
+        Ok((buffers, charge_bytes))
+    }
+
+    fn snapshot_ipc_map_inputs(
+        memory: &GuestMemory,
+        buffers: &mut [KernelIpcMapBuffer],
+    ) -> Result<(), KernelError> {
+        for buffer in buffers {
+            if matches!(
+                buffer.descriptor.kind,
+                ipc::MapDescriptorKind::Send | ipc::MapDescriptorKind::Exchange
+            ) {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(buffer.size)
+                    .map_err(|_| KernelError::AllocationFailed)?;
+                bytes.resize(buffer.size, 0);
+                memory.read(buffer.client_address, &mut bytes)?;
+                buffer.input_data = Some(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn map_ipc_buffers_to_server(
+        request: &mut KernelIpcRequest,
+        server_memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        Self::validate_memory_owner(request.server_process_id, server_memory)?;
+        let mut allocated = Vec::new();
+        allocated
+            .try_reserve_exact(request.map_buffers.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+
+        let result = (|| {
+            for (index, buffer) in request.map_buffers.iter_mut().enumerate() {
+                if buffer.server_base.is_some() {
+                    continue;
+                }
+                let state = Self::ipc_target_memory_state(
+                    buffer.descriptor.transfer_attributes,
+                )?;
+                let base =
+                    server_memory.reserve_highest_free_range(buffer.allocation_size, state)?;
+                allocated.push((index, base, buffer.allocation_size, state));
+                let server_address = base
+                    .checked_add(buffer.client_offset as u64)
+                    .ok_or(KernelError::IpcBufferOutOfRange {
+                        address: base,
+                        size: buffer.size as u64,
+                    })?;
+
+                if let Some(input_data) = buffer.input_data.as_ref() {
+                    server_memory.write(server_address, input_data)?;
+                }
+                server_memory.set_permissions(
+                    base,
+                    buffer.allocation_size,
+                    Self::ipc_server_permissions(buffer.descriptor.kind),
+                )?;
+                ipc::rewrite_map_descriptor_address(
+                    &mut request.message,
+                    &buffer.descriptor,
+                    server_address,
+                )?;
+                buffer.server_base = Some(base);
+                buffer.server_address = Some(server_address);
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            let mut release_ranges = Vec::new();
+            release_ranges
+                .try_reserve_exact(allocated.len())
+                .map_err(|_| KernelError::AllocationFailed)?;
+            for (index, base, size, state) in allocated {
+                release_ranges.push((base, size, state));
+                let buffer = &mut request.map_buffers[index];
+                buffer.server_base = None;
+                buffer.server_address = None;
+                ipc::rewrite_map_descriptor_address(
+                    &mut request.message,
+                    &buffer.descriptor,
+                    buffer.client_address,
+                )?;
+            }
+            server_memory.release_memory_states_atomic(&release_ranges)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn collect_ipc_buffer_outputs(
+        request: &KernelIpcRequest,
+        server_memory: &mut GuestMemory,
+    ) -> Result<Vec<PendingIpcBufferWrite>, KernelError> {
+        let output_count = request
+            .map_buffers
+            .iter()
+            .filter(|buffer| {
+                matches!(
+                    buffer.descriptor.kind,
+                    ipc::MapDescriptorKind::Receive | ipc::MapDescriptorKind::Exchange
+                )
+            })
+            .count();
+        let mut writes = Vec::new();
+        writes
+            .try_reserve_exact(output_count)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        for buffer in &request.map_buffers {
+            if !matches!(
+                buffer.descriptor.kind,
+                ipc::MapDescriptorKind::Receive | ipc::MapDescriptorKind::Exchange
+            ) {
+                continue;
+            }
+            let base = buffer
+                .server_base
+                .ok_or(KernelError::UnsupportedIpcDescriptors)?;
+            let server_address = buffer
+                .server_address
+                .ok_or(KernelError::UnsupportedIpcDescriptors)?;
+            server_memory.set_permissions(
+                base,
+                buffer.allocation_size,
+                MemoryPermissions::ALL,
+            )?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(buffer.size)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            bytes.resize(buffer.size, 0);
+            server_memory.read(server_address, &mut bytes)?;
+            writes.push(PendingIpcBufferWrite {
+                client_address: buffer.client_address,
+                bytes,
+            });
+        }
+        Ok(writes)
+    }
+
+    fn release_ipc_buffer_mappings(
+        &mut self,
+        request: &mut KernelIpcRequest,
+        server_memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(request.map_buffers.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+        for buffer in &request.map_buffers {
+            if let Some(base) = buffer.server_base {
+                ranges.push((
+                    base,
+                    buffer.allocation_size,
+                    Self::ipc_target_memory_state(buffer.descriptor.transfer_attributes)?,
+                ));
+            }
+        }
+        server_memory.release_memory_states_atomic(&ranges)?;
+        if request.ipc_charge_bytes != 0 {
+            self.release_process_memory(
+                request.server_process_id,
+                ProcessMemoryClass::Ipc,
+                request.ipc_charge_bytes,
+            )?;
+            request.ipc_charge_bytes = 0;
+        }
+        for buffer in &mut request.map_buffers {
+            buffer.server_base = None;
+            buffer.server_address = None;
+            buffer.input_data = None;
+        }
+        Ok(())
+    }
+
     fn transfer_ipc_handles(
         &mut self,
         source_process: ProcessId,
