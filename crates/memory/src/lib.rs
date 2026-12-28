@@ -1941,6 +1941,62 @@ mod tests {
     }
 
     #[test]
+    fn transfer_memory_maps_shared_frames_and_blocks_close_until_unmapped() -> Result<(), Box<dyn Error>> {
+        let read_only = MemoryPermissions::READ;
+        let mut owner = GuestMemory::try_new(0x10_000)?;
+        let mut receiver = GuestMemory::try_new(0x10_000)?;
+        let source = 0x2000;
+        let destination = 0x6000;
+        owner.write_u32(source, 0xCAFE_BABE)?;
+        let transfer = owner.create_transfer_memory(source, PAGE_SIZE, read_only)?;
+
+        receiver.map_transfer_memory(destination, &transfer, PAGE_SIZE, read_only)?;
+        assert_eq!(transfer.mapping_count(), 1);
+        assert_eq!(receiver.read_u32(destination)?, 0xCAFE_BABE);
+        assert!(receiver.query_region(destination)?.is_transfer_memory);
+        assert!(matches!(
+            receiver.write_u8(destination, 0x55),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            receiver.map_transfer_memory(0x8000, &transfer, PAGE_SIZE * 2, read_only),
+            Err(MemoryError::InvalidAlignment { .. })
+        ));
+        assert!(matches!(
+            receiver.map_transfer_memory(0x8000, &transfer, PAGE_SIZE, MemoryPermissions::ALL),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        assert!(matches!(
+            owner.release_transfer_memory(&transfer),
+            Err(MemoryError::MappingConflict { .. })
+        ));
+
+        receiver.unmap_transfer_memory(destination, &transfer, PAGE_SIZE)?;
+        assert_eq!(transfer.mapping_count(), 0);
+        assert_eq!(receiver.resident_pages(), 0);
+        assert!(!receiver.query_region(destination)?.is_transfer_memory);
+        owner.release_transfer_memory(&transfer)?;
+        assert!(!owner.query_region(source)?.is_transfer_memory);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_transfer_mapping_address_space_releases_mapping_reference() -> Result<(), Box<dyn Error>> {
+        let read_only = MemoryPermissions::READ;
+        let mut owner = GuestMemory::try_new(0x10_000)?;
+        owner.write_u32(0x2000, 0x1234_5678)?;
+        let transfer = owner.create_transfer_memory(0x2000, PAGE_SIZE, read_only)?;
+        {
+            let mut receiver = GuestMemory::try_new(0x10_000)?;
+            receiver.map_transfer_memory(0x6000, &transfer, PAGE_SIZE, read_only)?;
+            assert_eq!(transfer.mapping_count(), 1);
+        }
+        assert_eq!(transfer.mapping_count(), 0);
+        owner.release_transfer_memory(&transfer)?;
+        Ok(())
+    }
+
+    #[test]
     fn transfer_memory_retains_existing_backing_and_checks_rights() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
