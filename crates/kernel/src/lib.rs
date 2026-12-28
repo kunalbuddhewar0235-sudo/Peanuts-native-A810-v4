@@ -4414,8 +4414,7 @@ impl Kernel {
         Ok(())
     }
 
-    /// Sends a synchronous CMIF request on a client session and blocks the caller
-    /// until the server replies. The request is read from the caller's ThreadLocalRegion.
+    /// Sends a synchronous CMIF request from the caller's TLS MessageBuffer.
     pub fn send_sync_request(
         &mut self,
         session_handle: u32,
@@ -4423,7 +4422,109 @@ impl Kernel {
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
         let (client_thread, tls_address) = self.current_thread_tls()?;
-        let mut message = Self::read_ipc_message(memory, tls_address)?;
+        self.send_ipc_request_from_buffer(
+            session_handle,
+            Some(client_thread),
+            tls_address,
+            ipc::HIPC_MESSAGE_BUFFER_SIZE,
+            tls_address,
+            None,
+            cpu,
+            memory,
+        )
+    }
+
+    /// Sends a synchronous CMIF request from a caller-supplied page-aligned buffer.
+    pub fn send_sync_request_with_user_buffer(
+        &mut self,
+        address: u64,
+        size: u64,
+        session_handle: u32,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        let (client_thread, tls_address) = self.current_thread_tls()?;
+        let size = Self::validate_ipc_user_buffer(memory, address, size)?;
+        self.send_ipc_request_from_buffer(
+            session_handle,
+            Some(client_thread),
+            address,
+            size,
+            tls_address,
+            None,
+            cpu,
+            memory,
+        )
+    }
+
+    /// Starts an asynchronous CMIF request and returns its auto-reset completion event.
+    pub fn send_async_request_with_user_buffer(
+        &mut self,
+        address: u64,
+        size: u64,
+        session_handle: u32,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<(SvcAction, EventHandle), KernelError> {
+        let (_caller_thread, tls_address) = self.current_thread_tls()?;
+        let size = Self::validate_ipc_user_buffer(memory, address, size)?;
+        let event = self.create_event(EventResetMode::Auto)?;
+        match self.send_ipc_request_from_buffer(
+            session_handle,
+            None,
+            address,
+            size,
+            tls_address,
+            Some(event),
+            cpu,
+            memory,
+        ) {
+            Ok(action) => Ok((action, event)),
+            Err(error) => {
+                self.discard_new_ipc_event(event)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn discard_new_ipc_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
+        let event = self
+            .events
+            .get(&handle)
+            .ok_or(KernelError::InvalidEventHandle { handle: handle.raw() })?;
+        if event.owner_process_id != self.current_process_id || !event.waiters.is_empty() {
+            return Err(KernelError::InvalidEventHandle { handle: handle.raw() });
+        }
+        let owner = event.owner_process_id;
+        self.adjust_process_resource_limit(owner, LimitableResource::EventCountMax, -1)?;
+        self.events.remove(&handle);
+        Ok(())
+    }
+
+    fn send_ipc_request_from_buffer(
+        &mut self,
+        session_handle: u32,
+        client_thread: Option<ThreadHandle>,
+        client_buffer_address: u64,
+        client_buffer_size: usize,
+        client_tls_address: u64,
+        async_event_handle: Option<EventHandle>,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        if client_thread.is_none() && async_event_handle.is_none() {
+            return Err(KernelError::AllocationFailed);
+        }
+        if let Some(event) = async_event_handle {
+            if !self
+                .events
+                .get(&event)
+                .is_some_and(|entry| entry.owner_process_id == self.current_process_id)
+            {
+                return Err(KernelError::InvalidEventHandle { handle: event.raw() });
+            }
+        }
+        let mut message = Self::read_ipc_message(memory, client_buffer_address)?;
         let (
             copy_handles,
             copy_offsets,
@@ -4559,8 +4660,11 @@ impl Kernel {
             id: request_id,
             client_process_id: self.current_process_id,
             server_process_id: server_process,
-            client_thread: Some(client_thread),
-            client_tls_address: tls_address,
+            client_thread,
+            client_tls_address,
+            client_buffer_address,
+            client_buffer_size,
+            async_event_handle,
             message,
             domain,
             map_buffers,
@@ -4610,18 +4714,23 @@ impl Kernel {
             self.wake_thread(server_thread)?;
         }
 
-        let client =
-            self.threads
+        if let Some(client_thread) = client_thread {
+            let client = self
+                .threads
                 .get_mut(&client_thread)
                 .ok_or(KernelError::InvalidThreadHandle {
                     handle: client_thread.raw(),
                 })?;
-        client.state = ThreadState::Waiting(WaitReason::Ipc);
-        client.wake_deadline_ns = None;
-        self.current_thread = None;
-        self.schedule_next()?;
-        let _ = cpu;
-        Ok(SvcAction::Reschedule)
+            client.state = ThreadState::Waiting(WaitReason::Ipc);
+            client.wake_deadline_ns = None;
+            self.current_thread = None;
+            self.schedule_next()?;
+            let _ = cpu;
+            Ok(SvcAction::Reschedule)
+        } else {
+            let _ = cpu;
+            Ok(SvcAction::Returned)
+        }
     }
 
     /// Replies to the active request (when reply_target is non-zero), then
