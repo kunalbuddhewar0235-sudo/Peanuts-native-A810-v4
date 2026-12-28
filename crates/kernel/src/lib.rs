@@ -1212,11 +1212,15 @@ impl Kernel {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                match self.arbitrate_lock(owner, address, tag, memory)? {
-                    SvcAction::Returned => cpu.set_register(0, u64::from(RESULT_SUCCESS))?,
-                    action @ SvcAction::Reschedule => return Ok(action),
-                    action => return Ok(action),
-                }
+                let result = match self.arbitrate_lock(owner, address, tag, memory) {
+                    Ok(SvcAction::Returned) => RESULT_SUCCESS,
+                    Ok(action @ SvcAction::Reschedule) => return Ok(action),
+                    Ok(action) => return Ok(action),
+                    Err(KernelError::InvalidThreadHandle { .. }) => RESULT_INVALID_HANDLE,
+                    Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                    Err(error) => return Err(error),
+                };
+                cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             SVC_ARBITRATE_UNLOCK => {
@@ -1285,33 +1289,6 @@ impl Kernel {
             .map(|(index, _)| index)
     }
 
-    fn wake_thread_with_result(
-        &mut self,
-        handle: ThreadHandle,
-        result: u32,
-        index: u64,
-    ) -> Result<(), KernelError> {
-        let state = self.thread(handle)?.state;
-        if !matches!(state, ThreadState::Waiting(_)) {
-            return Err(KernelError::InvalidThreadState {
-                handle: handle.raw(),
-                state,
-            });
-        }
-        let order = self.allocate_ready_order()?;
-        let thread = self
-            .threads
-            .get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle {
-                handle: handle.raw(),
-            })?;
-        thread.state = ThreadState::Runnable;
-        thread.ready_order = order;
-        thread.wake_deadline_ns = None;
-        thread.pending_svc_result = Some((result, index));
-        Ok(())
-    }
-
     fn arbitrate_lock(
         &mut self,
         owner_handle: u32,
@@ -1320,19 +1297,17 @@ impl Kernel {
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
         if address & 3 != 0 {
-            return Ok(SvcAction::Returned);
+            return Err(KernelError::Memory(MemoryError::UnalignedAddress {
+                address,
+            }));
         }
         if !self.threads.contains_key(&ThreadHandle(owner_handle)) {
-            return Ok(SvcAction::Unhandled { immediate: SVC_ARBITRATE_LOCK });
+            return Err(KernelError::InvalidThreadHandle {
+                handle: owner_handle,
+            });
         }
 
-        let lock_word = match memory.read_u32(address) {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = Self::arbitration_error_result(&error);
-                return Ok(SvcAction::Returned);
-            }
-        };
+        let lock_word = memory.read_u32(address)?;
         if lock_word != (owner_handle | ARBITRATION_WAITERS_BIT) {
             return Ok(SvcAction::Returned);
         }
@@ -1371,13 +1346,11 @@ impl Kernel {
         Ok(SvcAction::Reschedule)
     }
 
-    fn handoff_mutex(
-        &mut self,
-        address: u64,
-        memory: &mut GuestMemory,
-    ) -> Result<(), KernelError> {
+    fn handoff_mutex(&mut self, address: u64, memory: &mut GuestMemory) -> Result<(), KernelError> {
         if address & 3 != 0 {
-            return Err(KernelError::Memory(MemoryError::UnalignedAddress { address }));
+            return Err(KernelError::Memory(MemoryError::UnalignedAddress {
+                address,
+            }));
         }
         let Some(index) = self.best_arbitration_waiter_index(address) else {
             memory.write_u32(address, 0)?;
@@ -1389,9 +1362,7 @@ impl Kernel {
             .arbitration_waiters
             .iter()
             .enumerate()
-            .any(|(other_index, candidate)| {
-                other_index != index && candidate.address == address
-            });
+            .any(|(other_index, candidate)| other_index != index && candidate.address == address);
         let lock_word = waiter.tag
             | if remaining {
                 ARBITRATION_WAITERS_BIT
@@ -1402,12 +1373,12 @@ impl Kernel {
         memory.write_u32(address, lock_word)?;
 
         self.arbitration_waiters.remove(index);
-        let thread = self
-            .threads
-            .get_mut(&waiter.thread)
-            .ok_or(KernelError::InvalidThreadHandle {
-                handle: waiter.thread.raw(),
-            })?;
+        let thread =
+            self.threads
+                .get_mut(&waiter.thread)
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: waiter.thread.raw(),
+                })?;
         thread.state = ThreadState::Runnable;
         thread.ready_order = ready_order;
         thread.wake_deadline_ns = None;
@@ -2125,8 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn arbitrate_lock_waits_until_unlock_hands_off_the_mutex(
-    ) -> Result<(), Box<dyn Error>> {
+    fn arbitrate_lock_waits_until_unlock_hands_off_the_mutex() -> Result<(), Box<dyn Error>> {
         use super::{ARBITRATION_WAITERS_BIT, SVC_ARBITRATE_LOCK, SVC_ARBITRATE_UNLOCK};
 
         let mut kernel = Kernel::new(0);
@@ -2147,11 +2117,7 @@ mod tests {
         waiter_cpu.set_register(1, address)?;
         waiter_cpu.set_register(2, u64::from(tag))?;
         assert_eq!(
-            kernel.dispatch_svc_with_memory(
-                SVC_ARBITRATE_LOCK,
-                &mut waiter_cpu,
-                &mut memory,
-            )?,
+            kernel.dispatch_svc_with_memory(SVC_ARBITRATE_LOCK, &mut waiter_cpu, &mut memory,)?,
             SvcAction::Reschedule
         );
         assert_eq!(
@@ -2163,11 +2129,7 @@ mod tests {
         memory.write_u32(address, 0)?;
         let mut owner_cpu = Aarch64Cpu::new(0);
         owner_cpu.set_register(0, address)?;
-        kernel.dispatch_svc_with_memory(
-            SVC_ARBITRATE_UNLOCK,
-            &mut owner_cpu,
-            &mut memory,
-        )?;
+        kernel.dispatch_svc_with_memory(SVC_ARBITRATE_UNLOCK, &mut owner_cpu, &mut memory)?;
         assert_eq!(memory.read_u32(address)?, tag);
 
         assert_eq!(kernel.yield_current()?, Some(waiter));
@@ -2179,10 +2141,10 @@ mod tests {
     }
 
     #[test]
-    fn process_wide_key_signal_wakes_waiter_after_mutex_reacquisition(
-    ) -> Result<(), Box<dyn Error>> {
+    fn process_wide_key_signal_wakes_waiter_after_mutex_reacquisition() -> Result<(), Box<dyn Error>>
+    {
         use super::{
-            SVC_SIGNAL_PROCESS_WIDE_KEY, SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, RESULT_SUCCESS,
+            RESULT_SUCCESS, SVC_SIGNAL_PROCESS_WIDE_KEY, SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC,
         };
 
         let mut kernel = Kernel::new(0);
@@ -2240,9 +2202,9 @@ mod tests {
     }
 
     #[test]
-    fn process_wide_key_timeout_reacquires_mutex_before_returning_timeout(
-    ) -> Result<(), Box<dyn Error>> {
-        use super::{SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC, RESULT_TIMEOUT};
+    fn process_wide_key_timeout_reacquires_mutex_before_returning_timeout()
+    -> Result<(), Box<dyn Error>> {
+        use super::{RESULT_TIMEOUT, SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC};
 
         let mut kernel = Kernel::new(0);
         let signaler = kernel.create_thread(thread_info(5, -2))?;
