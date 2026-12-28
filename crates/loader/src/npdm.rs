@@ -598,6 +598,7 @@ mod tests {
         ));
         let mut overlap = synthetic_npdm();
         put_u32(&mut overlap, 0x78, 0x120);
+        put_u32(&mut overlap, 0x7C, 0x10);
         assert!(matches!(
             NpdmInfo::parse(&overlap),
             Err(NpdmError::OverlappingSections)
