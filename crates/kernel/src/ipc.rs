@@ -676,6 +676,8 @@ mod tests {
             data[8..12].copy_from_slice(&((1_u32 << 1) | (1_u32 << 5)).to_le_bytes());
             data[12..16].copy_from_slice(&0x1234_u32.to_le_bytes());
             data[16..20].copy_from_slice(&0x5678_u32.to_le_bytes());
+            data[20..24].copy_from_slice(&(4_u32 << 16).to_le_bytes());
+            data[24..28].copy_from_slice(&0x2000_u32.to_le_bytes());
         } else {
             data[0..4].copy_from_slice(&0x4_u32.to_le_bytes());
             data[4..8].copy_from_slice(&6_u32.to_le_bytes());
@@ -708,6 +710,9 @@ mod tests {
         assert_eq!(hipc.move_handles, vec![0x5678]);
         assert_eq!(hipc.copy_handle_offsets, vec![12]);
         assert_eq!(hipc.move_handle_offsets, vec![16]);
+        assert_eq!(hipc.pointer_descriptors.len(), 1);
+        assert_eq!(hipc.pointer_descriptors[0].address, 0x2000);
+        assert_eq!(hipc.pointer_descriptors[0].size, 4);
         assert_eq!(hipc.raw_data_offset, 32);
         assert!(CmifRequest::parse(&hipc).is_ok());
     }
