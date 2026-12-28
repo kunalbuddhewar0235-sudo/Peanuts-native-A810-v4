@@ -4442,6 +4442,7 @@ mod tests {
         let raw_handle = cpu.register(1).unwrap_or_default() as u32;
         assert_ne!(raw_handle, 0);
         let handle = MemoryHandle(raw_handle);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
 
         cpu.set_register(0, u64::from(raw_handle))?;
         cpu.set_register(1, mapped_address)?;
@@ -4449,6 +4450,7 @@ mod tests {
         cpu.set_register(3, 3)?; // creator's local permission mask
         kernel.dispatch_svc_with_memory(SVC_MAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x2000);
         assert!(memory.query_region(mapped_address)?.is_shared_memory);
         memory.write_u32(mapped_address, 0x1234_5678)?;
         assert_eq!(memory.read_u32(mapped_address)?, 0x1234_5678);
@@ -4467,12 +4469,14 @@ mod tests {
         cpu.set_register(2, 0x1000)?;
         kernel.dispatch_svc_with_memory(SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
         assert!(!memory.query_region(mapped_address)?.is_shared_memory);
 
         cpu.set_register(0, u64::from(raw_handle))?;
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(0));
         assert!(kernel.shared_memory(handle).is_none());
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0);
 
         cpu.set_register(0, u64::MAX)?;
         cpu.set_register(1, mapped_address)?;
@@ -4595,6 +4599,7 @@ mod tests {
         assert_eq!(cpu.register(1), Some(0x20_0000));
         assert_eq!(kernel.process(owner)?.heap(), (0x20_0000, 0x20_0000));
         assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0x20_0000);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x20_0000);
         assert_eq!(
             owner_memory.query_region(0x20_0000)?.memory_state,
             MEMORY_STATE_HEAP
@@ -4611,6 +4616,7 @@ mod tests {
         assert_eq!(cpu.register(1), Some(0x40_0000));
         assert_eq!(kernel.process(receiver)?.heap(), (0x40_0000, 0x20_0000));
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0x20_0000);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x40_0000);
         assert_eq!(
             receiver_memory.query_region(0x40_0000)?.memory_state,
             MEMORY_STATE_HEAP
@@ -4628,6 +4634,7 @@ mod tests {
         assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0);
         assert_eq!(owner_memory.query_region(0x20_0000)?.memory_state, 0);
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0x20_0000);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x20_0000);
         assert_eq!(
             receiver_memory.query_region(0x40_0000)?.memory_state,
             MEMORY_STATE_HEAP
@@ -4690,6 +4697,7 @@ mod tests {
         assert_eq!(cpu.register(0), Some(0));
         let owner_handle = MemoryHandle(cpu.register(1).unwrap_or_default() as u32);
         let receiver_handle = kernel.duplicate_memory_handle(owner, receiver, owner_handle)?;
+        assert_eq!(kernel.memory_pool_usage().application_bytes, PAGE_SIZE as u64);
 
         cpu.set_register(0, u64::from(owner_handle.raw()))?;
         kernel.dispatch_svc_for_process(owner, SVC_CLOSE_HANDLE, &mut cpu)?;
@@ -4699,6 +4707,7 @@ mod tests {
             kernel.process(owner)?.memory_usage_bytes(),
             PAGE_SIZE as u64
         );
+        assert_eq!(kernel.memory_pool_usage().application_bytes, PAGE_SIZE as u64);
         assert!(kernel.shared_memory(owner_handle).is_none());
 
         kernel.set_current_process(receiver)?;
@@ -4712,6 +4721,7 @@ mod tests {
         kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0);
         kernel.destroy_process(owner)?;
         assert!(matches!(
             kernel.process(owner),
