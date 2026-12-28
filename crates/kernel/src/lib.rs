@@ -8210,6 +8210,8 @@ mod hipc_transport_tests {
         let mut server_memory = GuestMemory::try_new(0x10000)?;
         server_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         server_memory.reserve_memory_state(0x3000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        server_memory.reserve_memory_state(0x4000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        server_memory.write_u32(0x4000, server_session)?;
         let mut client_memory = GuestMemory::try_new(0x10000)?;
         client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
 
@@ -8222,12 +8224,14 @@ mod hipc_transport_tests {
         assert_eq!(kernel.schedule_next()?, Some(server_thread));
 
         // Server blocks in ReplyAndReceive with no queued command yet.
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
         assert_eq!(
-            kernel.reply_and_receive(
-                &[server_session],
-                0,
-                -1,
-                0x3000,
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
                 &mut server_cpu,
                 &mut server_memory,
             )?,
@@ -8244,8 +8248,13 @@ mod hipc_transport_tests {
 
         let request = cmif_message(b"SFCI", 0x2A);
         client_memory.write(0x2000, &request)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
         assert_eq!(
-            kernel.send_sync_request(client_session, &mut client_cpu, &mut client_memory)?,
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
             super::SvcAction::Reschedule
         );
         assert_eq!(kernel.current_thread, Some(server_thread));
@@ -8262,12 +8271,14 @@ mod hipc_transport_tests {
         // A minimal SFCO response is written by the server service handler.
         let response = cmif_message(b"SFCO", 0);
         server_memory.write(0x2000, &response)?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
         assert_eq!(
-            kernel.reply_and_receive(
-                &[server_session],
-                server_session,
-                0,
-                0x3000,
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
                 &mut server_cpu,
                 &mut server_memory,
             )?,
