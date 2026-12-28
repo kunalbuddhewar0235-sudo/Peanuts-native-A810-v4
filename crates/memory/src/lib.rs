@@ -1576,6 +1576,7 @@ impl GuestMemory {
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
+                || self.page_transfer_mapping[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: (page as u64) * PAGE_SIZE as u64,
