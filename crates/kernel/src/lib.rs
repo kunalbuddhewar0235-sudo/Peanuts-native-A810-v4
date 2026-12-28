@@ -29,6 +29,10 @@ pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
 pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
 /// Horizon SVC number: change memory attributes.
 pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
+/// Horizon SVC number: map pages from one guest address to another.
+pub const SVC_MAP_MEMORY: u16 = 0x04;
+/// Horizon SVC number: unmap a previously aliased guest range.
+pub const SVC_UNMAP_MEMORY: u16 = 0x05;
 /// Horizon SVC number: query memory metadata.
 pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// Horizon SVC number: get a thread's core affinity.
@@ -801,6 +805,9 @@ impl Kernel {
             }
             MemoryError::UnalignedAddress { .. } => 0xCC01,
             MemoryError::InvalidAlignment { .. } => RESULT_INVALID_SIZE,
+            MemoryError::UnbackedPage { .. }
+            | MemoryError::MappingConflict { .. }
+            | MemoryError::OverlappingMapping { .. } => RESULT_INVALID_MEMORY_STATE,
             MemoryError::InvalidPermission { .. } => 0xD801,
             _ => RESULT_INVALID_MEMORY_STATE,
         }
@@ -810,7 +817,9 @@ impl Kernel {
         let region = memory.query_region(address)?;
         let heap_end = self.heap_base.saturating_add(self.heap_size);
         let (base, size, memory_type) =
-            if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
+            if region.is_mapped_alias {
+                (region.base_address, region.size, 0x0000_0007_u32)
+            } else if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
                 (
                     region.base_address.max(self.heap_base),
                     region
@@ -951,6 +960,34 @@ impl Kernel {
                 } else {
                     0xD801
                 };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_MAP_MEMORY => {
+                let destination = cpu.register(0).unwrap_or_default();
+                let source = cpu.register(1).unwrap_or_default();
+                let length = usize::try_from(cpu.register(2).unwrap_or_default())
+                    .unwrap_or(usize::MAX);
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = memory
+                    .map_memory(destination, source, length)
+                    .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS);
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_UNMAP_MEMORY => {
+                let destination = cpu.register(0).unwrap_or_default();
+                let source = cpu.register(1).unwrap_or_default();
+                let length = usize::try_from(cpu.register(2).unwrap_or_default())
+                    .unwrap_or(usize::MAX);
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = memory
+                    .unmap_memory(destination, source, length)
+                    .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS);
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
@@ -1643,6 +1680,33 @@ mod tests {
             }),
             Err(KernelError::MisalignedEntry { .. })
         ));
+    }
+
+    #[test]
+    fn map_memory_svc_maps_shared_frames_and_unmap_restores_source(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{SVC_MAP_MEMORY, SVC_UNMAP_MEMORY};
+
+        let mut kernel = Kernel::new(0);
+        let mut memory = GuestMemory::try_new(0x20_000)?;
+        let source = 0x1000;
+        let destination = 0x8000;
+        memory.write_u32(source, 0x1234_5678)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        cpu.set_register(0, destination)?;
+        cpu.set_register(1, source)?;
+        cpu.set_register(2, 0x1000)?;
+        kernel.dispatch_svc_with_memory(SVC_MAP_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(memory.read_u32(destination)?, 0x1234_5678);
+
+        memory.write_u32(destination, 0xCAFE_BABE)?;
+        kernel.dispatch_svc_with_memory(SVC_UNMAP_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(memory.read_u32(source)?, 0xCAFE_BABE);
+        assert_eq!(memory.read_u32(destination)?, 0);
+        Ok(())
     }
 
     #[test]
