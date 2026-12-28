@@ -1026,13 +1026,17 @@ impl Kernel {
             }
             SVC_RESET_SIGNAL => {
                 let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
-                match self.events.get_mut(&handle) {
-                    Some(event) if event.clear_if_signaled() => {
-                        cpu.set_register(0, u64::from(RESULT_SUCCESS))?
+                let result = match self.events.get_mut(&handle) {
+                    Some(event) => {
+                        if event.clear_if_signaled() {
+                            RESULT_SUCCESS
+                        } else {
+                            RESULT_INVALID_STATE
+                        }
                     }
-                    Some(_) => cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?,
-                    None => cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?,
-                }
+                    None => RESULT_INVALID_HANDLE,
+                };
+                cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             SVC_WAIT_SYNCHRONIZATION => {
@@ -1423,7 +1427,7 @@ impl KernelEvent {
 #[cfg(test)]
 mod tests {
     use super::{
-        EventResetMode, EventWait, Kernel, KernelError, KernelEvent, KernelMutex, MutexAcquire,
+        EventHandle, EventResetMode, EventWait, Kernel, KernelError, KernelEvent, KernelMutex, MutexAcquire,
         SVC_CREATE_THREAD, SVC_EXIT_THREAD, SVC_GET_THREAD_PRIORITY, SVC_SET_THREAD_PRIORITY,
         SVC_SLEEP_THREAD, SVC_START_THREAD, ThreadCreateInfo, ThreadHandle, ThreadState,
         WaitReason,
