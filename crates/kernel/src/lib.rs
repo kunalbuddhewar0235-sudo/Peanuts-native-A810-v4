@@ -2269,6 +2269,11 @@ impl Kernel {
         };
 
         let raw = self.allocate_handle()?;
+        self.adjust_process_resource_limit(
+            self.current_process_id,
+            LimitableResource::ThreadCountMax,
+            1,
+        )?;
         let handle = ThreadHandle(raw);
         self.threads.insert(
             handle,
@@ -2516,6 +2521,18 @@ impl Kernel {
             .current_thread
             .take()
             .ok_or(KernelError::NoCurrentThread)?;
+        let process_id = self
+            .threads
+            .get(&handle)
+            .map(|thread| thread.process_id)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
+        self.adjust_process_resource_limit(
+            process_id,
+            LimitableResource::ThreadCountMax,
+            -1,
+        )?;
         let thread = self
             .threads
             .get_mut(&handle)
@@ -2881,6 +2898,70 @@ impl Kernel {
         mut memory: Option<&mut GuestMemory>,
     ) -> Result<SvcAction, KernelError> {
         match immediate {
+            SVC_CREATE_RESOURCE_LIMIT => {
+                let result = match self.create_resource_limit() {
+                    Ok(handle) => {
+                        cpu.set_register(1, u64::from(handle.raw()))?;
+                        RESULT_SUCCESS
+                    }
+                    Err(_) => RESULT_INVALID_STATE,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE => {
+                let handle = ResourceLimitHandle(cpu.register(0).unwrap_or_default() as u32);
+                let resource = LimitableResource::try_from(
+                    cpu.register(1).unwrap_or_default() as u32,
+                );
+                let limit = cpu.register(2).unwrap_or_default() as i64;
+                let result = match resource {
+                    Ok(resource) => match self.set_resource_limit_limit_value(handle, resource, limit) {
+                        Ok(()) => RESULT_SUCCESS,
+                        Err(KernelError::InvalidResourceLimitHandle { .. }) => RESULT_INVALID_HANDLE,
+                        Err(KernelError::ResourceLimitOwnerMismatch { .. }) => RESULT_INVALID_HANDLE,
+                        Err(_) => RESULT_INVALID_STATE,
+                    },
+                    Err(_) => 0xD801,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE
+            | SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE
+            | SVC_GET_RESOURCE_LIMIT_PEAK_VALUE => {
+                let handle = ResourceLimitHandle(cpu.register(1).unwrap_or_default() as u32);
+                let resource = LimitableResource::try_from(
+                    cpu.register(2).unwrap_or_default() as u32,
+                );
+                let value = match resource {
+                    Ok(resource) => match immediate {
+                        SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE => {
+                            self.get_resource_limit_limit_value(handle, resource)
+                        }
+                        SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE => {
+                            self.get_resource_limit_current_value(handle, resource)
+                        }
+                        SVC_GET_RESOURCE_LIMIT_PEAK_VALUE => {
+                            self.get_resource_limit_peak_value(handle, resource)
+                        }
+                        _ => unreachable!(),
+                    },
+                    Err(error) => Err(error),
+                };
+                match value {
+                    Ok(value) => {
+                        cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                        cpu.set_register(1, value as u64)?;
+                    }
+                    Err(KernelError::InvalidResourceLimitHandle { .. })
+                    | Err(KernelError::ResourceLimitOwnerMismatch { .. }) => {
+                        cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                    }
+                    Err(_) => cpu.set_register(0, u64::from(0xD801_u32))?,
+                }
+                Ok(SvcAction::Returned)
+            }
             SVC_SET_HEAP_SIZE => {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
@@ -3440,11 +3521,30 @@ impl Kernel {
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
-                    if event.waiters.is_empty() {
-                        self.events.remove(&EventHandle(raw_handle));
-                        RESULT_SUCCESS
+                    if event.owner_process_id == self.current_process_id && event.waiters.is_empty() {
+                        let owner = event.owner_process_id;
+                        match self.adjust_process_resource_limit(
+                            owner,
+                            LimitableResource::EventCountMax,
+                            -1,
+                        ) {
+                            Ok(()) => {
+                                self.events.remove(&EventHandle(raw_handle));
+                                RESULT_SUCCESS
+                            }
+                            Err(_) => RESULT_INVALID_STATE,
+                        }
                     } else {
                         RESULT_INVALID_STATE
+                    }
+                } else if self
+                    .resource_limits
+                    .iter()
+                    .any(|entry| entry.handle.raw() == raw_handle && entry.handle_open)
+                {
+                    match self.close_resource_limit_handle(ResourceLimitHandle(raw_handle)) {
+                        Ok(()) => RESULT_SUCCESS,
+                        Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else {
                     RESULT_INVALID_HANDLE
