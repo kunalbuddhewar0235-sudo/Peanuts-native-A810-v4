@@ -1513,6 +1513,36 @@ mod tests {
     }
 
     #[test]
+    fn dropping_address_space_releases_shared_mapping_reference() -> Result<(), Box<dyn Error>> {
+        let permissions = MemoryPermissions::from_bits(3)
+            .ok_or_else(|| std::io::Error::other("invalid test permissions"))?;
+        let shared = SharedMemory::try_new(PAGE_SIZE, permissions, permissions)?;
+        {
+            let mut memory = GuestMemory::try_new(0x10_000)?;
+            memory.map_shared_memory(0x4000, &shared, permissions)?;
+            assert_eq!(shared.mapping_count(), 1);
+        }
+        assert_eq!(shared.mapping_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_memory_rejects_write_only_and_executable_permissions() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x2000;
+        memory.write_u32(address, 0x1234_5678)?;
+        assert!(matches!(
+            memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::WRITE),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        assert!(matches!(
+            memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::ALL),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn transfer_memory_retains_existing_backing_and_checks_rights() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
