@@ -63,6 +63,10 @@ pub const SVC_REPLY_AND_RECEIVE: u16 = 0x43;
 pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1F;
 /// Horizon SVC: send a synchronous IPC request (0x21).
 pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
+/// Horizon SVC: send a synchronous IPC request through a page-aligned user buffer (0x22).
+pub const SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER: u16 = 0x22;
+/// Horizon SVC: send an asynchronous IPC request through a user buffer (0x23).
+pub const SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER: u16 = 0x23;
 /// Horizon SVC: create a server/client port pair (0x70).
 pub const SVC_CREATE_PORT: u16 = 0x70;
 /// Horizon SVC: register a named server port (0x71).
@@ -922,6 +926,9 @@ struct KernelIpcRequest {
     server_process_id: ProcessId,
     client_thread: Option<ThreadHandle>,
     client_tls_address: u64,
+    client_buffer_address: u64,
+    client_buffer_size: usize,
+    async_event_handle: Option<EventHandle>,
     message: Vec<u8>,
     domain: Option<KernelIpcDomainRequest>,
     map_buffers: Vec<KernelIpcMapBuffer>,
@@ -970,8 +977,18 @@ struct PendingIpcBufferWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingIpcResponse {
     request_id: u64,
+    message_address: u64,
     message: Vec<u8>,
     buffer_writes: Vec<PendingIpcBufferWrite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAsyncIpcResponse {
+    client_process_id: ProcessId,
+    message_address: u64,
+    message: Vec<u8>,
+    buffer_writes: Vec<PendingIpcBufferWrite>,
+    event_handle: EventHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1249,6 +1266,16 @@ pub enum KernelError {
     NoActiveSessionRequest,
     /// The current transport path cannot process pointer or receive-list descriptors.
     UnsupportedIpcDescriptors,
+    /// A user IPC command buffer address is not 4 KiB aligned.
+    InvalidIpcUserBufferAddress {
+        /// Rejected guest virtual address.
+        address: u64,
+    },
+    /// A user IPC command buffer size is zero or not 4 KiB aligned.
+    InvalidIpcUserBufferSize {
+        /// Rejected byte length.
+        size: u64,
+    },
     /// A HIPC pointer buffer cannot be placed in the receiver's advertised receive list.
     IpcPointerReceiveListExhausted {
         /// Requested pointer-transfer size.
@@ -1530,6 +1557,12 @@ impl fmt::Display for KernelError {
                     "HIPC pointer and receive-list descriptors are not supported by this transport path"
                 )
             }
+            Self::InvalidIpcUserBufferAddress { address } => {
+                write!(f, "IPC user buffer address {address:#x} is not 4 KiB aligned")
+            }
+            Self::InvalidIpcUserBufferSize { size } => {
+                write!(f, "IPC user buffer size {size:#x} is invalid or not 4 KiB aligned")
+            }
             Self::IpcPointerReceiveListExhausted { size } => write!(
                 f,
                 "HIPC receive list has no buffer for a {size:#x}-byte pointer transfer"
@@ -1710,6 +1743,7 @@ pub struct Kernel {
     next_session_id: u64,
     next_port_id: u64,
     next_ipc_request_id: u64,
+    pending_async_ipc_responses: Vec<PendingAsyncIpcResponse>,
     temporary_memory_borrows: Vec<TemporaryMemoryBorrowRecord>,
     next_temporary_memory_borrow_id: u64,
     shared_memories: Vec<KernelSharedMemoryObject>,
@@ -1748,6 +1782,7 @@ impl Kernel {
             next_session_id: 1,
             next_port_id: 1,
             next_ipc_request_id: 1,
+            pending_async_ipc_responses: Vec::new(),
             temporary_memory_borrows: Vec::new(),
             next_temporary_memory_borrow_id: 1,
             shared_memories: Vec::new(),
@@ -3650,6 +3685,29 @@ impl Kernel {
                 Ok(entry.address)
             }
         }
+    }
+
+    fn validate_ipc_user_buffer(
+        memory: &GuestMemory,
+        address: u64,
+        size: u64,
+    ) -> Result<usize, KernelError> {
+        if !address.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(KernelError::InvalidIpcUserBufferAddress { address });
+        }
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(KernelError::InvalidIpcUserBufferSize { size });
+        }
+        let size_usize = usize::try_from(size).map_err(|_| KernelError::InvalidIpcUserBufferSize {
+            size,
+        })?;
+        Self::validate_ipc_pointer_range(
+            memory,
+            address,
+            size_usize,
+            MemoryPermissions::READ.bits() | MemoryPermissions::WRITE.bits(),
+        )?;
+        Ok(size_usize)
     }
 
     fn prepare_ipc_pointer_buffers(
