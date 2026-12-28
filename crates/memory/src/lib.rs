@@ -18,6 +18,48 @@ pub const PAGES_PER_SEGMENT: usize = 1024;
 type Page = Vec<u8>;
 type Segment = Vec<Option<Page>>;
 
+/// Guest page access permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPermissions(u8);
+
+impl MemoryPermissions {
+    /// Read access.
+    pub const READ: Self = Self(1);
+    /// Write access.
+    pub const WRITE: Self = Self(2);
+    /// Instruction execution access.
+    pub const EXECUTE: Self = Self(4);
+    /// Read, write, and execute access.
+    pub const ALL: Self = Self(7);
+
+    /// Constructs permissions from Horizon's low three permission bits.
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !7 == 0 { Some(Self(bits)) } else { None }
+    }
+
+    /// Returns the raw low three permission bits.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    const fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
+}
+
+/// Contiguous guest-memory metadata returned by a memory query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRegionInfo {
+    /// First address in the contiguous region.
+    pub base_address: u64,
+    /// Number of bytes in the contiguous region.
+    pub size: u64,
+    /// Low three R/W/X bits.
+    pub permissions: MemoryPermissions,
+    /// Horizon memory-attribute bits modeled by this memory implementation.
+    pub attributes: u32,
+}
+
 /// Errors returned by guest-memory operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryError {
@@ -39,6 +81,12 @@ pub enum MemoryError {
     AllocationFailed,
     /// An internal page-table invariant was violated.
     BackingStoreInvariant,
+    /// The requested range is not page aligned.
+    InvalidAlignment { address: u64, length: usize },
+    /// The requested access is not permitted for the range.
+    PermissionDenied { address: u64, length: usize, required: u8 },
+    /// A requested permission or attribute contains unsupported bits.
+    InvalidPermission { bits: u32 },
 }
 
 impl fmt::Display for MemoryError {
@@ -60,6 +108,15 @@ impl fmt::Display for MemoryError {
             Self::BackingStoreInvariant => {
                 formatter.write_str("guest-memory backing-store invariant was violated")
             }
+            Self::InvalidAlignment { address, length } => {
+                write!(formatter, "guest range {address:#x}+{length:#x} is not page aligned")
+            }
+            Self::PermissionDenied { address, length, required } => {
+                write!(formatter, "guest range {address:#x}+{length:#x} lacks permission bits {required:#x}")
+            }
+            Self::InvalidPermission { bits } => {
+                write!(formatter, "guest permission or attribute bits {bits:#x} are unsupported")
+            }
         }
     }
 }
@@ -74,6 +131,8 @@ impl std::error::Error for MemoryError {}
 pub struct GuestMemory {
     guest_size: u64,
     segments: Vec<Option<Segment>>,
+    page_permissions: Vec<u8>,
+    page_attributes: Vec<u8>,
 }
 
 impl GuestMemory {
@@ -93,15 +152,31 @@ impl GuestMemory {
         let segment_count =
             usize::try_from(segment_count_u64).map_err(|_| MemoryError::AllocationFailed)?;
 
+        let page_count_usize =
+            usize::try_from(page_count).map_err(|_| MemoryError::AllocationFailed)?;
         let mut segments = Vec::new();
         segments
             .try_reserve_exact(segment_count)
             .map_err(|_| MemoryError::AllocationFailed)?;
         segments.resize_with(segment_count, || None);
 
+        let mut page_permissions = Vec::new();
+        page_permissions
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_permissions.resize(page_count_usize, MemoryPermissions::ALL.bits());
+
+        let mut page_attributes = Vec::new();
+        page_attributes
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_attributes.resize(page_count_usize, 0);
+
         Ok(Self {
             guest_size,
             segments,
+            page_permissions,
+            page_attributes,
         })
     }
 
@@ -121,7 +196,24 @@ impl GuestMemory {
 
     /// Reads bytes from guest memory. Uncommitted pages read as zeroes.
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
+        self.read_with_permission(address, output, MemoryPermissions::READ)
+    }
+
+    /// Fetches one little-endian instruction word using execute permission.
+    pub fn fetch_u32(&self, address: u64) -> Result<u32, MemoryError> {
+        let mut bytes = [0; 4];
+        self.read_with_permission(address, &mut bytes, MemoryPermissions::EXECUTE)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_with_permission(
+        &self,
+        address: u64,
+        output: &mut [u8],
+        required: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
         let end = self.checked_end(address, output.len())?;
+        self.check_permissions(address, output.len(), required)?;
         let mut current = address;
         let mut output_offset = 0;
 
@@ -161,6 +253,7 @@ impl GuestMemory {
     /// partially applied write.
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         let end = self.checked_end(address, input.len())?;
+        self.check_permissions(address, input.len(), MemoryPermissions::WRITE)?;
         if input.is_empty() {
             return Ok(());
         }
@@ -281,6 +374,120 @@ impl GuestMemory {
         self.write(address, &value.to_le_bytes())
     }
 
+    /// Applies R/W/X permissions to a page-aligned range.
+    pub fn set_permissions(
+        &mut self,
+        address: u64,
+        length: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        self.page_permissions[first_page..first_page + page_count]
+            .fill(permissions.bits());
+        Ok(())
+    }
+
+    /// Applies the modeled Horizon Uncached and PermissionLocked attributes.
+    pub fn set_attributes(
+        &mut self,
+        address: u64,
+        length: usize,
+        mask: u32,
+        value: u32,
+    ) -> Result<(), MemoryError> {
+        const SUPPORTED_ATTRIBUTES: u32 = 0x18;
+        if mask & !SUPPORTED_ATTRIBUTES != 0 || value & !SUPPORTED_ATTRIBUTES != 0 {
+            return Err(MemoryError::InvalidPermission { bits: mask | value });
+        }
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        for attribute in &mut self.page_attributes[first_page..first_page + page_count] {
+            *attribute = ((*attribute as u32 & !mask) | (value & mask)) as u8;
+        }
+        Ok(())
+    }
+
+    /// Returns metadata for the maximal contiguous page run containing an address.
+    pub fn query_region(&self, address: u64) -> Result<MemoryRegionInfo, MemoryError> {
+        self.checked_end(address, 1)?;
+        let page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let permissions = self.page_permissions[page];
+        let attributes = self.page_attributes[page];
+
+        let mut first = page;
+        while first > 0
+            && self.page_permissions[first - 1] == permissions
+            && self.page_attributes[first - 1] == attributes
+        {
+            first -= 1;
+        }
+
+        let mut end_page = page + 1;
+        while end_page < self.page_permissions.len()
+            && self.page_permissions[end_page] == permissions
+            && self.page_attributes[end_page] == attributes
+        {
+            end_page += 1;
+        }
+
+        let base_address = (first as u64) * PAGE_SIZE as u64;
+        let end_address = ((end_page as u64) * PAGE_SIZE as u64).min(self.guest_size);
+        let page_permissions = MemoryPermissions::from_bits(permissions)
+            .ok_or(MemoryError::BackingStoreInvariant)?;
+
+        Ok(MemoryRegionInfo {
+            base_address,
+            size: end_address - base_address,
+            permissions: page_permissions,
+            attributes: u32::from(attributes),
+        })
+    }
+
+    fn validate_page_range(&self, address: u64, length: usize) -> Result<(), MemoryError> {
+        self.checked_end(address, length)?;
+        if length == 0
+            || address % PAGE_SIZE as u64 != 0
+            || length % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::InvalidAlignment { address, length });
+        }
+        Ok(())
+    }
+
+    fn check_permissions(
+        &self,
+        address: u64,
+        length: usize,
+        required: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        if length == 0 {
+            return Ok(());
+        }
+        let end = self.checked_end(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let last_page = usize::try_from((end - 1) / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        for page in first_page..=last_page {
+            if !MemoryPermissions::from_bits(self.page_permissions[page])
+                .is_some_and(|permissions| permissions.contains(required))
+            {
+                return Err(MemoryError::PermissionDenied {
+                    address,
+                    length,
+                    required: required.bits(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn checked_end(&self, address: u64, length: usize) -> Result<u64, MemoryError> {
         if address > self.guest_size {
             return Err(MemoryError::OutOfBounds { address, length });
@@ -298,7 +505,9 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, PAGE_SIZE};
+    use super::{
+        GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, PAGE_SIZE,
+    };
     use std::error::Error;
 
     #[test]
@@ -333,6 +542,37 @@ mod tests {
         let error = memory.write(14, &[0xAA, 0xBB, 0xCC]);
         assert!(matches!(error, Err(MemoryError::OutOfBounds { .. })));
         assert_eq!(memory.read_u8(14)?, 0);
+        Ok(())
+    }
+
+
+    #[test]
+    fn permission_changes_are_enforced_for_reads_writes_and_instruction_fetches(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 2) as u64)?;
+        memory.write_u32(0, 0xD503_201F)?;
+        memory.set_permissions(0, PAGE_SIZE, MemoryPermissions::READ)?;
+
+        assert_eq!(memory.read_u32(0)?, 0xD503_201F);
+        assert!(matches!(
+            memory.write_u32(0, 0),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            memory.fetch_u32(0),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn page_attributes_and_query_regions_are_consistent() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 3) as u64)?;
+        memory.set_attributes(PAGE_SIZE as u64, PAGE_SIZE, 0x08, 0x08)?;
+        let region = memory.query_region(PAGE_SIZE as u64)?;
+        assert_eq!(region.base_address, PAGE_SIZE as u64);
+        assert_eq!(region.size, PAGE_SIZE as u64);
+        assert_eq!(region.attributes, 0x08);
         Ok(())
     }
 
