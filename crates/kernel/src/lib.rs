@@ -3497,6 +3497,10 @@ impl Kernel {
         if !self.sessions[session_index].server_open {
             return Err(KernelError::SessionRemoteClosed);
         }
+        self.sessions[session_index]
+            .pending_requests
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
         let server_process = self.sessions[session_index].server_process_id;
         self.transfer_ipc_handles(
             self.current_process_id,
@@ -3507,10 +3511,6 @@ impl Kernel {
             &move_handles,
             &move_offsets,
         )?;
-        self.sessions[session_index]
-            .pending_requests
-            .try_reserve(1)
-            .map_err(|_| KernelError::AllocationFailed)?;
         let request_id = self.next_ipc_request_id;
         let next_request_id = request_id
             .checked_add(1)
@@ -8296,10 +8296,10 @@ mod hipc_transport_tests {
     use super::{
         Aarch64Cpu, Kernel, ProcessId, RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION,
         SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE,
-        SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
+        MemoryHandle, SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
     };
     use std::error::Error;
-    use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, PAGE_SIZE};
+    use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
 
     fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
         ProcessId::new(raw)
@@ -8314,6 +8314,25 @@ mod hipc_transport_tests {
         message[20..22].copy_from_slice(&1_u16.to_le_bytes());
         message[24..28].copy_from_slice(&method_id.to_le_bytes());
         message[28..32].copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
+        message
+    }
+
+    fn cmif_message_with_handles(
+        signature: &[u8; 4],
+        method_id: u32,
+        copy_handle: u32,
+        move_handle: u32,
+    ) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&(0x8000_0000_u32 | 4).to_le_bytes());
+        message[8..12].copy_from_slice(&((1_u32 << 1) | (1_u32 << 5)).to_le_bytes());
+        message[12..16].copy_from_slice(&copy_handle.to_le_bytes());
+        message[16..20].copy_from_slice(&move_handle.to_le_bytes());
+        message[32..36].copy_from_slice(signature);
+        message[36..38].copy_from_slice(&1_u16.to_le_bytes());
+        message[40..44].copy_from_slice(&method_id.to_le_bytes());
+        message[44..48].copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
         message
     }
 
@@ -8446,7 +8465,22 @@ mod hipc_transport_tests {
         kernel.start_thread(client_thread)?;
         assert_eq!(kernel.schedule_next()?, Some(client_thread));
 
-        let request = cmif_message(b"SFCI", 0x2A);
+        let copy_handle = kernel.create_shared_memory(
+            PAGE_SIZE,
+            MemoryPermissions::ALL,
+            MemoryPermissions::READ,
+        )?;
+        let move_handle = kernel.create_shared_memory(
+            PAGE_SIZE,
+            MemoryPermissions::ALL,
+            MemoryPermissions::READ,
+        )?;
+        let request = cmif_message_with_handles(
+            b"SFCI",
+            0x2A,
+            copy_handle.raw(),
+            move_handle.raw(),
+        );
         client_memory.write(0x2000, &request)?;
         client_cpu.set_register(0, u64::from(client_session))?;
         assert_eq!(
@@ -8465,8 +8499,19 @@ mod hipc_transport_tests {
         assert_eq!(server_memory.read_u32(0x3000)?, 0);
         let mut received = vec![0_u8; 0x100];
         server_memory.read(0x2000, &mut received)?;
-        assert_eq!(&received[16..20], b"SFCI");
-        assert_eq!(u32::from_le_bytes(received[24..28].try_into()?), 0x2A);
+        assert_eq!(&received[32..36], b"SFCI");
+        assert_eq!(u32::from_le_bytes(received[40..44].try_into()?), 0x2A);
+        let receiver_copy = MemoryHandle(u32::from_le_bytes(received[12..16].try_into()?));
+        let receiver_move = MemoryHandle(u32::from_le_bytes(received[16..20].try_into()?));
+        assert_ne!(receiver_copy, copy_handle);
+        assert_ne!(receiver_move, move_handle);
+        assert_eq!(kernel.current_process_id(), server_process);
+        assert!(kernel.shared_memory(receiver_copy).is_some());
+        assert!(kernel.shared_memory(receiver_move).is_some());
+        kernel.set_current_process(client_process)?;
+        assert!(kernel.shared_memory(copy_handle).is_some());
+        assert!(kernel.shared_memory(move_handle).is_none());
+        kernel.set_current_process(server_process)?;
 
         // A minimal SFCO response is written by the server service handler.
         let response = cmif_message(b"SFCO", 0);
@@ -8494,6 +8539,17 @@ mod hipc_transport_tests {
         client_memory.read(0x2000, &mut returned)?;
         assert_eq!(&returned[16..20], b"SFCO");
         assert_eq!(u32::from_le_bytes(returned[24..28].try_into()?), 0);
+
+        cpu.set_register(0, u64::from(receiver_copy.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        cpu.set_register(0, u64::from(receiver_move.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        kernel.set_current_process(client_process)?;
+        cpu.set_register(0, u64::from(copy_handle.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
 
         Ok(())
     }
