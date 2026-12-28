@@ -6496,3 +6496,363 @@ mod temporary_pool_borrow_tests {
         ));
     }
 }
+
+
+#[cfg(test)]
+mod resource_limit_lifecycle_tests {
+    use super::{
+        Aarch64Cpu, EventResetMode, Kernel, KernelError, LimitableResource, MemoryPoolKind,
+        ProcessId, ProcessMemoryClass, ResourceLimitHandle, SVC_CLOSE_HANDLE,
+        SVC_CREATE_RESOURCE_LIMIT, SVC_CREATE_TRANSFER_MEMORY,
+        SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE, SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE,
+        SVC_GET_RESOURCE_LIMIT_PEAK_VALUE, SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE,
+        SVC_EXIT_THREAD, SvcAction, ThreadCreateInfo, ThreadState, RESULT_INVALID_HANDLE,
+        RESULT_INVALID_MEMORY_STATE, RESULT_SUCCESS,
+    };
+    use std::error::Error;
+    use switch1_memory::{GuestMemory, MemoryPermissions, MEMORY_STATE_HEAP, PAGE_SIZE};
+
+    fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
+        ProcessId::new(raw)
+            .ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
+    }
+
+    fn read_resource_value(
+        kernel: &mut Kernel,
+        cpu: &mut Aarch64Cpu,
+        svc: u16,
+        handle: ResourceLimitHandle,
+        resource: LimitableResource,
+    ) -> Result<i64, Box<dyn Error>> {
+        cpu.set_register(1, u64::from(handle.raw()))?;
+        cpu.set_register(2, resource as u64)?;
+        kernel.dispatch_svc(svc, cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(cpu.register(1).unwrap_or_default() as i64)
+    }
+
+    fn set_resource_value(
+        kernel: &mut Kernel,
+        cpu: &mut Aarch64Cpu,
+        handle: ResourceLimitHandle,
+        resource: LimitableResource,
+        value: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        cpu.set_register(0, u64::from(handle.raw()))?;
+        cpu.set_register(1, resource as u64)?;
+        cpu.set_register(2, value as u64)?;
+        kernel.dispatch_svc(SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE, cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(())
+    }
+
+    fn create_resource_limit(
+        kernel: &mut Kernel,
+        cpu: &mut Aarch64Cpu,
+    ) -> Result<ResourceLimitHandle, Box<dyn Error>> {
+        kernel.dispatch_svc(SVC_CREATE_RESOURCE_LIMIT, cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(ResourceLimitHandle(
+            cpu.register(1).unwrap_or_default() as u32,
+        ))
+    }
+
+    #[test]
+    fn resource_limit_svc_enforces_and_tracks_memory_thread_and_event_lifetimes()
+    -> Result<(), Box<dyn Error>> {
+        let owner = process_id(1)?;
+        let process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process_in_pool(process, 0x4000, MemoryPoolKind::Application)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        let handle = create_resource_limit(&mut kernel, &mut cpu)?;
+
+        set_resource_value(
+            &mut kernel,
+            &mut cpu,
+            handle,
+            LimitableResource::PhysicalMemoryMax,
+            0x1000,
+        )?;
+        set_resource_value(
+            &mut kernel,
+            &mut cpu,
+            handle,
+            LimitableResource::ThreadCountMax,
+            1,
+        )?;
+        set_resource_value(
+            &mut kernel,
+            &mut cpu,
+            handle,
+            LimitableResource::EventCountMax,
+            1,
+        )?;
+        kernel.attach_process_resource_limit(process, handle)?;
+        assert!(matches!(
+            kernel.attach_process_resource_limit(process, handle),
+            Err(KernelError::ProcessResourceLimitAlreadyAttached { .. })
+        ));
+
+        kernel.set_current_process(process)?;
+        let thread = kernel.create_thread(ThreadCreateInfo {
+            entry_pc: 0x100,
+            argument: 0,
+            stack_top: 0x8000,
+            priority: 20,
+            processor_id: -2,
+        })?;
+        assert!(matches!(
+            kernel.create_thread(ThreadCreateInfo {
+                entry_pc: 0x200,
+                argument: 0,
+                stack_top: 0x9000,
+                priority: 20,
+                processor_id: -2,
+            }),
+            Err(KernelError::ResourceLimitExceeded {
+                resource: LimitableResource::ThreadCountMax,
+                ..
+            })
+        ));
+        kernel.start_thread(thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(thread));
+        assert_eq!(kernel.exit_current_thread(), Ok(()));
+        assert_eq!(kernel.thread(thread)?.state(), ThreadState::Terminated);
+
+        let event = kernel.create_event(EventResetMode::Manual)?;
+        assert!(matches!(
+            kernel.create_event(EventResetMode::Auto),
+            Err(KernelError::ResourceLimitExceeded {
+                resource: LimitableResource::EventCountMax,
+                ..
+            })
+        ));
+        cpu.set_register(0, u64::from(event.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        kernel.reserve_process_memory(process, ProcessMemoryClass::Gpu, 0x1000)?;
+        assert!(matches!(
+            kernel.reserve_process_memory(process, ProcessMemoryClass::Gpu, 1),
+            Err(KernelError::ResourceLimitExceeded {
+                resource: LimitableResource::PhysicalMemoryMax,
+                requested: 0x1001,
+                limit: 0x1000,
+            })
+        ));
+        kernel.release_process_memory(process, ProcessMemoryClass::Gpu, 0x1000)?;
+
+        kernel.set_current_process(owner)?;
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                handle,
+                LimitableResource::ThreadCountMax,
+            )?,
+            0
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+                handle,
+                LimitableResource::ThreadCountMax,
+            )?,
+            1
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                handle,
+                LimitableResource::EventCountMax,
+            )?,
+            0
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+                handle,
+                LimitableResource::EventCountMax,
+            )?,
+            1
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                handle,
+                LimitableResource::PhysicalMemoryMax,
+            )?,
+            0
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+                handle,
+                LimitableResource::PhysicalMemoryMax,
+            )?,
+            0x1000
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE,
+                handle,
+                LimitableResource::PhysicalMemoryMax,
+            )?,
+            0x1000
+        );
+
+        cpu.set_register(0, u64::from(handle.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        cpu.set_register(1, u64::from(handle.raw()))?;
+        cpu.set_register(2, LimitableResource::ThreadCountMax as u64)?;
+        kernel.dispatch_svc(SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
+
+        kernel.destroy_process(process)?;
+        assert!(kernel.resource_limits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_memory_resource_count_tracks_create_failure_and_final_close()
+    -> Result<(), Box<dyn Error>> {
+        let owner = process_id(1)?;
+        let mut kernel = Kernel::new(0);
+        let mut cpu = Aarch64Cpu::new(0);
+        let handle = create_resource_limit(&mut kernel, &mut cpu)?;
+        set_resource_value(
+            &mut kernel,
+            &mut cpu,
+            handle,
+            LimitableResource::TransferMemoryCountMax,
+            1,
+        )?;
+        kernel.attach_process_resource_limit(owner, handle)?;
+
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        memory.reserve_memory_state(0x4000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+
+        cpu.set_register(1, 0x2000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_CREATE_TRANSFER_MEMORY,
+                &mut cpu,
+                &mut memory,
+            )?,
+            SvcAction::Returned
+        );
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let transfer_handle = cpu.register(1).unwrap_or_default() as u32;
+
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                handle,
+                LimitableResource::TransferMemoryCountMax,
+            )?,
+            1
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+                handle,
+                LimitableResource::TransferMemoryCountMax,
+            )?,
+            1
+        );
+
+        cpu.set_register(1, 0x4000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(
+            cpu.register(0),
+            Some(u64::from(RESULT_INVALID_MEMORY_STATE))
+        );
+        assert_eq!(
+            memory.query_region(0x4000)?.memory_state,
+            MEMORY_STATE_HEAP
+        );
+
+        cpu.set_register(0, u64::from(transfer_handle))?;
+        kernel.dispatch_svc_with_memory(SVC_CLOSE_HANDLE, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                handle,
+                LimitableResource::TransferMemoryCountMax,
+            )?,
+            0
+        );
+        assert_eq!(
+            read_resource_value(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+                handle,
+                LimitableResource::TransferMemoryCountMax,
+            )?,
+            1
+        );
+
+        cpu.set_register(0, u64::from(handle.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(())
+    }
+
+    #[test]
+    fn process_destruction_releases_resource_limit_attachment_but_not_open_owner_handle()
+    -> Result<(), Box<dyn Error>> {
+        let owner = process_id(1)?;
+        let child = process_id(3)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(child, 0x4000)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        let handle = create_resource_limit(&mut kernel, &mut cpu)?;
+        kernel.attach_process_resource_limit(child, handle)?;
+
+        // The owner cannot disappear while it still owns an open ResourceLimit handle.
+        assert!(matches!(
+            kernel.destroy_process(owner),
+            Err(KernelError::ProcessBusy { .. })
+        ));
+
+        // A child may detach while the owner's open handle remains available.
+        kernel.destroy_process(child)?;
+        assert_eq!(kernel.resource_limits.len(), 1);
+        assert_eq!(kernel.resource_limits[0].attached_processes, 0);
+        assert!(kernel.resource_limits[0].handle_open);
+
+        cpu.set_register(0, u64::from(handle.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert!(kernel.resource_limits.is_empty());
+        Ok(())
+    }
+}
