@@ -1967,8 +1967,8 @@ impl KernelEvent {
 mod tests {
     use super::{
         EventHandle, EventResetMode, EventWait, Kernel, KernelError, KernelEvent, KernelMutex,
-        MutexAcquire, SVC_CREATE_THREAD, SVC_EXIT_THREAD, SVC_GET_THREAD_PRIORITY, SvcAction,
-        SVC_SET_THREAD_PRIORITY, SVC_SLEEP_THREAD, SVC_START_THREAD, ThreadCreateInfo,
+        MutexAcquire, SVC_CREATE_THREAD, SVC_EXIT_THREAD, SVC_GET_THREAD_PRIORITY,
+        SVC_SET_THREAD_PRIORITY, SVC_SLEEP_THREAD, SVC_START_THREAD, SvcAction, ThreadCreateInfo,
         ThreadHandle, ThreadState, WaitReason,
     };
     use std::error::Error;
