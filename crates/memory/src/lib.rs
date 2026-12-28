@@ -1092,10 +1092,11 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Captures an existing backed guest range as a transfer-memory object.
+    /// Creates a transfer-memory object over an existing backed guest range.
     ///
-    /// The source mapping remains valid. The requested rights cannot exceed
-    /// the source pages' current permissions; shared aliases are rejected.
+    /// Source pages are reprotected to the requested non-executable permissions
+    /// and marked borrowed. The original permissions are restored by
+    /// release_transfer_memory when the associated handle is closed.
     pub fn create_transfer_memory(
         &mut self,
         address: u64,
