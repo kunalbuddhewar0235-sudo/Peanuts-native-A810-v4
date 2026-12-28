@@ -2781,21 +2781,58 @@ impl Kernel {
         };
         let growth = requested.saturating_sub(old_size);
         let shrink = old_size.saturating_sub(requested);
-        if growth != 0 && self.memory_pools.reserve(pool, growth).is_err() {
-            return RESULT_INVALID_MEMORY_STATE;
+        if growth != 0 {
+            if self
+                .adjust_process_resource_limit(
+                    process_id,
+                    LimitableResource::PhysicalMemoryMax,
+                    i64::try_from(growth).unwrap_or(i64::MAX),
+                )
+                .is_err()
+            {
+                return RESULT_INVALID_MEMORY_STATE;
+            }
+            if self.memory_pools.reserve(pool, growth).is_err() {
+                let _ = self.adjust_process_resource_limit(
+                    process_id,
+                    LimitableResource::PhysicalMemoryMax,
+                    -i64::try_from(growth).unwrap_or(i64::MAX),
+                );
+                return RESULT_INVALID_MEMORY_STATE;
+            }
         }
         if let Err(error) =
             memory.resize_memory_state(heap_base, old_length, new_length, MEMORY_STATE_HEAP)
         {
-            if growth != 0 && self.memory_pools.release(pool, growth).is_err() {
-                return 0xCE01;
+            if growth != 0 {
+                if self.memory_pools.release(pool, growth).is_err()
+                    || self
+                        .adjust_process_resource_limit(
+                            process_id,
+                            LimitableResource::PhysicalMemoryMax,
+                            -i64::try_from(growth).unwrap_or(i64::MAX),
+                        )
+                        .is_err()
+                {
+                    return 0xCE01;
+                }
             }
             return Self::memory_result_code(&error);
         }
         self.processes[process_index].heap_base = heap_base;
         self.processes[process_index].heap_size = requested;
-        if shrink != 0 && self.memory_pools.release(pool, shrink).is_err() {
-            return 0xCE01;
+        if shrink != 0 {
+            if self.memory_pools.release(pool, shrink).is_err()
+                || self
+                    .adjust_process_resource_limit(
+                        process_id,
+                        LimitableResource::PhysicalMemoryMax,
+                        -i64::try_from(shrink).unwrap_or(i64::MAX),
+                    )
+                    .is_err()
+            {
+                return 0xCE01;
+            }
         }
         RESULT_SUCCESS
     }
