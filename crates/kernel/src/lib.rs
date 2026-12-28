@@ -2262,6 +2262,7 @@ mod tests {
         assert_eq!(memory.read_u32(destination)?, 0x1234_5678);
 
         memory.write_u32(destination, 0xCAFE_BABE)?;
+        cpu.set_register(0, destination)?;
         kernel.dispatch_svc_with_memory(SVC_UNMAP_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(memory.read_u32(source)?, 0xCAFE_BABE);
