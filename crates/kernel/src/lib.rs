@@ -1311,9 +1311,13 @@ impl Kernel {
                         self.shared_memories.remove(&handle);
                         RESULT_SUCCESS
                     }
-                } else if self.events.get(&EventHandle(raw_handle)).is_some_and(|event| event.waiters.is_empty()) {
-                    self.events.remove(&EventHandle(raw_handle));
-                    RESULT_SUCCESS
+                } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
+                    if event.waiters.is_empty() {
+                        self.events.remove(&EventHandle(raw_handle));
+                        RESULT_SUCCESS
+                    } else {
+                        RESULT_INVALID_STATE
+                    }
                 } else {
                     RESULT_INVALID_HANDLE
                 };
