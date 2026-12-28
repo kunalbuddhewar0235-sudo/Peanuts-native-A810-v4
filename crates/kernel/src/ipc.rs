@@ -905,15 +905,12 @@ mod tests {
         let target = 0x07_1234_5000_u64;
         rewrite_pointer_descriptor_address(&mut bytes, &descriptor, target)
             .expect("rewrite pointer descriptor");
-        let parsed = HipcMessage::parse(&{
-            let mut message = vec![0_u8; 32];
-            message[0..4].copy_from_slice(&(1_u32 << 16).to_le_bytes());
-            message[4..8].copy_from_slice(&4_u32.to_le_bytes());
-            message[8..16].copy_from_slice(&bytes[0..8]);
-            message[16..20].copy_from_slice(&CMIF_REQUEST_SIGNATURE.to_le_bytes());
-            message
-        })
-        .expect("parse rewritten pointer descriptor");
+        let mut message = vec![0_u8; 32];
+        message[0..4].copy_from_slice(&(1_u32 << 16).to_le_bytes());
+        message[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        message[8..16].copy_from_slice(&bytes[0..8]);
+        message[16..20].copy_from_slice(&CMIF_REQUEST_SIGNATURE.to_le_bytes());
+        let parsed = HipcMessage::parse(&message).expect("parse rewritten pointer descriptor");
         assert_eq!(parsed.pointer_descriptors[0].address, target);
         assert_eq!(parsed.pointer_descriptors[0].size, 8);
         assert_eq!(parsed.pointer_descriptors[0].index, 5);
