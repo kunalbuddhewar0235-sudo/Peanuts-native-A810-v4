@@ -300,12 +300,12 @@ impl Aarch64Cpu {
         let mut rhs = self.read_gpr(rm, is_64_bit, false) & width_mask;
 
         rhs = match shift_type {
-            0 => rhs.wrapping_shl(shift_amount as u32) & width_mask,
-            1 => rhs.wrapping_shr(shift_amount as u32),
+            0 => rhs.wrapping_shl(shift_amount) & width_mask,
+            1 => rhs.wrapping_shr(shift_amount),
             2 if is_64_bit => ((rhs as i64) >> shift_amount) as u64,
             2 => (((rhs as u32 as i32) >> shift_amount) as u32) as u64,
-            3 if is_64_bit => rhs.rotate_right(shift_amount as u32),
-            3 => u64::from((rhs as u32).rotate_right(shift_amount as u32)),
+            3 if is_64_bit => rhs.rotate_right(shift_amount),
+            3 => u64::from((rhs as u32).rotate_right(shift_amount)),
             _ => rhs,
         } & width_mask;
         if invert {
