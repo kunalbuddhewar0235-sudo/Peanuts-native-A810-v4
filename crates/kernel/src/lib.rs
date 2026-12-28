@@ -4144,8 +4144,8 @@ impl Kernel {
             }
             let destination = Self::allocate_ipc_receive_buffer(
                 &request.client_receive_list,
-                request.client_tls_address,
-                ipc::HIPC_MESSAGE_BUFFER_SIZE,
+                request.client_buffer_address,
+                request.client_buffer_size,
                 message_end,
                 &mut pointer_key,
                 size,
@@ -5159,7 +5159,7 @@ impl Kernel {
         let Some(handle) = self.current_thread else {
             return Ok(());
         };
-        let (incoming, response, tls, wait) = {
+        let (incoming, response, wait, process_id) = {
             let thread = self
                 .threads
                 .get_mut(&handle)
@@ -5169,8 +5169,8 @@ impl Kernel {
             (
                 thread.pending_ipc_incoming.take(),
                 thread.pending_ipc_response.take(),
-                thread.thread_local_region,
                 thread.pending_ipc_wait.take(),
+                thread.process_id,
             )
         };
 
@@ -5215,7 +5215,7 @@ impl Kernel {
         } else if let Some(response) = response {
             let tls = tls.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
             let write_result = (|| -> Result<(), KernelError> {
-                memory.write(tls, &response.message)?;
+                memory.write(response.message_address, &response.message)?;
                 for buffer in &response.buffer_writes {
                     memory.write(buffer.client_address, &buffer.bytes)?;
                 }
@@ -5231,6 +5231,8 @@ impl Kernel {
             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
         }
 
+        self.flush_async_ipc_responses_for_process(process_id, memory)?;
+
         let pending_result = self
             .threads
             .get_mut(&handle)
@@ -5240,6 +5242,33 @@ impl Kernel {
             if result == RESULT_SUCCESS {
                 cpu.set_register(1, index)?;
             }
+        }
+        Ok(())
+    }
+
+    fn flush_async_ipc_responses_for_process(
+        &mut self,
+        process_id: ProcessId,
+        memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        while let Some(index) = self
+            .pending_async_ipc_responses
+            .iter()
+            .position(|response| response.client_process_id == process_id)
+        {
+            let response = self.pending_async_ipc_responses.remove(index);
+            let result = (|| -> Result<(), KernelError> {
+                memory.write(response.message_address, &response.message)?;
+                for buffer in &response.buffer_writes {
+                    memory.write(buffer.client_address, &buffer.bytes)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.pending_async_ipc_responses.insert(index, response);
+                return Err(error);
+            }
+            let _completion_event = response.event_handle;
         }
         Ok(())
     }
