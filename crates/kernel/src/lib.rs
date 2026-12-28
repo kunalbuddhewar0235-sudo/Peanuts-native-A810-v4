@@ -1189,6 +1189,11 @@ pub enum KernelError {
     RecursiveMutexLock,
     /// A synchronization queue could not grow.
     AllocationFailed,
+    /// An event handle cannot close or move while a wait or async request uses it.
+    EventHandleBusy {
+        /// Event handle that remains in use.
+        handle: u32,
+    },
     /// A guest-memory SVC requires an attached guest address space.
     MemoryUnavailable,
     /// A process identity is not registered with the kernel.
@@ -1509,6 +1514,9 @@ impl fmt::Display for KernelError {
                 f.write_str("recursive acquisition of a non-recursive mutex")
             }
             Self::AllocationFailed => f.write_str("synchronization queue allocation failed"),
+            Self::EventHandleBusy { handle } => {
+                write!(f, "event handle {handle:#x} is in use")
+            }
             Self::MemoryUnavailable => f.write_str("guest memory is required for this SVC"),
             Self::InvalidProcessId { id } => write!(f, "process {id} does not exist"),
             Self::ProcessAlreadyExists { id } => write!(f, "process {id} already exists"),
@@ -1769,6 +1777,8 @@ pub enum SvcAction {
 pub struct Kernel {
     threads: BTreeMap<ThreadHandle, KernelThread>,
     events: BTreeMap<EventHandle, KernelEvent>,
+    event_handle_owners: BTreeMap<EventHandle, ProcessId>,
+    event_handle_aliases: BTreeMap<EventHandle, EventHandle>,
     processes: Vec<KernelProcess>,
     memory_pools: MemoryPoolAccountant,
     resource_limits: Vec<KernelResourceLimit>,
@@ -1804,6 +1814,8 @@ impl Kernel {
         Self {
             threads: BTreeMap::new(),
             events: BTreeMap::new(),
+            event_handle_owners: BTreeMap::new(),
+            event_handle_aliases: BTreeMap::new(),
             processes: vec![KernelProcess::new(
                 ProcessId(1),
                 DEFAULT_PROCESS_MEMORY_LIMIT,
@@ -5527,6 +5539,124 @@ impl Kernel {
         Ok(())
     }
 
+    fn canonical_event_handle(&self, handle: EventHandle) -> Option<EventHandle> {
+        if self.events.contains_key(&handle) {
+            return Some(handle);
+        }
+        self.event_handle_aliases
+            .get(&handle)
+            .copied()
+            .filter(|root| self.events.contains_key(root))
+    }
+
+    fn duplicate_event_handle(
+        &mut self,
+        source_process: ProcessId,
+        destination_process: ProcessId,
+        handle: EventHandle,
+    ) -> Result<EventHandle, KernelError> {
+        if self.event_handle_owners.get(&handle) != Some(&source_process) {
+            return Err(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            });
+        }
+        let canonical = self
+            .canonical_event_handle(handle)
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?;
+        self.process(destination_process)?;
+        let duplicate = EventHandle(self.allocate_handle()?);
+        self.event_handle_aliases.insert(duplicate, canonical);
+        self.event_handle_owners
+            .insert(duplicate, destination_process);
+        Ok(duplicate)
+    }
+
+    fn event_handle_is_in_use(&self, handle: EventHandle) -> bool {
+        self.threads.values().any(|thread| {
+            thread
+                .pending_wait
+                .as_ref()
+                .is_some_and(|wait| wait.handles.contains(&handle.raw()))
+        }) || self
+            .pending_async_ipc_responses
+            .iter()
+            .any(|response| response.event_handle == handle)
+            || self.sessions.iter().any(|session| {
+                session.active_request.as_ref().is_some_and(|request| {
+                    request.async_event_handle == Some(handle)
+                }) || session.pending_requests.iter().any(|request| {
+                    request.async_event_handle == Some(handle)
+                })
+            })
+    }
+
+    fn close_event_handle_for_process(
+        &mut self,
+        process_id: ProcessId,
+        handle: EventHandle,
+    ) -> Result<(), KernelError> {
+        if self.event_handle_owners.get(&handle) != Some(&process_id) {
+            return Err(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            });
+        }
+        let canonical = self
+            .canonical_event_handle(handle)
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?;
+        if self.event_handle_is_in_use(handle) {
+            return Err(KernelError::EventHandleBusy {
+                handle: handle.raw(),
+            });
+        }
+        let owner = self
+            .events
+            .get(&canonical)
+            .map(|event| event.owner_process_id)
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?;
+        self.event_handle_owners.remove(&handle);
+        self.event_handle_aliases.remove(&handle);
+
+        let another_handle_exists = self.event_handle_owners.keys().any(|other| {
+            self.canonical_event_handle(*other) == Some(canonical)
+        });
+        if !another_handle_exists {
+            self.events.remove(&canonical);
+            self.event_handle_aliases
+                .retain(|_, target| *target != canonical);
+            self.adjust_process_resource_limit(
+                owner,
+                LimitableResource::EventCountMax,
+                -1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn signal_event_internal(&mut self, handle: EventHandle) -> Result<(), KernelError> {
+        let canonical = self
+            .canonical_event_handle(handle)
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?;
+        let waking = self
+            .events
+            .get_mut(&canonical)
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?
+            .signal()?;
+        for thread in waking {
+            self.complete_wait_for_signal(thread, handle.raw())?;
+        }
+        Ok(())
+    }
+
     /// Creates an event object and returns its guest-visible handle.
     pub fn create_event(&mut self, mode: EventResetMode) -> Result<EventHandle, KernelError> {
         let owner_process_id = self.current_process_id;
@@ -5535,6 +5665,7 @@ impl Kernel {
         let handle = EventHandle(raw);
         self.events
             .insert(handle, KernelEvent::new_for_process(mode, owner_process_id));
+        self.event_handle_owners.insert(handle, owner_process_id);
         Ok(handle)
     }
 
