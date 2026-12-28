@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ipc;
+
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
