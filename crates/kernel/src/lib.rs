@@ -10117,6 +10117,8 @@ mod hipc_transport_tests {
         client_memory.read(0x2020, &mut output)?;
         assert_eq!(&output, b"server!!");
         Ok(())
+    }
+
     #[test]
     fn domain_invoke_validates_input_objects_and_returns_registered_objects()
     -> Result<(), Box<dyn Error>> {
