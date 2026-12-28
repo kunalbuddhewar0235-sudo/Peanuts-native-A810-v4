@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Maximum supported guest address space (4 GiB).
 pub const MAX_GUEST_ADDRESS_SPACE: u64 = 4 * 1024 * 1024 * 1024;
@@ -15,9 +17,16 @@ pub const PAGE_SIZE: usize = 4096;
 /// Number of pages described by one second-level page segment.
 pub const PAGES_PER_SEGMENT: usize = 1024;
 
-type Page = Vec<u8>;
+type Page = Arc<RwLock<Vec<u8>>>;
 type Segment = Vec<Option<usize>>;
 const NO_MAPPING: u32 = u32::MAX;
+static NEXT_MEMORY_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_memory_object_id() -> Result<u64, MemoryError> {
+    NEXT_MEMORY_OBJECT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .map_err(|_| MemoryError::AllocationFailed)
+}
 
 /// Guest page access permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +76,8 @@ pub struct MemoryRegionInfo {
     pub is_mapped_alias: bool,
     /// True when this region is the protected source of a MapMemory alias.
     pub is_protected_source: bool,
+    /// True when this region is mapped from a shared-memory object.
+    pub is_shared_memory: bool,
 }
 
 /// Errors returned by guest-memory operations.
@@ -220,6 +231,87 @@ pub struct GuestMemory {
     page_mapping_source: Vec<u32>,
     page_mapping_destination: Vec<u32>,
     page_saved_permissions: Vec<u8>,
+    page_shared_memory: Vec<u64>,
+}
+
+/// A kernel-managed shared-memory object with page backing shared by address spaces.
+#[derive(Clone)]
+pub struct SharedMemory {
+    id: u64,
+    size: usize,
+    pages: Arc<Vec<Page>>,
+    owner_permissions: MemoryPermissions,
+    remote_permissions: MemoryPermissions,
+}
+
+impl SharedMemory {
+    /// Creates a page-aligned shared-memory object with zero-filled backing pages.
+    pub fn try_new(
+        size: usize,
+        owner_permissions: MemoryPermissions,
+        remote_permissions: MemoryPermissions,
+    ) -> Result<Self, MemoryError> {
+        let size_u64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        if size == 0 || size_u64 > MAX_GUEST_ADDRESS_SPACE {
+            return Err(MemoryError::InvalidGuestSize { requested: size_u64 });
+        }
+        if !size.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidAlignment { address: 0, length: size });
+        }
+
+        let page_count = size / PAGE_SIZE;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(page_count).map_err(|_| MemoryError::AllocationFailed)?;
+        for _ in 0..page_count {
+            let mut data = Vec::new();
+            data.try_reserve_exact(PAGE_SIZE).map_err(|_| MemoryError::AllocationFailed)?;
+            data.resize(PAGE_SIZE, 0);
+            pages.push(Arc::new(RwLock::new(data)));
+        }
+
+        Ok(Self {
+            id: allocate_memory_object_id()?,
+            size,
+            pages: Arc::new(pages),
+            owner_permissions,
+            remote_permissions,
+        })
+    }
+
+    /// Returns the object size in bytes.
+    pub const fn size(&self) -> usize { self.size }
+
+    /// Returns permissions granted to the creating process.
+    pub const fn owner_permissions(&self) -> MemoryPermissions { self.owner_permissions }
+
+    /// Returns permissions available to other processes when mapped.
+    pub const fn remote_permissions(&self) -> MemoryPermissions { self.remote_permissions }
+
+    /// Returns the stable identity of this in-process memory object.
+    pub const fn object_id(&self) -> u64 { self.id }
+}
+
+/// A transfer-memory capability retaining references to an existing guest range.
+#[derive(Clone)]
+pub struct TransferMemory {
+    id: u64,
+    size: usize,
+    pages: Arc<Vec<Page>>,
+    permissions: MemoryPermissions,
+}
+
+impl TransferMemory {
+    /// Returns the transferred range size in bytes.
+    pub const fn size(&self) -> usize { self.size }
+
+    /// Returns the maximum permissions granted by the transfer-memory object.
+    pub const fn permissions(&self) -> MemoryPermissions { self.permissions }
+
+    /// Returns the stable identity of this in-process memory object.
+    pub const fn object_id(&self) -> u64 { self.id }
+
+    /// Returns the number of retained backing pages.
+    pub fn backing_pages(&self) -> usize { self.pages.len() }
 }
 
 impl GuestMemory {
@@ -277,6 +369,12 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         page_saved_permissions.resize(page_count_usize, 0);
 
+        let mut page_shared_memory = Vec::new();
+        page_shared_memory
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_shared_memory.resize(page_count_usize, 0);
+
         Ok(Self {
             guest_size,
             segments,
@@ -286,6 +384,7 @@ impl GuestMemory {
             page_mapping_source,
             page_mapping_destination,
             page_saved_permissions,
+            page_shared_memory,
         })
     }
 
@@ -347,8 +446,9 @@ impl GuestMemory {
                 .and_then(|frame| self.physical_pages.get(frame));
 
             if let Some(page) = backing {
+                let data = page.read().map_err(|_| MemoryError::BackingStoreInvariant)?;
                 output[output_offset..output_offset + count]
-                    .copy_from_slice(&page[page_offset..page_offset + count]);
+                    .copy_from_slice(&data[page_offset..page_offset + count]);
             } else {
                 output[output_offset..output_offset + count].fill(0);
             }
@@ -414,7 +514,7 @@ impl GuestMemory {
                 page.try_reserve_exact(PAGE_SIZE)
                     .map_err(|_| MemoryError::AllocationFailed)?;
                 page.resize(PAGE_SIZE, 0);
-                pending_pages.push((segment_index, page_index, page));
+                pending_pages.push((segment_index, page_index, Arc::new(RwLock::new(page))));
             }
         }
 
@@ -447,10 +547,10 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?;
             let page = self
                 .physical_pages
-                .get_mut(frame_index)
+                .get(frame_index)
                 .ok_or(MemoryError::BackingStoreInvariant)?;
-
-            page[page_offset..page_offset + count]
+            let mut data = page.write().map_err(|_| MemoryError::BackingStoreInvariant)?;
+            data[page_offset..page_offset + count]
                 .copy_from_slice(&input[input_offset..input_offset + count]);
 
             current += count as u64;
@@ -560,6 +660,8 @@ impl GuestMemory {
                 || self.page_mapping_destination[source_page] != NO_MAPPING
                 || self.page_mapping_source[destination_page] != NO_MAPPING
                 || self.page_mapping_destination[destination_page] != NO_MAPPING
+                || self.page_shared_memory[source_page] != 0
+                || self.page_shared_memory[destination_page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: source + (offset * PAGE_SIZE) as u64,
@@ -713,6 +815,167 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Maps a shared-memory object into this guest address space.
+    ///
+    /// The mapping keeps the same physical page objects alive across processes.
+    /// The requested permissions must be a subset of the object's remote rights.
+    pub fn map_shared_memory(
+        &mut self,
+        address: u64,
+        shared: &SharedMemory,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        let length = shared.size;
+        if permissions.bits() & !shared.remote_permissions.bits() != 0 {
+            return Err(MemoryError::InvalidPermission { bits: u32::from(permissions.bits()) });
+        }
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            if self.segments[segment_index].as_ref().and_then(|segment| segment[page_index]).is_some()
+                || self.page_mapping_source[page] != NO_MAPPING
+                || self.page_mapping_destination[page] != NO_MAPPING
+                || self.page_shared_memory[page] != 0
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                });
+            }
+        }
+
+        let first_segment = first_page / PAGES_PER_SEGMENT;
+        let last_segment = (first_page + page_count - 1) / PAGES_PER_SEGMENT;
+        let mut pending_segments = Vec::new();
+        pending_segments
+            .try_reserve_exact(last_segment - first_segment + 1)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        for index in first_segment..=last_segment {
+            if self.segments[index].is_none() {
+                let mut segment = Vec::new();
+                segment.try_reserve_exact(PAGES_PER_SEGMENT)
+                    .map_err(|_| MemoryError::AllocationFailed)?;
+                segment.resize_with(PAGES_PER_SEGMENT, || None);
+                pending_segments.push((index, segment));
+            }
+        }
+        self.physical_pages
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for (index, segment) in pending_segments {
+            self.segments[index] = Some(segment);
+        }
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            let frame = self.physical_pages.len();
+            self.physical_pages.push(Arc::clone(&shared.pages[offset]));
+            self.segments[segment_index]
+                .as_mut()
+                .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = Some(frame);
+            self.page_permissions[page] = permissions.bits();
+            self.page_attributes[page] = 0;
+            self.page_shared_memory[page] = shared.id;
+        }
+        Ok(())
+    }
+
+    /// Unmaps a previously mapped shared-memory object from this address space.
+    pub fn unmap_shared_memory(
+        &mut self,
+        address: u64,
+        shared: &SharedMemory,
+    ) -> Result<(), MemoryError> {
+        let length = shared.size;
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            if self.page_shared_memory[page] != shared.id
+                || self.segments[segment_index].as_ref()
+                    .and_then(|segment| segment[page_index]).is_none()
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                });
+            }
+        }
+
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            self.segments[segment_index]
+                .as_mut()
+                .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = None;
+            self.page_permissions[page] = MemoryPermissions::ALL.bits();
+            self.page_attributes[page] = 0;
+            self.page_shared_memory[page] = 0;
+        }
+        Ok(())
+    }
+
+    /// Captures an existing backed guest range as a transfer-memory object.
+    ///
+    /// The source mapping remains valid. The requested rights cannot exceed
+    /// the source pages' current permissions; shared aliases are rejected.
+    pub fn create_transfer_memory(
+        &self,
+        address: u64,
+        length: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<TransferMemory, MemoryError> {
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(page_count).map_err(|_| MemoryError::AllocationFailed)?;
+
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            if self.page_mapping_source[page] != NO_MAPPING
+                || self.page_mapping_destination[page] != NO_MAPPING
+                || self.page_shared_memory[page] != 0
+                || permissions.bits() & !self.page_permissions[page] != 0
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                });
+            }
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            let frame = self.segments[segment_index]
+                .as_ref()
+                .and_then(|segment| segment[page_index])
+                .ok_or(MemoryError::UnbackedPage {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                })?;
+            let backing = self.physical_pages.get(frame)
+                .ok_or(MemoryError::BackingStoreInvariant)?;
+            pages.push(Arc::clone(backing));
+        }
+
+        Ok(TransferMemory {
+            id: allocate_memory_object_id()?,
+            size: length,
+            pages: Arc::new(pages),
+            permissions,
+        })
+    }
+
     /// Applies R/W/X permissions to a page-aligned range.
     pub fn set_permissions(
         &mut self,
@@ -727,6 +990,7 @@ impl GuestMemory {
         for page in first_page..first_page + page_count {
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
+                || self.page_shared_memory[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: (page as u64) * PAGE_SIZE as u64,
@@ -777,6 +1041,7 @@ impl GuestMemory {
         let attributes = self.page_attributes[page];
         let is_mapped_alias = self.page_mapping_source[page] != NO_MAPPING;
         let is_protected_source = self.page_mapping_destination[page] != NO_MAPPING;
+        let is_shared_memory = self.page_shared_memory[page] != 0;
 
         let mut first = page;
         while first > 0
@@ -784,6 +1049,7 @@ impl GuestMemory {
             && self.page_attributes[first - 1] == attributes
             && (self.page_mapping_source[first - 1] != NO_MAPPING) == is_mapped_alias
             && (self.page_mapping_destination[first - 1] != NO_MAPPING) == is_protected_source
+            && (self.page_shared_memory[first - 1] != 0) == is_shared_memory
         {
             first -= 1;
         }
@@ -794,6 +1060,7 @@ impl GuestMemory {
             && self.page_attributes[end_page] == attributes
             && (self.page_mapping_source[end_page] != NO_MAPPING) == is_mapped_alias
             && (self.page_mapping_destination[end_page] != NO_MAPPING) == is_protected_source
+            && (self.page_shared_memory[end_page] != 0) == is_shared_memory
         {
             end_page += 1;
         }
@@ -810,6 +1077,7 @@ impl GuestMemory {
             attributes: u32::from(attributes),
             is_mapped_alias,
             is_protected_source,
+            is_shared_memory,
         })
     }
 
