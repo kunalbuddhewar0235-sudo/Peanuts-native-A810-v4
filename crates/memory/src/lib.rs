@@ -85,7 +85,12 @@ pub enum MemoryError {
     AllocationFailed,
     /// An internal page-table invariant was violated.
     BackingStoreInvariant,
-    /// The requested range is not page aligned.
+    /// The starting address of the requested range is not page aligned.
+    UnalignedAddress {
+        /// Rejected guest address.
+        address: u64,
+    },
+    /// The requested range is not page aligned or has zero size.
     InvalidAlignment {
         /// Starting guest address of the rejected range.
         address: u64,
@@ -127,10 +132,13 @@ impl fmt::Display for MemoryError {
             Self::BackingStoreInvariant => {
                 formatter.write_str("guest-memory backing-store invariant was violated")
             }
+            Self::UnalignedAddress { address } => {
+                write!(formatter, "guest address {address:#x} is not page aligned")
+            }
             Self::InvalidAlignment { address, length } => {
                 write!(
                     formatter,
-                    "guest range {address:#x}+{length:#x} is not page aligned"
+                    "guest range {address:#x}+{length:#x} has an invalid page-aligned size"
                 )
             }
             Self::PermissionDenied {
@@ -494,7 +502,10 @@ impl GuestMemory {
 
     fn validate_page_range(&self, address: u64, length: usize) -> Result<(), MemoryError> {
         self.checked_end(address, length)?;
-        if length == 0 || address % PAGE_SIZE as u64 != 0 || length % PAGE_SIZE != 0 {
+        if address % PAGE_SIZE as u64 != 0 {
+            return Err(MemoryError::UnalignedAddress { address });
+        }
+        if length == 0 || length % PAGE_SIZE != 0 {
             return Err(MemoryError::InvalidAlignment { address, length });
         }
         Ok(())

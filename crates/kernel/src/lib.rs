@@ -789,6 +789,7 @@ impl Kernel {
             MemoryError::OutOfBounds { .. } | MemoryError::PermissionDenied { .. } => {
                 RESULT_INVALID_ADDRESS
             }
+            MemoryError::UnalignedAddress { .. } => 0xCC01,
             MemoryError::InvalidAlignment { .. } => RESULT_INVALID_SIZE,
             MemoryError::InvalidPermission { .. } => 0xD801,
             _ => RESULT_INVALID_MEMORY_STATE,
@@ -835,6 +836,10 @@ impl Kernel {
         Ok(bytes)
     }
 
+    /// Executes one guest instruction and routes SVC traps through the Horizon dispatcher.
+    ///
+    /// A completed synchronization wait is written into the CPU's X0/X1
+    /// return registers when the waiting thread is scheduled again.
     pub fn step_guest(
         &mut self,
         cpu: &mut Aarch64Cpu,
@@ -926,9 +931,17 @@ impl Kernel {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                let result = memory
-                    .set_attributes(address, length, mask, value)
-                    .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS);
+                let valid_attributes = matches!(
+                    (mask, value),
+                    (0, 0) | (0x08, 0) | (0x08, 0x08) | (0x18, 0x18)
+                );
+                let result = if valid_attributes {
+                    memory
+                        .set_attributes(address, length, mask, value)
+                        .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                } else {
+                    0xD801
+                };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
@@ -1588,6 +1601,8 @@ mod tests {
         kernel.dispatch_svc_with_memory(SVC_SET_MEMORY_PERMISSION, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
 
+        cpu.set_register(0, super::DEFAULT_HEAP_BASE)?;
+        cpu.set_register(1, 0x1000)?;
         cpu.set_register(2, 0x08)?;
         cpu.set_register(3, 0x08)?;
         kernel.dispatch_svc_with_memory(SVC_SET_MEMORY_ATTRIBUTE, &mut cpu, &mut memory)?;
