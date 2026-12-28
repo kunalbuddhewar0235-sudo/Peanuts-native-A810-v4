@@ -3454,6 +3454,286 @@ impl Kernel {
         }
     }
 
+    fn ipc_receive_list_spec(hipc: &ipc::HipcMessage<'_>) -> Result<IpcReceiveListSpec, KernelError> {
+        let expected_entries = match hipc.receive_list_count {
+            0 | 1 => 0,
+            2 => 1,
+            count => usize::from(count - 2),
+        };
+        if hipc.receive_list_descriptors.len() != expected_entries {
+            return Err(KernelError::UnsupportedIpcDescriptors);
+        }
+        Ok(IpcReceiveListSpec {
+            count: hipc.receive_list_count,
+            entries: hipc.receive_list_descriptors.clone(),
+        })
+    }
+
+    fn read_ipc_receive_list(
+        memory: &GuestMemory,
+        tls_address: u64,
+    ) -> Result<IpcReceiveListSpec, KernelError> {
+        let message = Self::read_ipc_message(memory, tls_address)?;
+        let hipc = ipc::HipcMessage::parse(&message)?;
+        Self::ipc_receive_list_spec(&hipc)
+    }
+
+    fn validate_ipc_pointer_range(
+        memory: &GuestMemory,
+        address: u64,
+        size: usize,
+        required_permissions: u8,
+    ) -> Result<(), KernelError> {
+        if size == 0 {
+            return Ok(());
+        }
+        let size_u64 = u64::try_from(size).map_err(|_| KernelError::AllocationFailed)?;
+        let end = address.checked_add(size_u64).ok_or(
+            KernelError::IpcPointerBufferOutOfRange { address, size },
+        )?;
+        if end > memory.guest_size() {
+            return Err(KernelError::IpcPointerBufferOutOfRange { address, size });
+        }
+        let page_size = PAGE_SIZE as u64;
+        let page_mask = !(page_size - 1);
+        let mut page_address = address & page_mask;
+        let last_page = (end - 1) & page_mask;
+        loop {
+            let region = memory.query_region(page_address)?;
+            if region.memory_state == switch1_memory::MEMORY_STATE_FREE {
+                return Err(KernelError::IpcPointerBufferOutOfRange { address, size });
+            }
+            let actual = region.permissions.bits();
+            if actual & required_permissions != required_permissions {
+                return Err(KernelError::IpcPointerBufferPermissionDenied {
+                    address: page_address,
+                    actual,
+                    required: required_permissions,
+                });
+            }
+            if page_address == last_page {
+                break;
+            }
+            page_address = page_address
+                .checked_add(page_size)
+                .ok_or(KernelError::IpcPointerBufferOutOfRange { address, size })?;
+        }
+        Ok(())
+    }
+
+    fn align_ipc_pointer(value: u64) -> Result<u64, KernelError> {
+        value
+            .checked_add(0xF)
+            .map(|aligned| aligned & !0xF)
+            .ok_or(KernelError::AllocationFailed)
+    }
+
+    fn allocate_ipc_receive_buffer(
+        receive_list: &IpcReceiveListSpec,
+        message_buffer_address: u64,
+        message_buffer_size: usize,
+        message_end_offset: usize,
+        pointer_key: &mut usize,
+        size: usize,
+    ) -> Result<u64, KernelError> {
+        if size == 0 {
+            return Ok(0);
+        }
+        match receive_list.count {
+            0 => Err(KernelError::IpcPointerReceiveListExhausted { size }),
+            1 => {
+                let base = message_buffer_address
+                    .checked_add(message_end_offset as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                let cursor = base
+                    .checked_add(*pointer_key as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                let address = Self::align_ipc_pointer(cursor)?;
+                let end = address
+                    .checked_add(size as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                let buffer_end = message_buffer_address
+                    .checked_add(message_buffer_size as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                if end > buffer_end || end <= address {
+                    return Err(KernelError::IpcPointerReceiveListExhausted { size });
+                }
+                *pointer_key = usize::try_from(end - base)
+                    .map_err(|_| KernelError::AllocationFailed)?;
+                Ok(address)
+            }
+            2 => {
+                let entry = receive_list
+                    .entries
+                    .first()
+                    .ok_or(KernelError::IpcPointerReceiveListExhausted { size })?;
+                let base = entry.address;
+                let cursor = base
+                    .checked_add(*pointer_key as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                let address = Self::align_ipc_pointer(cursor)?;
+                let end = address
+                    .checked_add(size as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                let buffer_end = base
+                    .checked_add(u64::from(entry.size))
+                    .ok_or(KernelError::AllocationFailed)?;
+                if end > buffer_end || end <= address {
+                    return Err(KernelError::IpcPointerReceiveListExhausted { size });
+                }
+                *pointer_key = usize::try_from(end - base)
+                    .map_err(|_| KernelError::AllocationFailed)?;
+                Ok(address)
+            }
+            count => {
+                let index = *pointer_key;
+                let entry = receive_list
+                    .entries
+                    .get(index)
+                    .ok_or(KernelError::IpcPointerReceiveListExhausted { size })?;
+                if size > usize::from(entry.size) {
+                    return Err(KernelError::IpcPointerReceiveListExhausted { size });
+                }
+                let end = entry
+                    .address
+                    .checked_add(size as u64)
+                    .ok_or(KernelError::AllocationFailed)?;
+                let buffer_end = entry
+                    .address
+                    .checked_add(u64::from(entry.size))
+                    .ok_or(KernelError::AllocationFailed)?;
+                if end > buffer_end || end <= entry.address {
+                    return Err(KernelError::IpcPointerReceiveListExhausted { size });
+                }
+                let _ = count;
+                Ok(entry.address)
+            }
+        }
+    }
+
+    fn prepare_ipc_pointer_buffers(
+        memory: &GuestMemory,
+        descriptors: &[ipc::PointerDescriptor],
+    ) -> Result<(Vec<KernelIpcPointerBuffer>, u64), KernelError> {
+        let mut buffers = Vec::new();
+        buffers
+            .try_reserve_exact(descriptors.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let mut charge_bytes = 0_u64;
+        for descriptor in descriptors {
+            let size = usize::from(descriptor.size);
+            Self::validate_ipc_pointer_range(
+                memory,
+                descriptor.address,
+                size,
+                MemoryPermissions::READ.bits(),
+            )?;
+            let mut input_data = Vec::new();
+            input_data
+                .try_reserve_exact(size)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            input_data.resize(size, 0);
+            if size != 0 {
+                memory.read(descriptor.address, &mut input_data)?;
+                let committed = size
+                    .div_ceil(PAGE_SIZE)
+                    .checked_mul(PAGE_SIZE)
+                    .ok_or(KernelError::AllocationFailed)?;
+                charge_bytes = charge_bytes
+                    .checked_add(
+                        u64::try_from(committed).map_err(|_| KernelError::AllocationFailed)?,
+                    )
+                    .ok_or(KernelError::AllocationFailed)?;
+            }
+            buffers.push(KernelIpcPointerBuffer {
+                descriptor: *descriptor,
+                input_data,
+            });
+        }
+        Ok((buffers, charge_bytes))
+    }
+
+    fn map_ipc_pointer_buffers_to_server(
+        request: &mut KernelIpcRequest,
+        receive_list: &IpcReceiveListSpec,
+        server_tls_address: u64,
+        server_memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        Self::validate_memory_owner(request.server_process_id, server_memory)?;
+        if request.pointer_buffers.is_empty() {
+            return Ok(());
+        }
+        let hipc = ipc::HipcMessage::parse(&request.message)?;
+        let message_end = hipc
+            .raw_data_offset
+            .checked_add(hipc.raw_data.len())
+            .ok_or(KernelError::AllocationFailed)?;
+        if hipc.pointer_descriptors.len() != request.pointer_buffers.len() {
+            return Err(KernelError::UnsupportedIpcDescriptors);
+        }
+
+        let mut planned = Vec::new();
+        planned
+            .try_reserve_exact(request.pointer_buffers.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let mut pointer_key = 0_usize;
+        for buffer in &request.pointer_buffers {
+            let size = buffer.input_data.len();
+            if receive_list.count > 2 {
+                pointer_key = usize::from(buffer.descriptor.index);
+            }
+            let destination = Self::allocate_ipc_receive_buffer(
+                receive_list,
+                server_tls_address,
+                ipc::HIPC_MESSAGE_BUFFER_SIZE,
+                message_end,
+                &mut pointer_key,
+                size,
+            )?;
+            if size != 0 {
+                Self::validate_ipc_pointer_range(
+                    server_memory,
+                    destination,
+                    size,
+                    MemoryPermissions::WRITE.bits(),
+                )?;
+                let mut original = Vec::new();
+                original
+                    .try_reserve_exact(size)
+                    .map_err(|_| KernelError::AllocationFailed)?;
+                original.resize(size, 0);
+                server_memory.read(destination, &mut original)?;
+                planned.push((buffer.descriptor, destination, original, buffer.input_data.clone()));
+            } else {
+                planned.push((buffer.descriptor, destination, Vec::new(), Vec::new()));
+            }
+        }
+
+        for (descriptor, destination, _, bytes) in &planned {
+            if !bytes.is_empty() {
+                if let Err(error) = server_memory.write(*destination, bytes) {
+                    for (rollback_descriptor, rollback_address, original, _) in planned.iter() {
+                        if !original.is_empty() {
+                            let _ = server_memory.write(*rollback_address, original);
+                        }
+                        let _ = ipc::rewrite_pointer_descriptor_address(
+                            &mut request.message,
+                            rollback_descriptor,
+                            rollback_descriptor.address,
+                        );
+                    }
+                    return Err(error.into());
+                }
+            }
+            ipc::rewrite_pointer_descriptor_address(
+                &mut request.message,
+                descriptor,
+                *destination,
+            )?;
+        }
+        Ok(())
+    }
+
     fn prepare_ipc_map_buffers(
         memory: &GuestMemory,
         descriptors: &[ipc::MapDescriptor],
