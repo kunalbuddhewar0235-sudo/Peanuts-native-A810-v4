@@ -9325,6 +9325,28 @@ mod hipc_transport_tests {
         message
     }
 
+    fn cmif_message_with_pointer(
+        signature: &[u8; 4],
+        method_id: u32,
+        pointer_address: u64,
+        pointer_size: u16,
+        receive_list_count: u8,
+    ) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        message[0..4].copy_from_slice(&(1_u32 << 16).to_le_bytes());
+        let header1 = 4_u32 | (u32::from(receive_list_count) << 10);
+        message[4..8].copy_from_slice(&header1.to_le_bytes());
+        let tag = (u32::from(pointer_size) << 16) | ((pointer_address >> 32) as u32 & 0xF) << 12
+            | (((pointer_address >> 36) as u32 & 0x7) << 6);
+        message[8..12].copy_from_slice(&tag.to_le_bytes());
+        message[12..16].copy_from_slice(&(pointer_address as u32).to_le_bytes());
+        message[16..20].copy_from_slice(signature);
+        message[20..22].copy_from_slice(&1_u16.to_le_bytes());
+        message[24..28].copy_from_slice(&method_id.to_le_bytes());
+        message[28..32].copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
+        message
+    }
+
     fn cmif_message_with_handles(
         signature: &[u8; 4],
         method_id: u32,
@@ -9726,5 +9748,115 @@ mod hipc_transport_tests {
         assert_eq!(&output, b"changed!");
 
         Ok(())
+    #[test]
+    fn synchronous_ipc_copies_pointer_buffers_through_server_and_client_receive_lists()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+
+        let server_port = kernel.manage_named_port("test:pointer", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:pointer")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut server_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x3000, 0x4000, 0x6000] {
+            server_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        server_memory.write_u32(0x4000, server_session)?;
+        // The server advertises an in-message-buffer ReceiveList before blocking.
+        server_memory.write_u32(0x2000, 0)?;
+        server_memory.write_u32(0x2004, 1 << 10)?;
+
+        let mut client_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x5000] {
+            client_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        client_memory.write(0x5000, b"client!!")?;
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(server_process)?;
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let request = cmif_message_with_pointer(b"SFCI", 0x31, 0x5000, 8, 1);
+        client_memory.write(0x2000, &request)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        let mut server_message = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut server_message)?;
+        let received_hipc = super::ipc::HipcMessage::parse(&server_message)?;
+        assert_eq!(received_hipc.pointer_descriptors.len(), 1);
+        assert_eq!(received_hipc.pointer_descriptors[0].address, 0x2020);
+        let mut input = [0_u8; 8];
+        server_memory.read(0x2020, &mut input)?;
+        assert_eq!(&input, b"client!!");
+
+        server_memory.write(0x6000, b"server!!")?;
+        let response = cmif_message_with_pointer(b"SFCO", 0, 0x6000, 8, 0);
+        server_memory.write(0x2000, &response)?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        let mut client_message = vec![0_u8; 0x100];
+        client_memory.read(0x2000, &mut client_message)?;
+        let returned_hipc = super::ipc::HipcMessage::parse(&client_message)?;
+        assert_eq!(returned_hipc.pointer_descriptors.len(), 1);
+        assert_eq!(returned_hipc.pointer_descriptors[0].address, 0x2020);
+        let mut output = [0_u8; 8];
+        client_memory.read(0x2020, &mut output)?;
+        assert_eq!(&output, b"server!!");
+        Ok(())
+    }
+
     }
 }
