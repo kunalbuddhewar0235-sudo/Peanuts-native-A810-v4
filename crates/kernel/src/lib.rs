@@ -816,34 +816,33 @@ impl Kernel {
     fn query_memory(&self, address: u64, memory: &GuestMemory) -> Result<[u8; 0x28], MemoryError> {
         let region = memory.query_region(address)?;
         let heap_end = self.heap_base.saturating_add(self.heap_size);
-        let (base, size, memory_type) =
-            if region.is_mapped_alias {
-                (region.base_address, region.size, 0x0000_0007_u32)
-            } else if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
+        let (base, size, memory_type) = if region.is_mapped_alias {
+            (region.base_address, region.size, 0x0000_0007_u32)
+        } else if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
+            (
+                region.base_address.max(self.heap_base),
+                region
+                    .size
+                    .min(heap_end.saturating_sub(region.base_address.max(self.heap_base))),
+                0x037E_BD05_u32,
+            )
+        } else {
+            let (base, end) = if address < self.heap_base {
                 (
-                    region.base_address.max(self.heap_base),
+                    region.base_address,
                     region
-                        .size
-                        .min(heap_end.saturating_sub(region.base_address.max(self.heap_base))),
-                    0x037E_BD05_u32,
+                        .base_address
+                        .saturating_add(region.size)
+                        .min(self.heap_base),
                 )
             } else {
-                let (base, end) = if address < self.heap_base {
-                    (
-                        region.base_address,
-                        region
-                            .base_address
-                            .saturating_add(region.size)
-                            .min(self.heap_base),
-                    )
-                } else {
-                    (
-                        region.base_address.max(heap_end),
-                        region.base_address.saturating_add(region.size),
-                    )
-                };
-                (base, end.saturating_sub(base), 0)
+                (
+                    region.base_address.max(heap_end),
+                    region.base_address.saturating_add(region.size),
+                )
             };
+            (base, end.saturating_sub(base), 0)
+        };
 
         let mut bytes = [0_u8; 0x28];
         bytes[0..8].copy_from_slice(&base.to_le_bytes());
@@ -966,8 +965,8 @@ impl Kernel {
             SVC_MAP_MEMORY => {
                 let destination = cpu.register(0).unwrap_or_default();
                 let source = cpu.register(1).unwrap_or_default();
-                let length = usize::try_from(cpu.register(2).unwrap_or_default())
-                    .unwrap_or(usize::MAX);
+                let length =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
@@ -1683,8 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn map_memory_svc_maps_shared_frames_and_unmap_restores_source(
-    ) -> Result<(), Box<dyn Error>> {
+    fn map_memory_svc_maps_shared_frames_and_unmap_restores_source() -> Result<(), Box<dyn Error>> {
         use super::{SVC_MAP_MEMORY, SVC_UNMAP_MEMORY};
 
         let mut kernel = Kernel::new(0);
