@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 switch1-cpu = { path = "../cpu" }
 switch1-memory = { path = "../memory" }
+switch1-loader = { path = "../loader" }
 
 [lints]
 workspace = true
