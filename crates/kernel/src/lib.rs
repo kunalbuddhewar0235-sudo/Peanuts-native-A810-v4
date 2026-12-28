@@ -6506,7 +6506,7 @@ mod resource_limit_lifecycle_tests {
         SVC_CREATE_RESOURCE_LIMIT, SVC_CREATE_TRANSFER_MEMORY,
         SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE, SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE,
         SVC_GET_RESOURCE_LIMIT_PEAK_VALUE, SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE,
-        SVC_EXIT_THREAD, SvcAction, ThreadCreateInfo, ThreadState, RESULT_INVALID_HANDLE,
+        SvcAction, ThreadCreateInfo, ThreadState, RESULT_INVALID_HANDLE,
         RESULT_INVALID_MEMORY_STATE, RESULT_SUCCESS,
     };
     use std::error::Error;
@@ -6838,12 +6838,14 @@ mod resource_limit_lifecycle_tests {
         kernel.attach_process_resource_limit(child, handle)?;
 
         // The owner cannot disappear while it still owns an open ResourceLimit handle.
+        kernel.set_current_process(child)?;
         assert!(matches!(
             kernel.destroy_process(owner),
             Err(KernelError::ProcessBusy { .. })
         ));
 
         // A child may detach while the owner's open handle remains available.
+        kernel.set_current_process(owner)?;
         kernel.destroy_process(child)?;
         assert_eq!(kernel.resource_limits.len(), 1);
         assert_eq!(kernel.resource_limits[0].attached_processes, 0);
