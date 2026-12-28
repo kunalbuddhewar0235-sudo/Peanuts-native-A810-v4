@@ -31,8 +31,8 @@
 - A write validates its full range and allocates all missing data pages before modifying guest bytes.
 - Physical page data is stored separately from guest page-table entries; each virtual page maps to a physical-frame index.
 - Per-page R/W/X permission bits are enforced on reads, writes, and instruction fetch. Attributes model Uncached (0x08), PermissionLocked (0x10), and the MapMemory borrowed-source marker (0x01).
-- Shared-memory objects retain shared page references across guest address spaces. Object data is sparse: mapped pages read as zero until the first write commits their 4 KiB contents. Mapping permissions are checked against the object's remote permission mask.
-- TransferMemory captures retained references to an existing fully backed guest range and validates requested rights against source-page permissions. The source mapping remains present in this stage of the model.
+- Shared-memory objects retain shared page references across guest address spaces. Object data is sparse: mapped pages read as zero until the first write commits their 4 KiB contents. Creator mappings use the local permission mask; remote mappings use the remote permission mask. Mapping references are released on explicit unmap or address-space teardown.
+- TransferMemory captures references to an existing fully backed guest range, rejects executable/write-only rights, saves original per-page permissions, reprotects the source range, and sets the borrowed-memory attribute. CloseHandle restores the previous permissions and clears the marker.
 - MapMemory creates destination entries that reference the same physical frames as the source. It protects source pages with no access permissions and marks them borrowed. UnmapMemory validates the exact source/destination pair, removes destination entries, restores source permissions, and supports partial unmapping.
 - `query_region` coalesces contiguous page metadata when permissions, attributes, and mapping role match; it is not a full Horizon memory-block map.
 
@@ -52,7 +52,7 @@
 - Memory/process: 0x01 SetHeapSize, 0x02 SetMemoryPermission, 0x03 SetMemoryAttribute, 0x04 MapMemory, 0x05 UnmapMemory, 0x06 QueryMemory, 0x07 ExitProcess.
 - Thread: 0x08 CreateThread, 0x09 StartThread, 0x0A ExitThread, 0x0B SleepThread, 0x0C GetThreadPriority, 0x0D SetThreadPriority, 0x0E GetThreadCoreMask, 0x0F SetThreadCoreMask, 0x10 GetCurrentProcessorNumber.
 - Event/synchronization: 0x11 SignalEvent, 0x12 ClearEvent, 0x17 ResetSignal, 0x18 WaitSynchronization, 0x19 CancelSynchronization, 0x1A ArbitrateLock, 0x1B ArbitrateUnlock, 0x1C WaitProcessWideKeyAtomic, 0x1D SignalProcessWideKey.
-- Memory objects: 0x13 MapSharedMemory, 0x14 UnmapSharedMemory, 0x15 CreateTransferMemory, 0x50 CreateSharedMemory.
+- Memory objects: 0x13 MapSharedMemory, 0x14 UnmapSharedMemory, 0x15 CreateTransferMemory, 0x16 CloseHandle, 0x50 CreateSharedMemory. CreateSharedMemory and CreateTransferMemory return the new object handle in W1.
 
 ### Thread and synchronization model
 - Thread states include Created, Runnable, Running, Waiting, and Terminated.
