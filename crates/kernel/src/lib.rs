@@ -924,6 +924,8 @@ struct KernelIpcRequest {
     client_tls_address: u64,
     message: Vec<u8>,
     map_buffers: Vec<KernelIpcMapBuffer>,
+    pointer_buffers: Vec<KernelIpcPointerBuffer>,
+    client_receive_list: IpcReceiveListSpec,
     ipc_charge_bytes: u64,
 }
 
@@ -937,6 +939,18 @@ struct KernelIpcMapBuffer {
     input_data: Option<Vec<u8>>,
     server_base: Option<u64>,
     server_address: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelIpcPointerBuffer {
+    descriptor: ipc::PointerDescriptor,
+    input_data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IpcReceiveListSpec {
+    count: u8,
+    entries: Vec<ipc::ReceiveListDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -957,6 +971,7 @@ struct PendingIpcWait {
     handles: Vec<u32>,
     tls_address: u64,
     index_address: u64,
+    receive_list: IpcReceiveListSpec,
 }
 
 struct IpcHandleTransfer<'a> {
@@ -1211,6 +1226,27 @@ pub enum KernelError {
     NoActiveSessionRequest,
     /// The current transport path cannot process pointer or receive-list descriptors.
     UnsupportedIpcDescriptors,
+    /// A HIPC pointer buffer cannot be placed in the receiver's advertised receive list.
+    IpcPointerReceiveListExhausted {
+        /// Requested pointer-transfer size.
+        size: usize,
+    },
+    /// A pointer-buffer address range is outside its process address space.
+    IpcPointerBufferOutOfRange {
+        /// First byte of the rejected range.
+        address: u64,
+        /// Requested byte length.
+        size: usize,
+    },
+    /// A pointer-buffer page lacks the access required by the transfer direction.
+    IpcPointerBufferPermissionDenied {
+        /// First rejected guest page.
+        address: u64,
+        /// Actual read/write permission bits.
+        actual: u8,
+        /// Required read/write permission bits.
+        required: u8,
+    },
     /// An IPC map-buffer range is outside the client address space.
     IpcBufferOutOfRange {
         /// First byte of the rejected client range.
@@ -1461,6 +1497,22 @@ impl fmt::Display for KernelError {
                     "HIPC pointer and receive-list descriptors are not supported by this transport path"
                 )
             }
+            Self::IpcPointerReceiveListExhausted { size } => write!(
+                f,
+                "HIPC receive list has no buffer for a {size:#x}-byte pointer transfer"
+            ),
+            Self::IpcPointerBufferOutOfRange { address, size } => write!(
+                f,
+                "HIPC pointer range {address:#x}+{size:#x} is outside the process address space"
+            ),
+            Self::IpcPointerBufferPermissionDenied {
+                address,
+                actual,
+                required,
+            } => write!(
+                f,
+                "HIPC pointer page {address:#x} has permissions {actual:#x}, requires {required:#x}"
+            ),
             Self::IpcBufferOutOfRange { address, size } => write!(
                 f,
                 "IPC buffer range {address:#x}+{size:#x} is outside the client address space"
