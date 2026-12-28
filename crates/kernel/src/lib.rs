@@ -10332,8 +10332,8 @@ mod session_resource_limit_tests {
 #[cfg(test)]
 mod hipc_transport_tests {
     use super::{
-        Aarch64Cpu, Kernel, KernelError, MemoryHandle, ProcessId, RESULT_INTERRUPTED,
-        RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE,
+        Aarch64Cpu, EventHandle, EventResetMode, Kernel, KernelError, MemoryHandle, ProcessId,
+        RESULT_INTERRUPTED, RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE,
         SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE,
         SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER, SVC_SEND_SYNC_REQUEST,
         SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
@@ -10779,6 +10779,158 @@ mod hipc_transport_tests {
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
         assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
 
+        Ok(())
+    }
+
+    #[test]
+    fn synchronous_ipc_transfers_copy_and_move_event_handles_with_shared_signal_state()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+
+        let server_port = kernel.manage_named_port("test:event-handles", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:event-handles")?;
+        let copy_event = kernel.create_event(EventResetMode::Manual)?;
+        let move_event = kernel.create_event(EventResetMode::Manual)?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut server_memory = GuestMemory::try_new(0x10000)?;
+        for address in [0x2000, 0x3000, 0x4000] {
+            server_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        server_memory.write_u32(0x4000, server_session)?;
+
+        let mut client_memory = GuestMemory::try_new(0x10000)?;
+        for address in [0x2000, 0x3000] {
+            client_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let request =
+            cmif_message_with_handles(b"SFCI", 0x72, copy_event.raw(), move_event.raw());
+        client_memory.write(0x2000, &request)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        let mut received = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut received)?;
+        let received_copy = EventHandle(u32::from_le_bytes(received[12..16].try_into()?));
+        let received_move = EventHandle(u32::from_le_bytes(received[16..20].try_into()?));
+        assert_ne!(received_copy, copy_event);
+        assert_ne!(received_move, move_event);
+        assert!(kernel.event_handle_owners.contains_key(&received_copy));
+        assert!(kernel.event_handle_owners.contains_key(&received_move));
+
+        kernel.signal_event(received_copy)?;
+        assert_eq!(kernel.events.len(), 2);
+        assert_eq!(
+            kernel.event_handle_aliases.get(&received_copy),
+            Some(&copy_event)
+        );
+        assert_eq!(
+            kernel.event_handle_aliases.get(&received_move),
+            Some(&move_event)
+        );
+
+        server_memory.write(0x2000, &cmif_message(b"SFCO", 0))?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        client_memory.write_u32(0x3000, copy_event.raw())?;
+        client_cpu.set_register(1, 0x3000)?;
+        client_cpu.set_register(2, 1)?;
+        client_cpu.set_register(3, 0)?;
+        kernel.dispatch_svc_with_memory(
+            SVC_WAIT_SYNCHRONIZATION,
+            &mut client_cpu,
+            &mut client_memory,
+        )?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(client_cpu.register(1), Some(0));
+
+        kernel.set_current_process(server_process)?;
+        kernel.clear_event(received_copy)?;
+        client_cpu.set_register(0, u64::from(received_copy.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        client_cpu.set_register(0, u64::from(received_move.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        kernel.set_current_process(client_process)?;
+        client_cpu.set_register(0, u64::from(move_event.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
+        client_memory.write_u32(0x3000, copy_event.raw())?;
+        client_cpu.set_register(1, 0x3000)?;
+        client_cpu.set_register(2, 1)?;
+        client_cpu.set_register(3, 0)?;
+        kernel.dispatch_svc_with_memory(
+            SVC_WAIT_SYNCHRONIZATION,
+            &mut client_cpu,
+            &mut client_memory,
+        )?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_TIMEOUT)));
+
+        client_cpu.set_register(0, u64::from(copy_event.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert!(kernel.events.is_empty());
+        assert!(kernel.event_handle_owners.is_empty());
         Ok(())
     }
 
