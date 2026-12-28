@@ -4726,12 +4726,12 @@ impl Kernel {
         }
 
         if let Some(client_thread) = client_thread {
-            let client = self
-                .threads
-                .get_mut(&client_thread)
-                .ok_or(KernelError::InvalidThreadHandle {
-                    handle: client_thread.raw(),
-                })?;
+            let client =
+                self.threads
+                    .get_mut(&client_thread)
+                    .ok_or(KernelError::InvalidThreadHandle {
+                        handle: client_thread.raw(),
+                    })?;
             client.state = ThreadState::Waiting(WaitReason::Ipc);
             client.wake_deadline_ns = None;
             self.current_thread = None;
