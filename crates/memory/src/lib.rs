@@ -1050,6 +1050,7 @@ impl GuestMemory {
         for page in first_page..first_page + page_count {
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
+                || self.page_shared_memory[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: (page as u64) * PAGE_SIZE as u64,
@@ -1322,7 +1323,8 @@ mod tests {
     }
     #[test]
     fn shared_memory_is_coherent_across_guest_address_spaces() -> Result<(), Box<dyn Error>> {
-        let read_write = MemoryPermissions::from_bits(3).ok_or("invalid test permissions")?;
+        let read_write = MemoryPermissions::from_bits(3)
+            .ok_or_else(|| std::io::Error::other("invalid test permissions"))?;
         let shared = SharedMemory::try_new(PAGE_SIZE * 2, read_write, read_write)?;
         let mut first = GuestMemory::try_new(0x20_000)?;
         let mut second = GuestMemory::try_new(0x20_000)?;
@@ -1373,6 +1375,7 @@ mod tests {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
         memory.write_u32(address, 0xAABB_CCDD)?;
+        memory.set_permissions(address, PAGE_SIZE, MemoryPermissions::READ)?;
         let transfer = memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::READ)?;
         assert_eq!(transfer.size(), PAGE_SIZE);
         assert_eq!(transfer.backing_pages(), 1);
