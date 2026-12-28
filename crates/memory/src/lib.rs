@@ -691,7 +691,6 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
-                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -759,6 +758,16 @@ impl GuestMemory {
                         address: address + (offset * PAGE_SIZE) as u64,
                         expected: memory_state,
                         actual: self.page_memory_state[page],
+                    });
+                }
+                if self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    return Err(MemoryError::MappingConflict {
+                        address: address + (offset * PAGE_SIZE) as u64,
                     });
                 }
             }
