@@ -758,6 +758,10 @@ impl GuestMemory {
         }
         self.release_backing_pages(first_page, page_count)?;
         self.page_memory_state[first_page..first_page + page_count].fill(MEMORY_STATE_FREE);
+        self.page_permissions[first_page..first_page + page_count]
+            .fill(MemoryPermissions::ALL.bits());
+        self.page_attributes[first_page..first_page + page_count].fill(0);
+        self.page_saved_permissions[first_page..first_page + page_count].fill(0);
         Ok(())
     }
 
@@ -842,7 +846,11 @@ impl GuestMemory {
             self.release_backing_pages(first_page + new_pages, old_pages - new_pages)?;
         }
         for offset in new_pages..old_pages {
-            self.page_memory_state[first_page + offset] = MEMORY_STATE_FREE;
+            let page = first_page + offset;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
+            self.page_permissions[page] = MemoryPermissions::ALL.bits();
+            self.page_attributes[page] = 0;
+            self.page_saved_permissions[page] = 0;
         }
         for offset in old_pages..new_pages {
             self.page_memory_state[first_page + offset] = memory_state;
@@ -1200,10 +1208,12 @@ impl GuestMemory {
             if frame >= self.physical_pages.len() {
                 return Err(MemoryError::BackingStoreInvariant);
             }
-            if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_CAN_ALIAS == 0 {
+            if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_CAN_ALIAS == 0
+                || self.page_memory_state[source_page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0
+            {
                 return Err(MemoryError::InvalidMemoryState {
                     address: source + (offset * PAGE_SIZE) as u64,
-                    expected: MEMORY_STATE_FLAG_CAN_ALIAS,
+                    expected: MEMORY_STATE_FLAG_CAN_ALIAS | MEMORY_STATE_FLAG_CAN_REPROTECT,
                     actual: self.page_memory_state[source_page],
                 });
             }
@@ -1817,10 +1827,12 @@ impl GuestMemory {
 
         for offset in 0..page_count {
             let page = first_page + offset;
-            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_TRANSFER == 0 {
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_TRANSFER == 0
+                || self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0
+            {
                 return Err(MemoryError::InvalidMemoryState {
                     address: address + (offset * PAGE_SIZE) as u64,
-                    expected: MEMORY_STATE_FLAG_CAN_TRANSFER,
+                    expected: MEMORY_STATE_FLAG_CAN_TRANSFER | MEMORY_STATE_FLAG_CAN_REPROTECT,
                     actual: self.page_memory_state[page],
                 });
             }
@@ -1929,7 +1941,9 @@ impl GuestMemory {
         let page_count = length / PAGE_SIZE;
         for offset in 0..page_count {
             let page = first_page + offset;
-            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0 {
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0
+                || self.page_attributes[page] & 0x18 != 0
+            {
                 return Err(MemoryError::InvalidMemoryState {
                     address: address + (offset * PAGE_SIZE) as u64,
                     expected: MEMORY_STATE_FLAG_CAN_REPROTECT,
