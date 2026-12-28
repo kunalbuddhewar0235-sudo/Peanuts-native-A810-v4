@@ -9104,6 +9104,8 @@ mod hipc_transport_tests {
         assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
 
         Ok(())
+    }
+
     #[test]
     fn synchronous_ipc_maps_send_receive_and_exchange_buffers_and_cleans_them_up()
     -> Result<(), Box<dyn Error>> {
