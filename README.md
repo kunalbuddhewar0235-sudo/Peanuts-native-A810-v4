@@ -17,7 +17,8 @@ The repository now contains the first executable CPU and guest-memory foundation
 - The CPU instruction subset is intentionally incomplete; unsupported encodings return an error rather than being treated as no-ops.
 
 ## Architecture
-- **CPU:** ARMv8-A/AArch64 interpreter first; later AArch64 host JIT using Cranelift or a custom IR where supported.
+- **CPU:** ARMv8-A/AArch64 interpreter first; initial support includes MOVN/MOVZ/MOVK, logical shifted-register operations, conditional/unconditional branches, loads/stores and SVC trap reporting. Later AArch64 host JIT using Cranelift or a custom IR where supported.
+- **Kernel:** Initial SVC dispatch for thread lifecycle, sleep/yield and priority; priority/FIFO thread scheduler, timer wakeups, mutex hand-off and manual/auto-reset event primitives.
 - **Horizon HLE:** SVC dispatch, threads, synchronization, HIPC/CMIF, and services including sm, fssrv, nvdrv, nvnflinger, hid, audren, and hwopus.
 - **GPU:** Tegra X1 / Maxwell GPFIFO, DMA, engine registers, and shader decoding through typed SSA IR to SPIR-V for Vulkan.
 - **Memory:** guest virtual address spaces, page tables, R/W/X permissions, shared memory, and transfer memory.
@@ -45,6 +46,7 @@ The workspace will be split into focused crates:
 ## Development sequence
 1. Establish workspace, error types, logging, and deterministic tests.
 2. Implement guest memory and CPU interpreter foundations.
+3. Build SVC, thread scheduling and synchronization foundations.
 3. Add SVC, scheduler, synchronization, and IPC primitives.
 4. Implement filesystem and content-container parsing.
 5. Build Maxwell command decoding and shader translation incrementally.

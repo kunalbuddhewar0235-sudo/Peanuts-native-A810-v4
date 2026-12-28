@@ -8,7 +8,8 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
-use switch1_cpu::{Aarch64Cpu, CpuError};
+use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
+use switch1_memory::GuestMemory;
 
 /// Horizon SVC number: create a thread.
 pub const SVC_CREATE_THREAD: u16 = 0x08;
@@ -130,29 +131,60 @@ impl KernelThread {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelError {
     /// The entry PC is not AArch64 instruction aligned.
-    MisalignedEntry { entry_pc: u64 },
+    MisalignedEntry {
+        /// Misaligned instruction entry address.
+        entry_pc: u64,
+    },
     /// The stack top is not 16-byte aligned or is zero.
-    InvalidStackTop { stack_top: u64 },
+    InvalidStackTop {
+        /// Rejected initial stack pointer.
+        stack_top: u64,
+    },
     /// Priority is outside the supported 0-63 interval.
-    InvalidPriority { priority: i32 },
+    InvalidPriority {
+        /// Rejected guest priority value.
+        priority: i32,
+    },
     /// Processor ID is not 0-3 or -2.
-    InvalidProcessorId { processor_id: i32 },
+    InvalidProcessorId {
+        /// Rejected processor identifier.
+        processor_id: i32,
+    },
     /// Processor affinity is empty or contains unsupported bits.
-    InvalidAffinityMask { mask: u64 },
+    InvalidAffinityMask {
+        /// Rejected core-affinity bit mask.
+        mask: u64,
+    },
     /// The requested handle does not exist.
-    InvalidThreadHandle { handle: u32 },
+    InvalidThreadHandle {
+        /// Rejected guest-visible thread handle.
+        handle: u32,
+    },
     /// The operation is invalid for the thread lifecycle state.
-    InvalidThreadState { handle: u32, state: ThreadState },
+    InvalidThreadState {
+        /// Handle of the thread in the invalid state.
+        handle: u32,
+        /// Current lifecycle state of the thread.
+        state: ThreadState,
+    },
     /// No current thread exists for an operation that requires one.
     NoCurrentThread,
     /// Sleep duration is negative and not a defined yield value.
-    InvalidSleepDuration { nanoseconds: i64 },
+    InvalidSleepDuration {
+        /// Rejected duration in nanoseconds.
+        nanoseconds: i64,
+    },
     /// Guest-visible thread handle space is exhausted.
     HandleSpaceExhausted,
     /// Scheduler ordering counter overflowed.
     SchedulerSequenceOverflow,
     /// Kernel clock cannot move backwards.
-    ClockMovedBackwards { current_ns: u64, requested_ns: u64 },
+    ClockMovedBackwards {
+        /// Current kernel clock value.
+        current_ns: u64,
+        /// Rejected requested kernel clock value.
+        requested_ns: u64,
+    },
     /// A guest SVC register operation failed.
     Cpu(CpuError),
     /// A synchronization operation was attempted by a non-owner.
@@ -229,7 +261,10 @@ pub enum SvcAction {
     /// The current process requested termination.
     ExitProcess,
     /// The SVC number is not implemented by this kernel layer.
-    Unhandled { immediate: u16 },
+    Unhandled {
+        /// SVC immediate that this kernel layer does not implement.
+        immediate: u16,
+    },
 }
 
 /// Horizon thread scheduler and initial SVC dispatcher.
@@ -534,6 +569,21 @@ impl Kernel {
         Ok(())
     }
 
+    /// Executes one guest instruction and dispatches it when it is an SVC trap.
+    ///
+    /// This is the direct CPU-to-kernel execution path. Ordinary instructions
+    /// return Returned; a decoded SVC is passed to dispatch_svc.
+    pub fn step_guest(
+        &mut self,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        match cpu.step(memory)? {
+            StepOutcome::Executed => Ok(SvcAction::Returned),
+            StepOutcome::SupervisorCall { immediate, .. } => self.dispatch_svc(immediate, cpu),
+        }
+    }
+
     /// Dispatches one decoded AArch64 SVC using the Switch AArch64 register ABI.
     ///
     /// Implemented calls: CreateThread, StartThread, ExitThread, SleepThread,
@@ -784,6 +834,7 @@ mod tests {
     };
     use std::error::Error;
     use switch1_cpu::Aarch64Cpu;
+    use switch1_memory::GuestMemory;
 
     fn thread_info(priority: i32, processor_id: i32) -> ThreadCreateInfo {
         ThreadCreateInfo {
@@ -872,6 +923,20 @@ mod tests {
         kernel.dispatch_svc(SVC_EXIT_THREAD, &mut cpu)?;
         assert_eq!(kernel.thread(handle)?.state(), ThreadState::Terminated);
         assert_eq!(kernel.current_thread(), None);
+        Ok(())
+    }
+
+
+    #[test]
+    fn guest_svc_instruction_reaches_kernel_dispatcher() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0xD400_0001 | (0x10 << 5))?; // SVC #GetCurrentProcessorNumber
+        let mut kernel = Kernel::new(2);
+        let mut cpu = Aarch64Cpu::new(0);
+
+        assert_eq!(kernel.step_guest(&mut cpu, &mut memory)?, super::SvcAction::Returned);
+        assert_eq!(cpu.register(0), Some(2));
+        assert_eq!(cpu.pc(), 4);
         Ok(())
     }
 

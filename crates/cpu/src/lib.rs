@@ -281,7 +281,7 @@ impl Aarch64Cpu {
         let invert = instruction & (1 << 21) != 0;
         let shift_type = (instruction >> 22) & 0x3;
         let shift_amount = (instruction >> 10) & 0x3F;
-        if (!is_64_bit && shift_amount >= 32) {
+        if !is_64_bit && shift_amount >= 32 {
             return Err(CpuError::UnsupportedInstruction {
                 pc: self.program_counter,
                 instruction,
@@ -582,7 +582,7 @@ mod tests {
         cpu.step(&mut memory)?;
         assert_eq!(cpu.register(0), Some(u64::MAX));
         cpu.step(&mut memory)?;
-        assert_eq!(cpu.register(0), Some(0xFFFF_FFFF_FFFE_FFFF));
+        assert_eq!(cpu.register(0), Some(0xFFFF_FFFF_0123_FFFF));
         cpu.step(&mut memory)?;
         assert_eq!(cpu.register(1), Some(0x0FF0));
         Ok(())

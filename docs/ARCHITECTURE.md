@@ -35,6 +35,15 @@
 - Implemented instructions: NOP, MOVZ, ADD/SUB immediate (with flags), B/BL, CBZ/CBNZ, BR/BLR/RET, and unsigned-offset 32-/64-bit LDR/STR.
 - Unsupported encodings return explicit errors. This subset is a bring-up foundation, not complete ARMv8-A coverage.
 
+## Implemented Horizon kernel foundation
+
+- SVC instruction traps are returned as a distinct CPU step outcome, preserving the syscall immediate and instruction address.
+- The kernel dispatcher currently handles SVC 0x08-0x0D and 0x10: CreateThread, StartThread, ExitThread, SleepThread, GetThreadPriority, SetThreadPriority and GetCurrentProcessorNumber.
+- Thread states include Created, Runnable, Running, Waiting and Terminated. Scheduling uses lower-number-is-higher priority with FIFO order among ties, and core-affinity filtering.
+- Sleep deadlines use a monotonic nanosecond clock; advancing time wakes expired sleepers.
+- Synchronization building blocks include FIFO mutex hand-off and manual/auto-reset events with fallible waiter-queue growth.
+- This is not yet a complete Horizon ABI: memory-management, IPC, handle-table, wait-synchronization, arbitration, exact Result-code mapping and multi-core preemption are not implemented.
+
 ## Execution order
 
 Build the CPU interpreter and guest memory model before adding JIT. Build command decoding and shader IR tests before Vulkan execution. Keep every subsystem independently testable.
