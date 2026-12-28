@@ -129,7 +129,6 @@ pub struct ThreadCreateInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingWait {
     handles: Vec<u32>,
-    deadline_ns: Option<u64>,
 }
 
 /// A typed handle for a kernel event.
@@ -1134,10 +1133,7 @@ impl Kernel {
             })?;
         thread.state = ThreadState::Waiting(WaitReason::Synchronization);
         thread.wake_deadline_ns = deadline_ns;
-        thread.pending_wait = Some(PendingWait {
-            handles,
-            deadline_ns,
-        });
+        thread.pending_wait = Some(PendingWait { handles });
         self.current_thread = None;
         self.schedule_next()?;
         Ok(SvcAction::Reschedule)
@@ -1148,42 +1144,47 @@ impl Kernel {
         waiter: ThreadHandle,
         signaled_handle: u32,
     ) -> Result<(), KernelError> {
-        let Some(pending) = self
+        let ready = self
             .threads
             .get(&waiter)
             .and_then(|thread| thread.pending_wait.as_ref())
-        else {
+            .and_then(|pending| {
+                pending
+                    .handles
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, raw)| {
+                        if *raw == signaled_handle {
+                            return Some((index, *raw));
+                        }
+                        if self
+                            .events
+                            .get(&EventHandle(*raw))
+                            .is_some_and(KernelEvent::is_signaled)
+                        {
+                            return Some((index, *raw));
+                        }
+                        if self
+                            .threads
+                            .get(&ThreadHandle(*raw))
+                            .is_some_and(|thread| thread.state == ThreadState::Terminated)
+                        {
+                            return Some((index, *raw));
+                        }
+                        None
+                    })
+            });
+
+        let Some((index, ready_handle)) = ready else {
             return Ok(());
         };
 
-        let ready_index = pending.handles.iter().enumerate().find_map(|(index, raw)| {
-            if *raw == signaled_handle {
-                return Some(index);
+        // The event that directly woke an auto-reset waiter has already
+        // consumed its signal in KernelEvent::signal().
+        if ready_handle != signaled_handle {
+            if let Some(event) = self.events.get_mut(&EventHandle(ready_handle)) {
+                let _ = event.wait(waiter)?;
             }
-            if self
-                .events
-                .get(&EventHandle(*raw))
-                .is_some_and(KernelEvent::is_signaled)
-            {
-                return Some(index);
-            }
-            if self
-                .threads
-                .get(&ThreadHandle(*raw))
-                .is_some_and(|thread| thread.state == ThreadState::Terminated)
-            {
-                return Some(index);
-            }
-            None
-        });
-
-        let Some(index) = ready_index else {
-            return Ok(());
-        };
-
-        let ready_handle = pending.handles[index];
-        if let Some(event) = self.events.get_mut(&EventHandle(ready_handle)) {
-            let _ = event.wait(waiter)?;
         }
 
         if let Some(thread) = self.threads.get_mut(&waiter) {
@@ -1534,6 +1535,115 @@ mod tests {
             }),
             Err(KernelError::MisalignedEntry { .. })
         ));
+    }
+
+
+    #[test]
+    fn heap_and_memory_svc_calls_update_guest_memory_metadata() -> Result<(), Box<dyn Error>> {
+        use super::{
+            SVC_QUERY_MEMORY, SVC_SET_HEAP_SIZE, SVC_SET_MEMORY_ATTRIBUTE,
+            SVC_SET_MEMORY_PERMISSION,
+        };
+
+        let mut kernel = Kernel::new(0);
+        let mut memory = GuestMemory::try_new(0x2000_0000)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        cpu.set_register(1, 0x20_0000)?;
+        kernel.dispatch_svc_with_memory(SVC_SET_HEAP_SIZE, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(cpu.register(1), Some(super::DEFAULT_HEAP_BASE));
+
+        cpu.set_register(0, super::DEFAULT_HEAP_BASE)?;
+        cpu.set_register(1, 0x1000)?;
+        cpu.set_register(2, 1)?; // Read-only.
+        kernel.dispatch_svc_with_memory(SVC_SET_MEMORY_PERMISSION, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+
+        cpu.set_register(2, 0x08)?;
+        cpu.set_register(3, 0x08)?;
+        kernel.dispatch_svc_with_memory(SVC_SET_MEMORY_ATTRIBUTE, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+
+        cpu.set_register(0, 0x2000)?;
+        cpu.set_register(2, super::DEFAULT_HEAP_BASE)?;
+        kernel.dispatch_svc_with_memory(SVC_QUERY_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+
+        let mut info = [0_u8; 0x28];
+        memory.read(0x2000, &mut info)?;
+        assert_eq!(u64::from_le_bytes(info[0..8].try_into()?), super::DEFAULT_HEAP_BASE);
+        assert_eq!(u64::from_le_bytes(info[8..16].try_into()?), 0x1000);
+        assert_eq!(u32::from_le_bytes(info[16..20].try_into()?), 0x037E_BD05);
+        assert_eq!(u32::from_le_bytes(info[20..24].try_into()?), 0x08);
+        assert_eq!(u32::from_le_bytes(info[24..28].try_into()?), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_synchronization_blocks_signals_and_resumes_with_handle_index(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{
+            SVC_WAIT_SYNCHRONIZATION, SvcAction, RESULT_SUCCESS,
+        };
+
+        let mut kernel = Kernel::new(0);
+        let thread = kernel.create_thread(thread_info(5, -2))?;
+        let event = kernel.create_event(EventResetMode::Auto)?;
+        kernel.start_thread(thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(thread));
+
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0xD503_201F)?; // NOP for resumed thread
+        memory.write_u32(0x100, event.raw())?;
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, 0x100)?;
+        cpu.set_register(2, 1)?;
+        cpu.set_register(3, u64::MAX)?; // Infinite wait
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(SVC_WAIT_SYNCHRONIZATION, &mut cpu, &mut memory)?,
+            SvcAction::Reschedule
+        );
+        assert_eq!(
+            kernel.thread(thread)?.state(),
+            ThreadState::Waiting(WaitReason::Synchronization)
+        );
+        assert_eq!(kernel.current_thread(), None);
+
+        kernel.signal_event(EventHandle(event.raw()))?;
+        assert_eq!(kernel.thread(thread)?.state(), ThreadState::Runnable);
+        assert_eq!(kernel.schedule_next()?, Some(thread));
+
+        kernel.step_guest(&mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(cpu.register(1), Some(0));
+        assert_eq!(kernel.thread(thread)?.state(), ThreadState::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_synchronization_reports_zero_timeout_and_invalid_handles(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{SVC_WAIT_SYNCHRONIZATION, RESULT_INVALID_HANDLE, RESULT_TIMEOUT};
+
+        let mut kernel = Kernel::new(0);
+        let thread = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(thread)?;
+        kernel.schedule_next()?;
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0x100, 0xDEAD_BEEF)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, 0x100)?;
+        cpu.set_register(2, 1)?;
+        cpu.set_register(3, 0)?;
+        kernel.dispatch_svc_with_memory(SVC_WAIT_SYNCHRONIZATION, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
+
+        cpu.set_register(2, 0)?;
+        kernel.dispatch_svc_with_memory(SVC_WAIT_SYNCHRONIZATION, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_TIMEOUT)));
+        Ok(())
     }
 
     #[test]
