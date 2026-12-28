@@ -935,6 +935,8 @@ struct KernelPortObject {
     owner_process_id: ProcessId,
     server_handle: u32,
     client_handle: Option<u32>,
+    server_open: bool,
+    client_open: bool,
     name: Option<String>,
     max_sessions: usize,
     is_light: bool,
@@ -2338,6 +2340,9 @@ impl Kernel {
             (session.server_process_id == id && session.server_open)
                 || (session.client_process_id == id && session.client_open)
         });
+        let has_open_port = self.ports.iter().any(|port| {
+            port.owner_process_id == id && (port.server_open || port.client_open)
+        });
         let has_open_resource_limit = self
             .resource_limits
             .iter()
@@ -2349,6 +2354,7 @@ impl Kernel {
             || has_owned_event
             || has_owned_transfer_memory
             || has_owned_session
+            || has_open_port
             || has_open_resource_limit
         {
             return Err(KernelError::ProcessBusy { id: id.raw() });
@@ -3084,6 +3090,8 @@ impl Kernel {
             owner_process_id: self.current_process_id,
             server_handle,
             client_handle,
+            server_open: true,
+            client_open: create_client_handle,
             name,
             max_sessions,
             is_light,
@@ -3099,7 +3107,7 @@ impl Kernel {
         let index = self
             .ports
             .iter()
-            .position(|port| port.name.as_deref() == Some(name))
+            .position(|port| port.server_open && port.name.as_deref() == Some(name))
             .ok_or(KernelError::InvalidPortName)?;
         self.connect_to_port_index(index)
     }
@@ -3111,6 +3119,7 @@ impl Kernel {
             .iter()
             .position(|port| {
                 port.owner_process_id == self.current_process_id
+                    && port.client_open
                     && port.client_handle == Some(client_port_handle)
             })
             .ok_or(KernelError::InvalidPortHandle {
@@ -3177,6 +3186,7 @@ impl Kernel {
             .iter()
             .position(|port| {
                 port.owner_process_id == self.current_process_id
+                    && port.server_open
                     && port.server_handle == server_port_handle
             })
             .ok_or(KernelError::InvalidPortHandle {
@@ -3491,6 +3501,31 @@ impl Kernel {
         self.current_thread = None;
         self.schedule_next()?;
         Ok(SvcAction::Reschedule)
+    }
+
+    fn close_port_handle(&mut self, raw_handle: u32) -> Result<(), KernelError> {
+        let index = self
+            .ports
+            .iter()
+            .position(|port| {
+                port.owner_process_id == self.current_process_id
+                    && ((port.server_handle == raw_handle && port.server_open)
+                        || (port.client_handle == Some(raw_handle) && port.client_open))
+            })
+            .ok_or(KernelError::InvalidPortHandle { handle: raw_handle })?;
+        if self.ports[index].server_handle == raw_handle {
+            self.ports[index].server_open = false;
+            self.ports[index].pending_sessions.clear();
+        } else {
+            self.ports[index].client_open = false;
+        }
+        if !self.ports[index].server_open
+            && !self.ports[index].client_open
+            && self.ports[index].sessions.is_empty()
+        {
+            self.ports.remove(index);
+        }
+        Ok(())
     }
 
     /// Returns the light-session flag and name for a session endpoint in the current process.
@@ -4710,11 +4745,21 @@ impl Kernel {
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if self.sessions.iter().any(|session| {
-                    session.owner_process_id == self.current_process_id
-                        && ((session.server_handle == raw_handle && session.server_open)
-                            || (session.client_handle == raw_handle && session.client_open))
+                    (session.server_process_id == self.current_process_id
+                        && session.server_handle == raw_handle && session.server_open)
+                        || (session.client_process_id == self.current_process_id
+                            && session.client_handle == raw_handle && session.client_open)
                 }) {
                     match self.close_session_handle(raw_handle) {
+                        Ok(()) => RESULT_SUCCESS,
+                        Err(_) => RESULT_INVALID_HANDLE,
+                    }
+                } else if self.ports.iter().any(|port| {
+                    port.owner_process_id == self.current_process_id
+                        && ((port.server_handle == raw_handle && port.server_open)
+                            || (port.client_handle == Some(raw_handle) && port.client_open))
+                }) {
+                    match self.close_port_handle(raw_handle) {
                         Ok(()) => RESULT_SUCCESS,
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
