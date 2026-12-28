@@ -171,15 +171,19 @@ impl Aarch64Cpu {
             return Err(CpuError::MisalignedProgramCounter { pc: current_pc });
         }
 
-        let instruction = memory.read_u32(current_pc)?;
+        let instruction = memory.fetch_u32(current_pc)?;
         let mut next_pc = current_pc.wrapping_add(4);
 
         if instruction == NOP {
             // Architectural no-op.
+        } else if is_pc_relative_address(instruction) {
+            self.execute_pc_relative_address(instruction);
         } else if is_wide_immediate(instruction) {
             self.execute_wide_immediate(instruction)?;
         } else if is_add_sub_immediate(instruction) {
             self.execute_add_sub_immediate(instruction);
+        } else if is_add_sub_shifted_register(instruction) {
+            self.execute_add_sub_shifted_register(instruction)?;
         } else if is_unconditional_branch(instruction) {
             if instruction & (1 << 31) != 0 {
                 self.registers[30] = next_pc;
@@ -236,6 +240,86 @@ impl Aarch64Cpu {
 
         self.program_counter = next_pc;
         Ok(StepOutcome::Executed)
+    }
+
+    fn execute_pc_relative_address(&mut self, instruction: u32) {
+        let page_relative = instruction & (1 << 31) != 0;
+        let immediate_low = (instruction >> 29) & 0x3;
+        let immediate_high = (instruction >> 5) & 0x7_FFFF;
+        let immediate = sign_extend((immediate_high << 2) | immediate_low, 21);
+        let base = if page_relative {
+            self.program_counter & !0xFFF
+        } else {
+            self.program_counter
+        };
+        let displacement = if page_relative {
+            i64::from(immediate) << 12
+        } else {
+            i64::from(immediate)
+        };
+        let destination = (instruction & 0x1F) as usize;
+        if destination != 31 {
+            self.registers[destination] = base.wrapping_add_signed(displacement);
+        }
+    }
+
+    fn execute_add_sub_shifted_register(
+        &mut self,
+        instruction: u32,
+    ) -> Result<(), CpuError> {
+        let is_64_bit = instruction & (1 << 31) != 0;
+        let subtract = instruction & (1 << 30) != 0;
+        let set_flags = instruction & (1 << 29) != 0;
+        let shift_type = (instruction >> 22) & 0x3;
+        let shift_amount = (instruction >> 10) & 0x3F;
+        if shift_type == 3 || (!is_64_bit && shift_amount >= 32) {
+            return Err(CpuError::UnsupportedInstruction {
+                pc: self.program_counter,
+                instruction,
+            });
+        }
+
+        let mask = if is_64_bit {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let source_n = ((instruction >> 5) & 0x1F) as usize;
+        let source_m = ((instruction >> 16) & 0x1F) as usize;
+        let destination = (instruction & 0x1F) as usize;
+        let lhs = self.read_gpr(source_n, is_64_bit, false) & mask;
+        let source = self.read_gpr(source_m, is_64_bit, false) & mask;
+        let rhs = match shift_type {
+            0 => source.wrapping_shl(shift_amount) & mask,
+            1 => source.wrapping_shr(shift_amount),
+            2 if is_64_bit => ((source as i64) >> shift_amount) as u64,
+            2 => (((source as u32 as i32) >> shift_amount) as u32) as u64,
+            _ => source,
+        } & mask;
+
+        let (raw_result, carry, overflow) = if subtract {
+            let (result, borrow) = lhs.overflowing_sub(rhs);
+            let overflow = ((lhs ^ rhs) & (lhs ^ result) & sign_bit(is_64_bit)) != 0;
+            (result, !borrow, overflow)
+        } else {
+            let (result, carry) = lhs.overflowing_add(rhs);
+            let overflow = (!(lhs ^ rhs) & (lhs ^ result) & sign_bit(is_64_bit)) != 0;
+            (result, carry, overflow)
+        };
+        let result = raw_result & mask;
+
+        if set_flags {
+            self.nzcv = Nzcv {
+                negative: result & sign_bit(is_64_bit) != 0,
+                zero: result == 0,
+                carry,
+                overflow,
+            };
+        }
+        if destination != 31 {
+            self.registers[destination] = result;
+        }
+        Ok(())
     }
 
     fn execute_wide_immediate(&mut self, instruction: u32) -> Result<(), CpuError> {
@@ -418,7 +502,7 @@ impl Aarch64Cpu {
         memory: &mut GuestMemory,
     ) -> Result<(), CpuError> {
         let size_encoding = (instruction >> 30) & 0x3;
-        if size_encoding < 2 || instruction & (1 << 26) != 0 || instruction & (1 << 23) != 0 {
+        if instruction & (1 << 26) != 0 || instruction & (1 << 23) != 0 {
             return Err(CpuError::UnsupportedInstruction {
                 pc: self.program_counter,
                 instruction,
@@ -435,20 +519,34 @@ impl Aarch64Cpu {
         let address = base.checked_add(offset).ok_or(CpuError::AddressOverflow)?;
 
         if load {
-            let value = if access_size == 4 {
-                u64::from(memory.read_u32(address)?)
-            } else {
-                memory.read_u64(address)?
+            let value = match access_size {
+                1 => u64::from(memory.read_u8(address)?),
+                2 => u64::from(memory.read_u16(address)?),
+                4 => u64::from(memory.read_u32(address)?),
+                8 => memory.read_u64(address)?,
+                _ => {
+                    return Err(CpuError::UnsupportedInstruction {
+                        pc: self.program_counter,
+                        instruction,
+                    });
+                }
             };
             if target_register != 31 {
                 self.registers[target_register] = value;
             }
         } else {
             let value = self.read_gpr(target_register, access_size == 8, false);
-            if access_size == 4 {
-                memory.write_u32(address, value as u32)?;
-            } else {
-                memory.write_u64(address, value)?;
+            match access_size {
+                1 => memory.write_u8(address, value as u8)?,
+                2 => memory.write_u16(address, value as u16)?,
+                4 => memory.write_u32(address, value as u32)?,
+                8 => memory.write_u64(address, value)?,
+                _ => {
+                    return Err(CpuError::UnsupportedInstruction {
+                        pc: self.program_counter,
+                        instruction,
+                    });
+                }
             }
         }
         Ok(())
@@ -468,12 +566,20 @@ impl Aarch64Cpu {
     }
 }
 
+const fn is_pc_relative_address(instruction: u32) -> bool {
+    instruction & 0x1F00_0000 == 0x1000_0000
+}
+
 const fn is_wide_immediate(instruction: u32) -> bool {
     instruction & 0x1F80_0000 == 0x1280_0000
 }
 
 const fn is_add_sub_immediate(instruction: u32) -> bool {
     instruction & 0x1F00_0000 == 0x1100_0000
+}
+
+const fn is_add_sub_shifted_register(instruction: u32) -> bool {
+    instruction & 0x1F20_0000 == 0x0B00_0000
 }
 
 const fn is_unconditional_branch(instruction: u32) -> bool {
@@ -585,6 +691,41 @@ mod tests {
         assert_eq!(cpu.register(0), Some(0xFFFF_FFFF_0123_FFFF));
         cpu.step(&mut memory)?;
         assert_eq!(cpu.register(1), Some(0x0FF0));
+        Ok(())
+    }
+
+
+    #[test]
+    fn adr_and_adrp_calculate_pc_relative_addresses() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x4000)?;
+        memory.write_u32(0, 0x1000_0040)?; // ADR X0, #8
+        memory.write_u32(4, 0x9000_0001)?; // ADRP X1, page(PC)
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.step(&mut memory)?;
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.register(0), Some(8));
+        assert_eq!(cpu.register(1), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn add_shifted_register_and_byte_halfword_load_store_work(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0x8B02_0020)?; // ADD X0, X1, X2
+        memory.write_u32(4, 0x3900_0020)?; // STRB W0, [X1]
+        memory.write_u32(8, 0x7940_0022)?; // LDRH W2, [X1]
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, 0x100)?;
+        cpu.set_register(2, 5)?;
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.register(0), Some(0x105));
+        cpu.set_register(0, 0xAB)?;
+        cpu.step(&mut memory)?;
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.register(2), Some(0xAB));
         Ok(())
     }
 
