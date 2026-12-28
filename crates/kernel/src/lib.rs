@@ -3997,15 +3997,13 @@ mod tests {
     #[test]
     fn shared_memory_owner_quota_lives_until_the_last_remote_handle_closes()
     -> Result<(), Box<dyn Error>> {
-        use super::{
-            MemoryHandle, ProcessId, SVC_CLOSE_HANDLE, SVC_CREATE_SHARED_MEMORY,
-        };
+        use super::{MemoryHandle, ProcessId, SVC_CLOSE_HANDLE, SVC_CREATE_SHARED_MEMORY};
         use switch1_memory::PAGE_SIZE;
 
         let owner =
             ProcessId::new(1).ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
-        let receiver =
-            ProcessId::new(2).ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
+        let receiver = ProcessId::new(2)
+            .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
         let mut kernel = Kernel::new(0);
         kernel.create_process(receiver, PAGE_SIZE as u64)?;
         let mut cpu = Aarch64Cpu::new(0);
@@ -4022,7 +4020,10 @@ mod tests {
         kernel.dispatch_svc_for_process(owner, SVC_CLOSE_HANDLE, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(owner)?.memory_handle_count(), 0);
-        assert_eq!(kernel.process(owner)?.memory_usage_bytes(), PAGE_SIZE as u64);
+        assert_eq!(
+            kernel.process(owner)?.memory_usage_bytes(),
+            PAGE_SIZE as u64
+        );
         assert!(kernel.shared_memory(owner_handle).is_none());
 
         kernel.set_current_process(receiver)?;
@@ -4094,7 +4095,10 @@ mod tests {
         let mut cpu = Aarch64Cpu::new(0);
         cpu.set_register(1, 0x20_0000)?;
         kernel.dispatch_svc_with_memory(SVC_SET_HEAP_SIZE, &mut cpu, &mut memory)?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_MEMORY_STATE)));
+        assert_eq!(
+            cpu.register(0),
+            Some(u64::from(RESULT_INVALID_MEMORY_STATE))
+        );
         assert_eq!(kernel.heap().1, 0);
         Ok(())
     }
