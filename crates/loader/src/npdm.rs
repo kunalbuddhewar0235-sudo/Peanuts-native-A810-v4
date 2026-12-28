@@ -325,44 +325,79 @@ impl ProcessAddressSpaceLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NpdmError {
     /// META is shorter than its fixed header.
-    TruncatedMeta { actual: usize, required: usize },
+    TruncatedMeta {
+        /// Actual number of bytes present in the input.
+        actual: usize,
+        /// Required size of the fixed META header.
+        required: usize,
+    },
     /// A required descriptor is absent, truncated, or outside the file.
     InvalidSectionRange {
+        /// Descriptor whose file range is invalid.
         section: &'static str,
+        /// Declared absolute file offset of the descriptor.
         offset: u32,
+        /// Declared descriptor size in bytes.
         size: u32,
     },
     /// An offset or length field is unavailable.
-    TruncatedField { offset: usize, size: usize },
+    TruncatedField {
+        /// Absolute byte offset of the truncated field.
+        offset: usize,
+        /// Number of bytes required by the field.
+        size: usize,
+    },
     /// A descriptor magic is invalid.
-    InvalidMagic { section: &'static str },
+    InvalidMagic {
+        /// Descriptor whose magic did not match.
+        section: &'static str,
+    },
     /// A descriptor offset violates its required alignment.
     MisalignedSection {
+        /// Descriptor whose offset is misaligned.
         section: &'static str,
+        /// Declared absolute file offset.
         offset: usize,
+        /// Required byte alignment.
         alignment: usize,
     },
     /// ACID and ACI0 overlap in the NPDM file.
     OverlappingSections,
     /// An ACI0 child subsection lies outside the parent descriptor.
     InvalidSubsectionRange {
+        /// ACI0 child subsection whose range is invalid.
         section: &'static str,
+        /// Declared offset relative to the beginning of ACI0.
         offset: u32,
+        /// Declared subsection size in bytes.
         size: u32,
     },
     /// Process ID zero is reserved.
     InvalidProcessId,
     /// Guest size is unsupported by this 4 GiB memory backend.
-    InvalidGuestSize { guest_size: u64 },
+    InvalidGuestSize {
+        /// Requested guest address-space size in bytes.
+        guest_size: u64,
+    },
     /// A selected region is empty, unaligned, overflowing, or outside guest memory.
-    InvalidProcessRegion { region: &'static str },
-    /// Two resident resource regions overlap.
+    InvalidProcessRegion {
+        /// Name of the rejected process region.
+        region: &'static str,
+    },
+    /// Two selected process address-space regions overlap.
     OverlappingProcessRegions {
+        /// Name of the first overlapping region.
         left: &'static str,
+        /// Name of the second overlapping region.
         right: &'static str,
     },
     /// The selected main stack is smaller than the NPDM requirement.
-    MainStackTooSmall { requested: u64, selected: u64 },
+    MainStackTooSmall {
+        /// Main-thread stack size required by META.
+        requested: u64,
+        /// Size of the selected resident main stack.
+        selected: u64,
+    },
 }
 
 impl fmt::Display for NpdmError {
@@ -646,7 +681,7 @@ mod tests {
             }),
             ..AslrSelectedRegions::default()
         };
-        let layout = ProcessAddressSpaceLayout::build(&npdm, 7, 0x1_0000_0, regions)?;
+        let layout = ProcessAddressSpaceLayout::build(&npdm, 7, 0x0010_0000, regions)?;
         assert_eq!(layout.guest_memory_layout().process_id, Some(7));
         assert_eq!(layout.memory_charges().system_resource_bytes, 0x3000);
         assert_eq!(layout.memory_charges().stack_bytes, 0x4000);
@@ -669,7 +704,7 @@ mod tests {
             ..AslrSelectedRegions::default()
         };
         assert!(matches!(
-            ProcessAddressSpaceLayout::build(&npdm, 1, 0x1_0000_0, overlapping_heap),
+            ProcessAddressSpaceLayout::build(&npdm, 1, 0x0010_0000, overlapping_heap),
             Err(NpdmError::OverlappingProcessRegions { .. })
         ));
 
@@ -685,7 +720,7 @@ mod tests {
             ..AslrSelectedRegions::default()
         };
         assert!(matches!(
-            ProcessAddressSpaceLayout::build(&npdm, 1, 0x1_0000_0, overlapping_windows),
+            ProcessAddressSpaceLayout::build(&npdm, 1, 0x0010_0000, overlapping_windows),
             Err(NpdmError::OverlappingProcessRegions { .. })
         ));
         Ok(())
@@ -706,7 +741,7 @@ mod tests {
             ..AslrSelectedRegions::default()
         };
         assert!(matches!(
-            ProcessAddressSpaceLayout::build(&npdm, 1, 0x1_0000_0, overlapping),
+            ProcessAddressSpaceLayout::build(&npdm, 1, 0x0010_0000, overlapping),
             Err(NpdmError::OverlappingProcessRegions { .. })
         ));
 
@@ -718,7 +753,7 @@ mod tests {
             ..AslrSelectedRegions::default()
         };
         assert!(matches!(
-            ProcessAddressSpaceLayout::build(&npdm, 1, 0x1_0000_0, short_stack),
+            ProcessAddressSpaceLayout::build(&npdm, 1, 0x0010_0000, short_stack),
             Err(NpdmError::MainStackTooSmall { .. })
         ));
         Ok(())
