@@ -838,12 +838,8 @@ impl GuestMemory {
             return Ok(());
         }
 
-        let mut page_count = 0_usize;
-        let mut page_ranges = Vec::new();
-        page_ranges
-            .try_reserve_exact(ranges.len())
-            .map_err(|_| MemoryError::AllocationFailed)?;
-        for (address, length, expected_state) in ranges.iter().copied() {
+        let mut frame_count = 0_usize;
+        for (index, (address, length, expected_state)) in ranges.iter().copied().enumerate() {
             if expected_state == MEMORY_STATE_FREE {
                 return Err(MemoryError::InvalidMemoryState {
                     address,
@@ -852,39 +848,27 @@ impl GuestMemory {
                 });
             }
             self.validate_page_range(address, length)?;
-            let start = usize::try_from(address / PAGE_SIZE as u64)
-                .map_err(|_| MemoryError::AddressOverflow)?;
-            let count = length / PAGE_SIZE;
-            let end = start
-                .checked_add(count)
+            let end = address
+                .checked_add(length as u64)
                 .ok_or(MemoryError::AddressOverflow)?;
-            for (other_start, other_end) in &page_ranges {
-                if start < *other_end && *other_start < end {
+            for (other_address, other_length, _) in ranges.iter().take(index).copied() {
+                let other_end = other_address
+                    .checked_add(other_length as u64)
+                    .ok_or(MemoryError::AddressOverflow)?;
+                if address < other_end && other_address < end {
                     return Err(MemoryError::MappingConflict {
-                        address: (start.max(*other_start) as u64) * PAGE_SIZE as u64,
+                        address: address.max(other_address),
                     });
                 }
             }
-            page_count = page_count
-                .checked_add(count)
-                .ok_or(MemoryError::AllocationFailed)?;
-            page_ranges.push((start, end, expected_state));
-        }
 
-        let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(page_count)
-            .map_err(|_| MemoryError::AllocationFailed)?;
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(page_count)
-            .map_err(|_| MemoryError::AllocationFailed)?;
-
-        for (start, end, expected_state) in page_ranges.iter().copied() {
-            for page in start..end {
+            let mut page_address = address;
+            while page_address < end {
+                let page = usize::try_from(page_address / PAGE_SIZE as u64)
+                    .map_err(|_| MemoryError::AddressOverflow)?;
                 if self.page_memory_state[page] != expected_state {
                     return Err(MemoryError::InvalidMemoryState {
-                        address: (page as u64) * PAGE_SIZE as u64,
+                        address: page_address,
                         expected: expected_state,
                         actual: self.page_memory_state[page],
                     });
@@ -896,7 +880,7 @@ impl GuestMemory {
                     || self.page_transfer_mapping[page] != 0
                 {
                     return Err(MemoryError::MappingConflict {
-                        address: (page as u64) * PAGE_SIZE as u64,
+                        address: page_address,
                     });
                 }
                 let segment_index = page / PAGES_PER_SEGMENT;
@@ -908,34 +892,44 @@ impl GuestMemory {
                     if frame >= self.physical_pages.len() {
                         return Err(MemoryError::BackingStoreInvariant);
                     }
-                    frames.push((page, frame));
+                    frame_count = frame_count
+                        .checked_add(1)
+                        .ok_or(MemoryError::BackingStoreInvariant)?;
                 }
-                pages.push(page);
+                page_address = page_address
+                    .checked_add(PAGE_SIZE as u64)
+                    .ok_or(MemoryError::AddressOverflow)?;
             }
         }
 
         let new_active_count = self
             .active_physical_pages
-            .checked_sub(frames.len())
+            .checked_sub(frame_count)
             .ok_or(MemoryError::BackingStoreInvariant)?;
         self.free_physical_pages
-            .try_reserve(frames.len())
+            .try_reserve(frame_count)
             .map_err(|_| MemoryError::AllocationFailed)?;
 
-        for (page, frame) in frames {
-            let segment_index = page / PAGES_PER_SEGMENT;
-            let page_index = page % PAGES_PER_SEGMENT;
-            self.segments[segment_index]
-                .as_mut()
-                .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = None;
-            self.physical_pages[frame] = empty_backing_page();
-            self.free_physical_pages.push(frame);
-        }
-        for page in pages {
-            self.page_permissions[page] = MemoryPermissions::ALL.bits();
-            self.page_attributes[page] = 0;
-            self.page_saved_permissions[page] = 0;
-            self.page_memory_state[page] = MEMORY_STATE_FREE;
+        for (address, length, _) in ranges.iter().copied() {
+            let end = address + length as u64;
+            let mut page_address = address;
+            while page_address < end {
+                let page = (page_address / PAGE_SIZE as u64) as usize;
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                if let Some(segment) = self.segments[segment_index].as_mut() {
+                    if let Some(frame) = segment[page_index] {
+                        segment[page_index] = None;
+                        self.physical_pages[frame] = empty_backing_page();
+                        self.free_physical_pages.push(frame);
+                    }
+                }
+                self.page_permissions[page] = MemoryPermissions::ALL.bits();
+                self.page_attributes[page] = 0;
+                self.page_saved_permissions[page] = 0;
+                self.page_memory_state[page] = MEMORY_STATE_FREE;
+                page_address += PAGE_SIZE as u64;
+            }
         }
         self.active_physical_pages = new_active_count;
         Ok(())
