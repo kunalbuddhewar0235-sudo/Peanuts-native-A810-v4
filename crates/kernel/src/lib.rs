@@ -2921,6 +2921,30 @@ impl Kernel {
     ///
     /// This establishes endpoint handles and ResourceLimit lifetime only. It does
     /// not implement HIPC/CMIF message transport, request queues, or IPC buffers.
+    fn read_guest_c_string(
+        memory: &GuestMemory,
+        address: u64,
+        max_length: usize,
+    ) -> Result<String, KernelError> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(max_length)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        for offset in 0..max_length {
+            let current = address
+                .checked_add(offset as u64)
+                .ok_or(KernelError::AllocationFailed)?;
+            let byte = memory.read_u8(current)?;
+            if byte == 0 {
+                return String::from_utf8(bytes).map_err(|_| KernelError::InvalidPortName);
+            }
+            if !byte.is_ascii() {
+                return Err(KernelError::InvalidPortName);
+            }
+            bytes.push(byte);
+        }
+        Err(KernelError::InvalidPortName)
+    }
+
     fn create_session(&mut self, is_light: bool, name: u64) -> Result<(u32, u32), KernelError> {
         self.sessions
             .try_reserve(1)
@@ -3459,6 +3483,87 @@ impl Kernel {
         mut memory: Option<&mut GuestMemory>,
     ) -> Result<SvcAction, KernelError> {
         match immediate {
+            SVC_CONNECT_TO_NAMED_PORT => {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let name = Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
+                let result = match name.and_then(|name| self.connect_to_named_port(&name)) {
+                    Ok(handle) => {
+                        cpu.set_register(1, u64::from(handle))?;
+                        RESULT_SUCCESS
+                    }
+                    Err(_) => RESULT_INVALID_HANDLE,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_CREATE_PORT => {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let max_sessions = cpu.register(2).unwrap_or_default() as usize;
+                let raw_light = cpu.register(3).unwrap_or_default();
+                let name_address = cpu.register(4).unwrap_or_default();
+                let name = if name_address == 0 {
+                    Ok(None)
+                } else {
+                    Self::read_guest_c_string(memory, name_address, 0x80).map(Some)
+                };
+                let result = if raw_light > 1 {
+                    0xD801
+                } else {
+                    match name.and_then(|name| self.create_port(max_sessions, raw_light != 0, name.as_deref())) {
+                        Ok((server, client)) => {
+                            cpu.set_register(1, u64::from(server))?;
+                            cpu.set_register(2, u64::from(client))?;
+                            RESULT_SUCCESS
+                        }
+                        Err(_) => RESULT_INVALID_STATE,
+                    }
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_MANAGE_NAMED_PORT => {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let name = Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
+                let max_sessions = cpu.register(2).unwrap_or_default() as usize;
+                let result = match name.and_then(|name| self.manage_named_port(&name, max_sessions)) {
+                    Ok(server) => {
+                        cpu.set_register(1, u64::from(server))?;
+                        RESULT_SUCCESS
+                    }
+                    Err(_) => RESULT_INVALID_STATE,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_CONNECT_TO_PORT => {
+                let result = match self.connect_to_port(cpu.register(1).unwrap_or_default() as u32) {
+                    Ok(session) => {
+                        cpu.set_register(1, u64::from(session))?;
+                        RESULT_SUCCESS
+                    }
+                    Err(_) => RESULT_INVALID_HANDLE,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_ACCEPT_SESSION => {
+                let result = match self.accept_session(cpu.register(1).unwrap_or_default() as u32) {
+                    Ok(session) => {
+                        cpu.set_register(1, u64::from(session))?;
+                        RESULT_SUCCESS
+                    }
+                    Err(KernelError::NoPendingSession) => 0xF201,
+                    Err(_) => RESULT_INVALID_HANDLE,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
             SVC_CREATE_SESSION => {
                 let raw_is_light = cpu.register(2).unwrap_or_default() as u32;
                 let name = cpu.register(3).unwrap_or_default();
