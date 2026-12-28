@@ -1172,6 +1172,10 @@ pub enum KernelError {
     NoActiveSessionRequest,
     /// The current transport path cannot process map/pointer/receive-list descriptors.
     UnsupportedIpcDescriptors,
+    /// The current transport path cannot transfer native HIPC copy/move handles.
+    UnsupportedIpcHandles,
+    /// An IPC response does not contain a valid SFCO CMIF reply header.
+    InvalidCmifReply,
     /// A ResourceLimit handle is not registered with the kernel.
     InvalidResourceLimitHandle {
         /// Rejected guest-visible ResourceLimit handle.
@@ -1387,6 +1391,10 @@ impl fmt::Display for KernelError {
                     "HIPC map, pointer, and receive-list descriptors are not supported by this transport path"
                 )
             }
+            Self::UnsupportedIpcHandles => {
+                write!(f, "HIPC native handle transfer is not yet supported by this transport path")
+            }
+            Self::InvalidCmifReply => write!(f, "IPC response does not contain a valid SFCO CMIF header"),
             Self::InvalidResourceLimitHandle { handle } => {
                 write!(f, "ResourceLimit handle {handle:#x} does not exist")
             }
@@ -2756,7 +2764,9 @@ impl Kernel {
             .filter(|thread| {
                 matches!(
                     thread.state,
-                    ThreadState::Waiting(WaitReason::Sleep | WaitReason::Synchronization)
+                    ThreadState::Waiting(
+                        WaitReason::Sleep | WaitReason::Synchronization | WaitReason::Ipc
+                    )
                 ) && thread
                     .wake_deadline_ns
                     .is_some_and(|deadline| deadline <= new_time_ns)
@@ -2764,13 +2774,16 @@ impl Kernel {
             .map(KernelThread::handle)
             .collect();
         for handle in &expired {
-            let synchronization_timed_out = self.threads.get(handle).is_some_and(|thread| {
-                thread.state == ThreadState::Waiting(WaitReason::Synchronization)
-            });
-            if synchronization_timed_out {
+            let timed_out_state = self.threads.get(handle).map(|thread| thread.state);
+            if timed_out_state == Some(ThreadState::Waiting(WaitReason::Synchronization)) {
                 self.remove_thread_from_event_waiters(*handle);
                 if let Some(thread) = self.threads.get_mut(handle) {
                     thread.pending_wait = None;
+                    thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
+                }
+            } else if timed_out_state == Some(ThreadState::Waiting(WaitReason::Ipc)) {
+                if let Some(thread) = self.threads.get_mut(handle) {
+                    thread.pending_ipc_wait = None;
                     thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
                 }
             }
@@ -3639,15 +3652,37 @@ impl Kernel {
         cpu: &mut Aarch64Cpu,
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
-        if let Some(handle) = self.current_thread
-            && let Some((result, index)) = self
-                .threads
-                .get_mut(&handle)
-                .and_then(|thread| thread.pending_svc_result.take())
-        {
-            cpu.set_register(0, u64::from(result))?;
-            if result == RESULT_SUCCESS {
-                cpu.set_register(1, index)?;
+        if let Some(handle) = self.current_thread {
+            let (incoming, response, tls, wait, pending_result) = {
+                let thread = self
+                    .threads
+                    .get_mut(&handle)
+                    .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+                (
+                    thread.pending_ipc_incoming.take(),
+                    thread.pending_ipc_response.take(),
+                    thread.thread_local_region,
+                    thread.pending_ipc_wait.take(),
+                    thread.pending_svc_result.take(),
+                )
+            };
+            if let Some((_request_id, message, index)) = incoming {
+                let wait = wait.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
+                if !message.is_empty() {
+                    memory.write(wait.tls_address, &message)?;
+                }
+                memory.write_u32(wait.index_address, index as u32)?;
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+            } else if let Some((_request_id, response)) = response {
+                let tls = tls.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
+                memory.write(tls, &response)?;
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+            }
+            if let Some((result, index)) = pending_result {
+                cpu.set_register(0, u64::from(result))?;
+                if result == RESULT_SUCCESS {
+                    cpu.set_register(1, index)?;
+                }
             }
         }
 
