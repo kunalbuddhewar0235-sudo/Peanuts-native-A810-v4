@@ -1357,6 +1357,9 @@ impl fmt::Display for KernelError {
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
 
+            Self::InvalidSessionHandle { handle } => {
+                write!(f, "session endpoint handle {handle:#x} is invalid")
+            }
             Self::InvalidPortHandle { handle } => {
                 write!(f, "port handle {handle:#x} is invalid for the current process")
             }
@@ -1364,9 +1367,6 @@ impl fmt::Display for KernelError {
             Self::PortNameAlreadyRegistered => write!(f, "named port is already registered"),
             Self::InvalidThreadLocalRegion { address } => {
                 write!(f, "ThreadLocalRegion {address:#x} is not 0x200-byte aligned")
-            }
-            Self::InvalidSessionHandle { handle } => {            Self::InvalidPortHandle { handle } => {
-                write!(f, "port handle {handle:#x} is invalid for the current process")
             }
             Self::NoPendingSession => write!(f, "server port has no pending session"),
             Self::PortSessionLimitReached { limit } => {
@@ -1379,10 +1379,10 @@ impl fmt::Display for KernelError {
             Self::SessionRemoteClosed => write!(f, "session remote endpoint is closed"),
             Self::NoActiveSessionRequest => write!(f, "session has no active request to reply to"),
             Self::UnsupportedIpcDescriptors => {
-                write!(f, "HIPC map, pointer, and receive-list descriptors are not supported by this transport path")
-            }
-
-                write!(f, "session endpoint handle {handle:#x} is invalid")
+                write!(
+                    f,
+                    "HIPC map, pointer, and receive-list descriptors are not supported by this transport path"
+                )
             }
             Self::InvalidResourceLimitHandle { handle } => {
                 write!(f, "ResourceLimit handle {handle:#x} does not exist")
