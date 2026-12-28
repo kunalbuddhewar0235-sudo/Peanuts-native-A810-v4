@@ -2579,7 +2579,11 @@ impl Kernel {
         let has_owned_event = self
             .events
             .values()
-            .any(|event| event.owner_process_id == id);
+            .any(|event| event.owner_process_id == id)
+            || self
+                .event_handle_owners
+                .values()
+                .any(|owner| *owner == id);
         let has_owned_transfer_memory = self
             .transfer_memories
             .iter()
@@ -5022,7 +5026,7 @@ impl Kernel {
                             buffer_writes,
                             event_handle: event,
                         });
-                    self.signal_event(event)?;
+                    self.signal_event_internal(event)?;
                 }
             }
         }
@@ -5309,7 +5313,7 @@ impl Kernel {
                     buffer_writes: Vec::new(),
                     event_handle,
                 });
-            self.signal_event(event_handle)?;
+            self.signal_event_internal(event_handle)?;
         }
         Ok(())
     }
@@ -5697,25 +5701,30 @@ impl Kernel {
             .map(|entry| &entry.memory)
     }
 
-    /// Signals an event and wakes its eligible synchronization waiters.
+    /// Signals an event owned by the current process and wakes eligible waiters.
     pub fn signal_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
-        let waking = self
-            .events
-            .get_mut(&handle)
-            .ok_or(KernelError::InvalidEventHandle {
+        if self.event_handle_owners.get(&handle) != Some(&self.current_process_id) {
+            return Err(KernelError::InvalidEventHandle {
                 handle: handle.raw(),
-            })?
-            .signal()?;
-        for thread in waking {
-            self.complete_wait_for_signal(thread, handle.raw())?;
+            });
         }
-        Ok(())
+        self.signal_event_internal(handle)
     }
 
-    /// Clears an event's signaled state.
+    /// Clears an event owned by the current process.
     pub fn clear_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
+        if self.event_handle_owners.get(&handle) != Some(&self.current_process_id) {
+            return Err(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            });
+        }
+        let canonical = self
+            .canonical_event_handle(handle)
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?;
         self.events
-            .get_mut(&handle)
+            .get_mut(&canonical)
             .ok_or(KernelError::InvalidEventHandle {
                 handle: handle.raw(),
             })?
@@ -6841,36 +6850,17 @@ impl Kernel {
                         Err(KernelError::MemoryUnavailable) => RESULT_INVALID_MEMORY_STATE,
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
-                } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
-                    let event_in_use = self
-                        .pending_async_ipc_responses
-                        .iter()
-                        .any(|response| response.event_handle == EventHandle(raw_handle))
-                        || self.sessions.iter().any(|session| {
-                            session.active_request.as_ref().is_some_and(|request| {
-                                request.async_event_handle == Some(EventHandle(raw_handle))
-                            }) || session.pending_requests.iter().any(|request| {
-                                request.async_event_handle == Some(EventHandle(raw_handle))
-                            })
-                        });
-                    if event.owner_process_id == self.current_process_id
-                        && event.waiters.is_empty()
-                        && !event_in_use
-                    {
-                        let owner = event.owner_process_id;
-                        match self.adjust_process_resource_limit(
-                            owner,
-                            LimitableResource::EventCountMax,
-                            -1,
-                        ) {
-                            Ok(()) => {
-                                self.events.remove(&EventHandle(raw_handle));
-                                RESULT_SUCCESS
-                            }
-                            Err(_) => RESULT_INVALID_STATE,
-                        }
-                    } else {
-                        RESULT_INVALID_STATE
+                } else if self
+                    .event_handle_owners
+                    .contains_key(&EventHandle(raw_handle))
+                {
+                    match self.close_event_handle_for_process(
+                        self.current_process_id,
+                        EventHandle(raw_handle),
+                    ) {
+                        Ok(()) => RESULT_SUCCESS,
+                        Err(KernelError::EventHandleBusy { .. }) => RESULT_INVALID_STATE,
+                        Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if self
                     .resource_limits
@@ -6911,15 +6901,18 @@ impl Kernel {
             }
             SVC_RESET_SIGNAL => {
                 let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
-                let result = match self.events.get_mut(&handle) {
-                    Some(event) => {
-                        if event.clear_if_signaled() {
-                            RESULT_SUCCESS
-                        } else {
-                            RESULT_INVALID_STATE
-                        }
+                let result = if self.event_handle_owners.get(&handle)
+                    != Some(&self.current_process_id)
+                {
+                    RESULT_INVALID_HANDLE
+                } else if let Some(canonical) = self.canonical_event_handle(handle) {
+                    match self.events.get_mut(&canonical) {
+                        Some(event) if event.clear_if_signaled() => RESULT_SUCCESS,
+                        Some(_) => RESULT_INVALID_STATE,
+                        None => RESULT_INVALID_HANDLE,
                     }
-                    None => RESULT_INVALID_HANDLE,
+                } else {
+                    RESULT_INVALID_HANDLE
                 };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
@@ -7336,7 +7329,10 @@ impl Kernel {
 
         // Horizon validates the complete handle array before waiting on any object.
         for raw in &handles {
-            let event_exists = self.events.contains_key(&EventHandle(*raw));
+            let event_handle = EventHandle(*raw);
+            let event_exists = self.event_handle_owners.get(&event_handle)
+                == Some(&self.current_process_id)
+                && self.canonical_event_handle(event_handle).is_some();
             let thread_exists = self.threads.contains_key(&ThreadHandle(*raw));
             if !event_exists && !thread_exists {
                 cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
@@ -7345,7 +7341,8 @@ impl Kernel {
         }
 
         for (index, raw) in handles.iter().copied().enumerate() {
-            if let Some(event) = self.events.get_mut(&EventHandle(raw)) {
+            let canonical = self.canonical_event_handle(EventHandle(raw));
+            if let Some(event) = canonical.and_then(|canonical| self.events.get_mut(&canonical)) {
                 if event.is_signaled() {
                     let _ = event.wait(current)?;
                     cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
@@ -7380,7 +7377,8 @@ impl Kernel {
 
         // All handles were validated before any wait queue is modified.
         for raw in &handles {
-            if let Some(event) = self.events.get_mut(&EventHandle(*raw)) {
+            let canonical = self.canonical_event_handle(EventHandle(*raw));
+            if let Some(event) = canonical.and_then(|canonical| self.events.get_mut(&canonical)) {
                 let _ = event.wait(current)?;
             }
         }
@@ -7414,8 +7412,8 @@ impl Kernel {
                         return Some((index, *raw));
                     }
                     if self
-                        .events
-                        .get(&EventHandle(*raw))
+                        .canonical_event_handle(EventHandle(*raw))
+                        .and_then(|canonical| self.events.get(&canonical))
                         .is_some_and(KernelEvent::is_signaled)
                     {
                         return Some((index, *raw));
@@ -7438,7 +7436,8 @@ impl Kernel {
         // The event that directly woke an auto-reset waiter has already
         // consumed its signal in KernelEvent::signal().
         if ready_handle != signaled_handle
-            && let Some(event) = self.events.get_mut(&EventHandle(ready_handle))
+            && let Some(canonical) = self.canonical_event_handle(EventHandle(ready_handle))
+            && let Some(event) = self.events.get_mut(&canonical)
         {
             let _ = event.wait(waiter)?;
         }
