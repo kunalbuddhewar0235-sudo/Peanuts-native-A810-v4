@@ -929,6 +929,13 @@ struct PendingIpcWait {
     index_address: u64,
 }
 
+struct IpcHandleTransfer<'a> {
+    copy_handles: &'a [u32],
+    copy_offsets: &'a [usize],
+    move_handles: &'a [u32],
+    move_offsets: &'a [usize],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KernelPortObject {
     id: u64,
@@ -2800,11 +2807,11 @@ impl Kernel {
                     thread.pending_wait = None;
                     thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
                 }
-            } else if timed_out_state == Some(ThreadState::Waiting(WaitReason::Ipc)) {
-                if let Some(thread) = self.threads.get_mut(handle) {
-                    thread.pending_ipc_wait = None;
-                    thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
-                }
+            } else if timed_out_state == Some(ThreadState::Waiting(WaitReason::Ipc))
+                && let Some(thread) = self.threads.get_mut(handle)
+            {
+                thread.pending_ipc_wait = None;
+                thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
             }
             self.wake_thread(*handle)?;
         }
@@ -3301,11 +3308,14 @@ impl Kernel {
         source_process: ProcessId,
         destination_process: ProcessId,
         message: &mut [u8],
-        copy_handles: &[u32],
-        copy_offsets: &[usize],
-        move_handles: &[u32],
-        move_offsets: &[usize],
+        transfer: IpcHandleTransfer<'_>,
     ) -> Result<(), KernelError> {
+        let IpcHandleTransfer {
+            copy_handles,
+            copy_offsets,
+            move_handles,
+            move_offsets,
+        } = transfer;
         if copy_handles.len() != copy_offsets.len() || move_handles.len() != move_offsets.len() {
             return Err(KernelError::UnsupportedIpcHandles);
         }
@@ -3507,10 +3517,12 @@ impl Kernel {
             self.current_process_id,
             server_process,
             &mut message,
-            &copy_handles,
-            &copy_offsets,
-            &move_handles,
-            &move_offsets,
+            IpcHandleTransfer {
+                copy_handles: &copy_handles,
+                copy_offsets: &copy_offsets,
+                move_handles: &move_handles,
+                move_offsets: &move_offsets,
+            },
         )?;
         let request_id = self.next_ipc_request_id;
         let next_request_id = request_id
@@ -3653,10 +3665,12 @@ impl Kernel {
                 self.current_process_id,
                 request.client_process_id,
                 &mut response,
-                &copy_handles,
-                &copy_offsets,
-                &move_handles,
-                &move_offsets,
+                IpcHandleTransfer {
+                    copy_handles: &copy_handles,
+                    copy_offsets: &copy_offsets,
+                    move_handles: &move_handles,
+                    move_offsets: &move_offsets,
+                },
             )?;
             let client =
                 self.threads
