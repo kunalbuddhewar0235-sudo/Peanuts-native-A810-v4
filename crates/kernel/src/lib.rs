@@ -2812,11 +2812,7 @@ impl Kernel {
     ///
     /// This establishes endpoint handles and ResourceLimit lifetime only. It does
     /// not implement HIPC/CMIF message transport, request queues, or IPC buffers.
-    fn create_session(
-        &mut self,
-        is_light: bool,
-        name: u64,
-    ) -> Result<(u32, u32), KernelError> {
+    fn create_session(&mut self, is_light: bool, name: u64) -> Result<(u32, u32), KernelError> {
         self.sessions
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
@@ -7022,14 +7018,13 @@ mod resource_limit_lifecycle_tests {
     }
 }
 
-
 #[cfg(test)]
 mod session_resource_limit_tests {
     use super::{
-        Aarch64Cpu, Kernel, LimitableResource, ProcessId, ResourceLimitHandle,
-        SVC_CLOSE_HANDLE, SVC_CREATE_RESOURCE_LIMIT, SVC_CREATE_SESSION,
+        Aarch64Cpu, Kernel, LimitableResource, ProcessId, RESULT_INVALID_STATE, RESULT_SUCCESS,
+        ResourceLimitHandle, SVC_CLOSE_HANDLE, SVC_CREATE_RESOURCE_LIMIT, SVC_CREATE_SESSION,
         SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE, SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
-        SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE, RESULT_INVALID_STATE, RESULT_SUCCESS,
+        SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE,
     };
     use std::error::Error;
 
