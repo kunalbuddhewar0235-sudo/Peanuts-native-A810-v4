@@ -9,7 +9,9 @@
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
-use switch1_memory::GuestMemory;
+use switch1_memory::{
+    GuestMemory, MemoryError, MemoryPermissions, PAGE_SIZE,
+};
 
 /// Horizon SVC number: create a thread.
 pub const SVC_CREATE_THREAD: u16 = 0x08;
@@ -23,8 +25,46 @@ pub const SVC_SLEEP_THREAD: u16 = 0x0B;
 pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0C;
 /// Horizon SVC number: set a thread priority.
 pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0D;
+/// Horizon SVC number: resize the process heap.
+pub const SVC_SET_HEAP_SIZE: u16 = 0x01;
+/// Horizon SVC number: change memory permissions.
+pub const SVC_SET_MEMORY_PERMISSION: u16 = 0x02;
+/// Horizon SVC number: change memory attributes.
+pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
+/// Horizon SVC number: query memory metadata.
+pub const SVC_QUERY_MEMORY: u16 = 0x06;
+/// Horizon SVC number: get a thread's core affinity.
+pub const SVC_GET_THREAD_CORE_MASK: u16 = 0x0E;
+/// Horizon SVC number: set a thread's core affinity.
+pub const SVC_SET_THREAD_CORE_MASK: u16 = 0x0F;
 /// Horizon SVC number: get the executing processor number.
 pub const SVC_GET_CURRENT_PROCESSOR_NUMBER: u16 = 0x10;
+/// Horizon SVC number: signal a writable event.
+pub const SVC_SIGNAL_EVENT: u16 = 0x11;
+/// Horizon SVC number: clear an event.
+pub const SVC_CLEAR_EVENT: u16 = 0x12;
+/// Horizon SVC number: reset an event signal.
+pub const SVC_RESET_SIGNAL: u16 = 0x17;
+/// Horizon SVC number: wait for one or more synchronization handles.
+pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
+/// Deterministic synthetic heap base used by this early process-layout model.
+pub const DEFAULT_HEAP_BASE: u64 = 0x1000_0000;
+/// Horizon heap allocation granularity (2 MiB).
+pub const HEAP_ALIGNMENT: u64 = 0x20_0000;
+/// Horizon maximum heap size (4 GiB).
+pub const MAX_HEAP_SIZE: u64 = 0x1_0000_0000;
+/// Horizon result: success.
+pub const RESULT_SUCCESS: u32 = 0;
+/// Horizon result: invalid size or alignment.
+pub const RESULT_INVALID_SIZE: u32 = 0xCA01;
+/// Horizon result: invalid memory state.
+pub const RESULT_INVALID_MEMORY_STATE: u32 = 0xD401;
+/// Horizon result: invalid address.
+pub const RESULT_INVALID_ADDRESS: u32 = 0xE601;
+/// Horizon result: invalid handle.
+pub const RESULT_INVALID_HANDLE: u32 = 0xE401;
+/// Horizon result: timed out.
+pub const RESULT_TIMEOUT: u32 = 0xEA01;
 /// Highest supported Horizon thread priority value.
 pub const MAX_THREAD_PRIORITY: u8 = 0x3F;
 /// Valid Switch CPU core affinity bits for cores 0-3.
@@ -50,6 +90,8 @@ pub enum WaitReason {
     Mutex(u32),
     /// The thread is waiting for a kernel event.
     Event(u32),
+    /// The thread is waiting on a Horizon synchronization handle set.
+    Synchronization,
 }
 
 /// Current lifecycle state of a kernel thread.
@@ -82,6 +124,23 @@ pub struct ThreadCreateInfo {
     pub processor_id: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingWait {
+    handles: Vec<u32>,
+    deadline_ns: Option<u64>,
+}
+
+/// A typed handle for a kernel event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventHandle(u32);
+
+impl EventHandle {
+    /// Returns the raw guest-visible handle value.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
 /// A kernel-managed guest thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelThread {
@@ -94,6 +153,8 @@ pub struct KernelThread {
     state: ThreadState,
     ready_order: u64,
     wake_deadline_ns: Option<u64>,
+    pending_wait: Option<PendingWait>,
+    pending_svc_result: Option<(u32, u64)>,
 }
 
 impl KernelThread {
@@ -193,6 +254,16 @@ pub enum KernelError {
     RecursiveMutexLock,
     /// A synchronization queue could not grow.
     AllocationFailed,
+    /// A guest-memory SVC requires an attached guest address space.
+    MemoryUnavailable,
+    /// The requested event handle does not exist.
+    InvalidEventHandle { handle: u32 },
+    /// WaitSynchronization received an invalid handle count.
+    InvalidWaitCount { count: i32 },
+    /// WaitSynchronization received an unsupported negative timeout.
+    InvalidWaitTimeout { timeout_ns: i64 },
+    /// Guest memory access failed.
+    Memory(MemoryError),
 }
 
 impl fmt::Display for KernelError {
@@ -240,6 +311,17 @@ impl fmt::Display for KernelError {
                 f.write_str("recursive acquisition of a non-recursive mutex")
             }
             Self::AllocationFailed => f.write_str("synchronization queue allocation failed"),
+            Self::MemoryUnavailable => f.write_str("guest memory is required for this SVC"),
+            Self::InvalidEventHandle { handle } => {
+                write!(f, "event handle {handle:#x} does not exist")
+            }
+            Self::InvalidWaitCount { count } => {
+                write!(f, "synchronization handle count {count} is invalid")
+            }
+            Self::InvalidWaitTimeout { timeout_ns } => {
+                write!(f, "synchronization timeout {timeout_ns} ns is invalid")
+            }
+            Self::Memory(error) => write!(f, "guest-memory error: {error}"),
         }
     }
 }
@@ -248,6 +330,12 @@ impl std::error::Error for KernelError {}
 impl From<CpuError> for KernelError {
     fn from(error: CpuError) -> Self {
         Self::Cpu(error)
+    }
+}
+
+impl From<MemoryError> for KernelError {
+    fn from(error: MemoryError) -> Self {
+        Self::Memory(error)
     }
 }
 
@@ -270,12 +358,15 @@ pub enum SvcAction {
 /// Horizon thread scheduler and initial SVC dispatcher.
 pub struct Kernel {
     threads: BTreeMap<ThreadHandle, KernelThread>,
+    events: BTreeMap<EventHandle, KernelEvent>,
     next_handle: u32,
     next_ready_order: u64,
     current_thread: Option<ThreadHandle>,
     current_processor: u8,
     clock_ns: u64,
     process_exited: bool,
+    heap_base: u64,
+    heap_size: u64,
 }
 
 impl Default for Kernel {
@@ -289,12 +380,15 @@ impl Kernel {
     pub fn new(current_processor: u8) -> Self {
         Self {
             threads: BTreeMap::new(),
+            events: BTreeMap::new(),
             next_handle: 1,
             next_ready_order: 1,
             current_thread: None,
             current_processor: current_processor.min(3),
             clock_ns: 0,
             process_exited: false,
+            heap_base: DEFAULT_HEAP_BASE,
+            heap_size: 0,
         }
     }
 
@@ -349,6 +443,8 @@ impl Kernel {
                 state: ThreadState::Created,
                 ready_order: 0,
                 wake_deadline_ns: None,
+                pending_wait: None,
+                pending_svc_result: None,
             },
         );
         Ok(handle)
@@ -527,6 +623,38 @@ impl Kernel {
         Ok(self.thread(handle)?.priority)
     }
 
+    /// Returns the preferred processor ID and affinity mask for a thread.
+    pub fn get_thread_core_mask(&self, handle: ThreadHandle) -> Result<(i32, u64), KernelError> {
+        let thread = self.thread(handle)?;
+        let preferred_core = if thread.affinity_mask.count_ones() == 1 {
+            thread.affinity_mask.trailing_zeros() as i32
+        } else {
+            -2
+        };
+        Ok((preferred_core, thread.affinity_mask))
+    }
+
+    /// Sets a thread's preferred processor and affinity mask.
+    pub fn set_thread_core_mask(
+        &mut self,
+        handle: ThreadHandle,
+        preferred_core: i32,
+        affinity_mask: u64,
+    ) -> Result<(), KernelError> {
+        if !matches!(preferred_core, -2 | 0..=3) {
+            return Err(KernelError::InvalidProcessorId {
+                processor_id: preferred_core,
+            });
+        }
+        if affinity_mask == 0 || affinity_mask & !VALID_CORE_AFFINITY_MASK != 0 {
+            return Err(KernelError::InvalidAffinityMask { mask: affinity_mask });
+        }
+        if preferred_core >= 0 && affinity_mask & (1_u64 << preferred_core) == 0 {
+            return Err(KernelError::InvalidAffinityMask { mask: affinity_mask });
+        }
+        self.set_thread_affinity(handle, affinity_mask)
+    }
+
     /// Sets priority while preserving lifecycle state.
     pub fn set_thread_priority(
         &mut self,
@@ -573,27 +701,220 @@ impl Kernel {
     ///
     /// This is the direct CPU-to-kernel execution path. Ordinary instructions
     /// return Returned; a decoded SVC is passed to dispatch_svc.
+    /// Creates an event object and returns its guest-visible handle.
+    pub fn create_event(&mut self, mode: EventResetMode) -> Result<EventHandle, KernelError> {
+        let raw = self.next_handle;
+        if raw == 0 {
+            return Err(KernelError::HandleSpaceExhausted);
+        }
+        self.next_handle = raw.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
+        let handle = EventHandle(raw);
+        self.events.insert(handle, KernelEvent::new(mode));
+        Ok(handle)
+    }
+
+    /// Signals an event and wakes its eligible synchronization waiters.
+    pub fn signal_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
+        let waking = self.events
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidEventHandle { handle: handle.raw() })?
+            .signal()?;
+        for thread in waking {
+            self.complete_wait_for_signal(thread, handle.raw())?;
+        }
+        Ok(())
+    }
+
+    /// Clears an event's signaled state.
+    pub fn clear_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
+        self.events
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidEventHandle { handle: handle.raw() })?
+            .clear();
+        Ok(())
+    }
+
+    /// Returns the current process heap base and size.
+    pub const fn heap(&self) -> (u64, u64) {
+        (self.heap_base, self.heap_size)
+    }
+
+    fn set_heap_size(&mut self, memory: &GuestMemory, requested: u64) -> u32 {
+        if requested > MAX_HEAP_SIZE || requested % HEAP_ALIGNMENT != 0 {
+            return RESULT_INVALID_SIZE;
+        }
+        let end = match self.heap_base.checked_add(requested) {
+            Some(end) => end,
+            None => return RESULT_INVALID_SIZE,
+        };
+        if end > memory.guest_size() {
+            return RESULT_INVALID_MEMORY_STATE;
+        }
+        self.heap_size = requested;
+        RESULT_SUCCESS
+    }
+
+    fn memory_result_code(error: &MemoryError) -> u32 {
+        match error {
+            MemoryError::OutOfBounds { .. } | MemoryError::PermissionDenied { .. } => {
+                RESULT_INVALID_ADDRESS
+            }
+            MemoryError::InvalidAlignment { .. } => RESULT_INVALID_SIZE,
+            MemoryError::InvalidPermission { .. } => 0xD801,
+            _ => RESULT_INVALID_MEMORY_STATE,
+        }
+    }
+
+    fn query_memory(
+        &self,
+        address: u64,
+        memory: &GuestMemory,
+    ) -> Result<[u8; 0x28], MemoryError> {
+        let region = memory.query_region(address)?;
+        let heap_end = self.heap_base.saturating_add(self.heap_size);
+        let (base, size, memory_type) = if self.heap_size != 0
+            && address >= self.heap_base
+            && address < heap_end
+        {
+            (
+                region.base_address.max(self.heap_base),
+                region.size.min(heap_end.saturating_sub(region.base_address.max(self.heap_base))),
+                0x037E_BD05_u32,
+            )
+        } else {
+            let (base, end) = if address < self.heap_base {
+                (region.base_address, region.base_address.saturating_add(region.size).min(self.heap_base))
+            } else {
+                (region.base_address.max(heap_end), region.base_address.saturating_add(region.size))
+            };
+            (base, end.saturating_sub(base), 0)
+        };
+
+        let mut bytes = [0_u8; 0x28];
+        bytes[0..8].copy_from_slice(&base.to_le_bytes());
+        bytes[8..16].copy_from_slice(&size.to_le_bytes());
+        bytes[16..20].copy_from_slice(&memory_type.to_le_bytes());
+        bytes[20..24].copy_from_slice(&region.attributes.to_le_bytes());
+        bytes[24..28].copy_from_slice(&u32::from(region.permissions.bits()).to_le_bytes());
+        // IPC refcount, device refcount, and padding are zero in this model.
+        Ok(bytes)
+    }
+
     pub fn step_guest(
         &mut self,
         cpu: &mut Aarch64Cpu,
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
+        if let Some(handle) = self.current_thread {
+            if let Some((result, index)) = self.threads
+                .get_mut(&handle)
+                .and_then(|thread| thread.pending_svc_result.take())
+            {
+                cpu.set_register(0, u64::from(result))?;
+                if result == RESULT_SUCCESS {
+                    cpu.set_register(1, index)?;
+                }
+            }
+        }
+
         match cpu.step(memory)? {
             StepOutcome::Executed => Ok(SvcAction::Returned),
-            StepOutcome::SupervisorCall { immediate, .. } => self.dispatch_svc(immediate, cpu),
+            StepOutcome::SupervisorCall { immediate, .. } => {
+                self.dispatch_svc_with_memory(immediate, cpu, memory)
+            }
         }
     }
 
-    /// Dispatches one decoded AArch64 SVC using the Switch AArch64 register ABI.
-    ///
-    /// Implemented calls: CreateThread, StartThread, ExitThread, SleepThread,
-    /// GetThreadPriority, SetThreadPriority and GetCurrentProcessorNumber.
+    /// Dispatches a syscall that does not require guest-memory access.
     pub fn dispatch_svc(
         &mut self,
         immediate: u16,
         cpu: &mut Aarch64Cpu,
     ) -> Result<SvcAction, KernelError> {
+        self.dispatch_svc_inner(immediate, cpu, None)
+    }
+
+    /// Dispatches a syscall with access to the current guest address space.
+    pub fn dispatch_svc_with_memory(
+        &mut self,
+        immediate: u16,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        self.dispatch_svc_inner(immediate, cpu, Some(memory))
+    }
+
+    fn dispatch_svc_inner(
+        &mut self,
+        immediate: u16,
+        cpu: &mut Aarch64Cpu,
+        mut memory: Option<&mut GuestMemory>,
+    ) -> Result<SvcAction, KernelError> {
         match immediate {
+            SVC_SET_HEAP_SIZE => {
+                let Some(memory) = memory.as_deref() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = self.set_heap_size(memory, cpu.register(1).unwrap_or_default());
+                cpu.set_register(0, u64::from(result))?;
+                if result == RESULT_SUCCESS {
+                    cpu.set_register(1, self.heap_base)?;
+                }
+                Ok(SvcAction::Returned)
+            }
+            SVC_SET_MEMORY_PERMISSION => {
+                let address = cpu.register(0).unwrap_or_default();
+                let length = usize::try_from(cpu.register(1).unwrap_or_default())
+                    .unwrap_or(usize::MAX);
+                let raw_permissions = cpu.register(2).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = match MemoryPermissions::from_bits(raw_permissions as u8)
+                    .filter(|_| raw_permissions <= 7)
+                {
+                    Some(permissions) => memory.set_permissions(address, length, permissions)
+                        .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS),
+                    None => 0xD801,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_SET_MEMORY_ATTRIBUTE => {
+                let address = cpu.register(0).unwrap_or_default();
+                let length = usize::try_from(cpu.register(1).unwrap_or_default())
+                    .unwrap_or(usize::MAX);
+                let mask = cpu.register(2).unwrap_or_default() as u32;
+                let value = cpu.register(3).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = memory.set_attributes(address, length, mask, value)
+                    .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS);
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_QUERY_MEMORY => {
+                let info_address = cpu.register(0).unwrap_or_default();
+                let query_address = cpu.register(2).unwrap_or_default();
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                match self.query_memory(query_address, memory) {
+                    Ok(info) => {
+                        if let Err(error) = memory.write(info_address, &info) {
+                            cpu.set_register(0, u64::from(Self::memory_result_code(&error)))?;
+                        } else {
+                            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                            cpu.set_register(1, 0)?;
+                        }
+                    }
+                    Err(error) => {
+                        cpu.set_register(0, u64::from(Self::memory_result_code(&error)))?;
+                    }
+                }
+                Ok(SvcAction::Returned)
+            }
             0x07 => {
                 self.process_exited = true;
                 Ok(SvcAction::ExitProcess)
@@ -635,6 +956,50 @@ impl Kernel {
                 self.set_thread_priority(handle, priority)?;
                 cpu.set_register(0, 0)?;
                 Ok(SvcAction::Reschedule)
+            }
+            SVC_GET_THREAD_CORE_MASK => {
+                let handle = ThreadHandle(cpu.register(2).unwrap_or_default() as u32);
+                let (preferred, affinity) = self.get_thread_core_mask(handle)?;
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                cpu.set_register(1, preferred as u32 as u64)?;
+                cpu.set_register(2, affinity)?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_SET_THREAD_CORE_MASK => {
+                let handle = ThreadHandle(cpu.register(0).unwrap_or_default() as u32);
+                let preferred = cpu.register(1).unwrap_or_default() as u32 as i32;
+                let affinity = cpu.register(2).unwrap_or_default();
+                self.set_thread_core_mask(handle, preferred, affinity)?;
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                Ok(SvcAction::Reschedule)
+            }
+            SVC_SIGNAL_EVENT => {
+                let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
+                match self.signal_event(handle) {
+                    Ok(()) => cpu.set_register(0, u64::from(RESULT_SUCCESS))?,
+                    Err(KernelError::InvalidEventHandle { .. }) => {
+                        cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?
+                    }
+                    Err(error) => return Err(error),
+                }
+                Ok(SvcAction::Returned)
+            }
+            SVC_CLEAR_EVENT | SVC_RESET_SIGNAL => {
+                let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
+                match self.clear_event(handle) {
+                    Ok(()) => cpu.set_register(0, u64::from(RESULT_SUCCESS))?,
+                    Err(KernelError::InvalidEventHandle { .. }) => {
+                        cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?
+                    }
+                    Err(error) => return Err(error),
+                }
+                Ok(SvcAction::Returned)
+            }
+            SVC_WAIT_SYNCHRONIZATION => {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                self.dispatch_wait_synchronization(cpu, memory)
             }
             SVC_GET_CURRENT_PROCESSOR_NUMBER => {
                 cpu.set_register(0, u64::from(self.current_processor))?;
