@@ -3060,7 +3060,7 @@ impl Kernel {
     ) -> Result<(u32, u32), KernelError> {
         if max_sessions == 0 || max_sessions > 0x40 {
             return Err(KernelError::InvalidWaitCount {
-                count: max_sessions as u32,
+                count: max_sessions as i32,
             });
         }
         if let Some(name) = name.as_deref() {
@@ -3590,7 +3590,7 @@ impl Kernel {
     ) -> Result<SvcAction, KernelError> {
         if handles.len() > 0x40 {
             return Err(KernelError::InvalidWaitCount {
-                count: handles.len() as u32,
+                count: handles.len() as i32,
             });
         }
         if timeout_ns < -1 {
@@ -8317,7 +8317,7 @@ mod hipc_transport_tests {
         message
     }
 
-    fn thread_info(entry_pc: u64, priority: u8) -> ThreadCreateInfo {
+    fn thread_info(entry_pc: u64, priority: i32) -> ThreadCreateInfo {
         ThreadCreateInfo {
             entry_pc,
             argument: 0,
