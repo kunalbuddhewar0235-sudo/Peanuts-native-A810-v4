@@ -1988,8 +1988,9 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, PAGE_SIZE,
-        SharedMemory,
+        GuestMemory, GuestMemoryLayout, MemoryError, MemoryPermissions, MemoryRange,
+        MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_FREE, MEMORY_STATE_HEAP, MEMORY_STATE_SHARED,
+        MEMORY_STATE_STACK, PAGE_SIZE, SharedMemory,
     };
     use std::error::Error;
 
@@ -2128,11 +2129,96 @@ mod tests {
     #[test]
     fn page_attributes_and_query_regions_are_consistent() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 3) as u64)?;
+        memory.reserve_memory_state(PAGE_SIZE as u64, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.set_attributes(PAGE_SIZE as u64, PAGE_SIZE, 0x08, 0x08)?;
         let region = memory.query_region(PAGE_SIZE as u64)?;
         assert_eq!(region.base_address, PAGE_SIZE as u64);
         assert_eq!(region.size, PAGE_SIZE as u64);
         assert_eq!(region.attributes, 0x08);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_state_reservation_resize_and_release_are_atomic() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 16) as u64)?;
+        let base = (PAGE_SIZE * 4) as u64;
+
+        memory.reserve_memory_state(base, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
+        let region = memory.query_region(base + 8)?;
+        assert_eq!(region.base_address, base);
+        assert_eq!(region.size, (PAGE_SIZE * 2) as u64);
+        assert_eq!(region.memory_state, MEMORY_STATE_HEAP);
+
+        assert!(matches!(
+            memory.reserve_memory_state(base + PAGE_SIZE as u64, PAGE_SIZE, MEMORY_STATE_SHARED),
+            Err(MemoryError::InvalidMemoryState {
+                expected: MEMORY_STATE_FREE,
+                actual: MEMORY_STATE_HEAP,
+                ..
+            })
+        ));
+
+        memory.resize_memory_state(base, PAGE_SIZE * 2, PAGE_SIZE * 3, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.query_region(base)?.size, (PAGE_SIZE * 3) as u64);
+        memory.resize_memory_state(base, PAGE_SIZE * 3, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.query_region(base)?.size, PAGE_SIZE as u64);
+        memory.release_memory_state(base, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.query_region(base)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn configured_stack_bounds_are_enforced_by_map_memory() -> Result<(), Box<dyn Error>> {
+        let layout = GuestMemoryLayout {
+            heap_region: None,
+            stack_region: Some(MemoryRange {
+                base_address: 0x8000,
+                size: 0x4000,
+            }),
+            alias_region: None,
+        };
+        let mut memory = GuestMemory::try_new_with_layout(0x20_000, layout)?;
+        let source = 0x2000;
+        memory.write_u32(source, 0xDEAD_BEEF)?;
+
+        assert!(matches!(
+            memory.map_memory(0x4000, source, PAGE_SIZE),
+            Err(MemoryError::InvalidMemoryState {
+                expected: MEMORY_STATE_STACK,
+                ..
+            })
+        ));
+
+        memory.map_memory(0x8000, source, PAGE_SIZE)?;
+        assert_eq!(memory.query_region(0x8000)?.memory_state, MEMORY_STATE_STACK);
+        memory.unmap_memory(0x8000, source, PAGE_SIZE)?;
+        assert_eq!(memory.query_region(0x8000)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_and_transfer_mapping_regions_report_distinct_horizon_states() -> Result<(), Box<dyn Error>> {
+        let permissions = MemoryPermissions::from_bits(3)
+            .ok_or_else(|| std::io::Error::other("invalid test permissions"))?;
+        let shared = SharedMemory::try_new(PAGE_SIZE, permissions, permissions)?;
+        let mut shared_space = GuestMemory::try_new(0x10_000)?;
+        shared_space.map_shared_memory(0x4000, &shared, permissions)?;
+        assert_eq!(shared_space.query_region(0x4000)?.memory_state, MEMORY_STATE_SHARED);
+        shared_space.unmap_shared_memory(0x4000, &shared)?;
+        assert_eq!(shared_space.query_region(0x4000)?.memory_state, MEMORY_STATE_FREE);
+
+        let mut owner = GuestMemory::try_new(0x10_000)?;
+        let mut receiver = GuestMemory::try_new(0x10_000)?;
+        owner.write_u32(0x2000, 0x1234_5678)?;
+        let transfer = owner.create_transfer_memory(0x2000, PAGE_SIZE, MemoryPermissions::READ)?;
+        receiver.map_transfer_memory(0x6000, &transfer, PAGE_SIZE, MemoryPermissions::READ)?;
+        assert_eq!(
+            receiver.query_region(0x6000)?.memory_state,
+            super::MEMORY_STATE_SHARED_TRANSFERRED
+        );
+        receiver.unmap_transfer_memory(0x6000, &transfer, PAGE_SIZE)?;
+        assert_eq!(receiver.query_region(0x6000)?.memory_state, MEMORY_STATE_FREE);
+        owner.release_transfer_memory(&transfer)?;
         Ok(())
     }
 
