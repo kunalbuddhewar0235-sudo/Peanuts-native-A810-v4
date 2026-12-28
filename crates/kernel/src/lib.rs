@@ -9,7 +9,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
-use switch1_memory::{GuestMemory, MemoryError, MemoryPermissions};
+use switch1_memory::{GuestMemory, MemoryError, MemoryPermissions, SharedMemory, TransferMemory};
 
 /// Horizon SVC number: create a thread.
 pub const SVC_CREATE_THREAD: u16 = 0x08;
@@ -33,8 +33,16 @@ pub const SVC_SET_MEMORY_ATTRIBUTE: u16 = 0x03;
 pub const SVC_MAP_MEMORY: u16 = 0x04;
 /// Horizon SVC number: unmap a previously aliased guest range.
 pub const SVC_UNMAP_MEMORY: u16 = 0x05;
+/// Horizon SVC number: map a shared-memory object.
+pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
+/// Horizon SVC number: unmap a shared-memory object.
+pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
+/// Horizon SVC number: create a transfer-memory object.
+pub const SVC_CREATE_TRANSFER_MEMORY: u16 = 0x15;
 /// Horizon SVC number: query memory metadata.
 pub const SVC_QUERY_MEMORY: u16 = 0x06;
+/// Horizon SVC number: create a shared-memory object.
+pub const SVC_CREATE_SHARED_MEMORY: u16 = 0x50;
 /// Horizon SVC number: get a thread's core affinity.
 pub const SVC_GET_THREAD_CORE_MASK: u16 = 0x0E;
 /// Horizon SVC number: set a thread's core affinity.
@@ -168,6 +176,15 @@ struct ProcessWideKeyWaiter {
     key_address: u64,
     mutex_address: u64,
     tag: u32,
+}
+
+/// A typed handle for a kernel-managed memory object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemoryHandle(u32);
+
+impl MemoryHandle {
+    /// Returns the raw guest-visible handle value.
+    pub const fn raw(self) -> u32 { self.0 }
 }
 
 /// A typed handle for a kernel event.
@@ -409,6 +426,8 @@ pub enum SvcAction {
 pub struct Kernel {
     threads: BTreeMap<ThreadHandle, KernelThread>,
     events: BTreeMap<EventHandle, KernelEvent>,
+    shared_memories: BTreeMap<MemoryHandle, SharedMemory>,
+    transfer_memories: BTreeMap<MemoryHandle, TransferMemory>,
     arbitration_waiters: Vec<ArbitrationWaiter>,
     process_wide_key_waiters: Vec<ProcessWideKeyWaiter>,
     next_handle: u32,
@@ -433,6 +452,8 @@ impl Kernel {
         Self {
             threads: BTreeMap::new(),
             events: BTreeMap::new(),
+            shared_memories: BTreeMap::new(),
+            transfer_memories: BTreeMap::new(),
             arbitration_waiters: Vec::new(),
             process_wide_key_waiters: Vec::new(),
             next_handle: 1,
@@ -477,13 +498,7 @@ impl Kernel {
             }
         };
 
-        let raw = self.next_handle;
-        if raw == 0 {
-            return Err(KernelError::HandleSpaceExhausted);
-        }
-        self.next_handle = raw
-            .checked_add(1)
-            .ok_or(KernelError::HandleSpaceExhausted)?;
+        let raw = self.allocate_handle()?;
         let handle = ThreadHandle(raw);
         self.threads.insert(
             handle,
@@ -824,13 +839,7 @@ impl Kernel {
     /// return Returned; a decoded SVC is passed to dispatch_svc.
     /// Creates an event object and returns its guest-visible handle.
     pub fn create_event(&mut self, mode: EventResetMode) -> Result<EventHandle, KernelError> {
-        let raw = self.next_handle;
-        if raw == 0 {
-            return Err(KernelError::HandleSpaceExhausted);
-        }
-        self.next_handle = raw
-            .checked_add(1)
-            .ok_or(KernelError::HandleSpaceExhausted)?;
+        let raw = self.allocate_handle()?;
         let handle = EventHandle(raw);
         self.events.insert(handle, KernelEvent::new(mode));
         Ok(handle)
@@ -1072,6 +1081,110 @@ impl Kernel {
                 let result = memory
                     .unmap_memory(destination, source, length)
                     .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS);
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_MAP_SHARED_MEMORY => {
+                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = if let Some(shared) = self.shared_memories.get(&handle).cloned() {
+                    if size != shared.size() {
+                        RESULT_INVALID_SIZE
+                    } else if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
+                        .filter(|_| raw_permissions <= 7)
+                    {
+                        memory.map_shared_memory(address, &shared, permissions)
+                            .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                    } else {
+                        0xD801
+                    }
+                } else {
+                    RESULT_INVALID_HANDLE
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_UNMAP_SHARED_MEMORY => {
+                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = if let Some(shared) = self.shared_memories.get(&handle).cloned() {
+                    if size != shared.size() {
+                        RESULT_INVALID_SIZE
+                    } else {
+                        memory.unmap_shared_memory(address, &shared)
+                            .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                    }
+                } else {
+                    RESULT_INVALID_HANDLE
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_CREATE_TRANSFER_MEMORY => {
+                let output_handle_address = cpu.register(0).unwrap_or_default();
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
+                    .filter(|_| raw_permissions <= 7)
+                {
+                    match self.create_transfer_memory(memory, address, size, permissions) {
+                        Ok(handle) => match memory.write_u32(output_handle_address, handle.raw()) {
+                            Ok(()) => RESULT_SUCCESS,
+                            Err(error) => {
+                                self.transfer_memories.remove(&handle);
+                                Self::memory_result_code(&error)
+                            }
+                        },
+                        Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                        Err(_) => RESULT_INVALID_MEMORY_STATE,
+                    }
+                } else {
+                    0xD801
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_CREATE_SHARED_MEMORY => {
+                let output_handle_address = cpu.register(0).unwrap_or_default();
+                let size = usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
+                let owner_raw = cpu.register(2).unwrap_or_default() as u32;
+                let remote_raw = cpu.register(3).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let owner = MemoryPermissions::from_bits(owner_raw as u8)
+                    .filter(|_| owner_raw <= 7);
+                let remote = MemoryPermissions::from_bits(remote_raw as u8)
+                    .filter(|_| remote_raw <= 7);
+                let result = match (owner, remote) {
+                    (Some(owner_permissions), Some(remote_permissions)) => {
+                        match self.create_shared_memory(size, owner_permissions, remote_permissions) {
+                            Ok(handle) => match memory.write_u32(output_handle_address, handle.raw()) {
+                                Ok(()) => RESULT_SUCCESS,
+                                Err(error) => {
+                                    self.shared_memories.remove(&handle);
+                                    Self::memory_result_code(&error)
+                                }
+                            },
+                            Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                            Err(_) => RESULT_INVALID_MEMORY_STATE,
+                        }
+                    }
+                    _ => 0xD801,
+                };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
@@ -1800,6 +1913,42 @@ impl Kernel {
         thread.wake_deadline_ns = Some(deadline);
         self.schedule_next()?;
         Ok(SvcAction::Reschedule)
+    }
+
+    fn allocate_handle(&mut self) -> Result<u32, KernelError> {
+        let raw = self.next_handle;
+        if raw == 0 {
+            return Err(KernelError::HandleSpaceExhausted);
+        }
+        self.next_handle = raw
+            .checked_add(1)
+            .ok_or(KernelError::HandleSpaceExhausted)?;
+        Ok(raw)
+    }
+
+    fn create_shared_memory(
+        &mut self,
+        size: usize,
+        owner_permissions: MemoryPermissions,
+        remote_permissions: MemoryPermissions,
+    ) -> Result<MemoryHandle, KernelError> {
+        let object = SharedMemory::try_new(size, owner_permissions, remote_permissions)?;
+        let handle = MemoryHandle(self.allocate_handle()?);
+        self.shared_memories.insert(handle, object);
+        Ok(handle)
+    }
+
+    fn create_transfer_memory(
+        &mut self,
+        memory: &GuestMemory,
+        address: u64,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<MemoryHandle, KernelError> {
+        let object = memory.create_transfer_memory(address, size, permissions)?;
+        let handle = MemoryHandle(self.allocate_handle()?);
+        self.transfer_memories.insert(handle, object);
+        Ok(handle)
     }
 
     fn allocate_ready_order(&mut self) -> Result<u64, KernelError> {
