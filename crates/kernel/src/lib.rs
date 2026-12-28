@@ -923,10 +923,18 @@ struct KernelIpcRequest {
     client_thread: Option<ThreadHandle>,
     client_tls_address: u64,
     message: Vec<u8>,
+    domain: Option<KernelIpcDomainRequest>,
     map_buffers: Vec<KernelIpcMapBuffer>,
     pointer_buffers: Vec<KernelIpcPointerBuffer>,
     client_receive_list: IpcReceiveListSpec,
     ipc_charge_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelIpcDomainRequest {
+    target_object_id: u32,
+    request_kind: ipc::CmifDomainRequestKind,
+    input_objects: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1009,6 +1017,9 @@ struct KernelSessionObject {
     is_light: bool,
     name: u64,
     port_id: Option<u64>,
+    domain_enabled: bool,
+    domain_objects: Vec<u32>,
+    next_domain_object_id: u32,
     pending_requests: VecDeque<KernelIpcRequest>,
     active_request: Option<KernelIpcRequest>,
 }
@@ -1194,6 +1205,18 @@ pub enum KernelError {
     InvalidSessionHandle {
         /// Rejected session endpoint handle.
         handle: u32,
+    },
+    /// A domain operation targets a session that has not entered domain mode.
+    SessionNotInDomain {
+        /// Rejected session endpoint.
+        handle: u32,
+    },
+    /// A domain object identifier is not live in this session.
+    InvalidDomainObjectId {
+        /// Session endpoint receiving the request.
+        session_handle: u32,
+        /// Rejected object identifier.
+        object_id: u32,
     },
     /// A port handle is invalid for the calling process or endpoint role.
     InvalidPortHandle {
@@ -1467,6 +1490,16 @@ impl fmt::Display for KernelError {
             Self::InvalidSessionHandle { handle } => {
                 write!(f, "session endpoint handle {handle:#x} is invalid")
             }
+            Self::SessionNotInDomain { handle } => {
+                write!(f, "session endpoint {handle:#x} is not in domain mode")
+            }
+            Self::InvalidDomainObjectId {
+                session_handle,
+                object_id,
+            } => write!(
+                f,
+                "domain object {object_id:#x} is not live in session {session_handle:#x}"
+            ),
             Self::InvalidPortHandle { handle } => {
                 write!(
                     f,
@@ -3158,6 +3191,9 @@ impl Kernel {
             is_light,
             name,
             port_id: None,
+            domain_enabled: false,
+            domain_objects: Vec::new(),
+            next_domain_object_id: 1,
             pending_requests: VecDeque::new(),
             active_request: None,
         });
@@ -3306,6 +3342,9 @@ impl Kernel {
             is_light,
             name: 0,
             port_id: Some(port_id),
+            domain_enabled: false,
+            domain_objects: Vec::new(),
+            next_domain_object_id: 1,
             pending_requests: VecDeque::new(),
             active_request: None,
         });
@@ -4710,6 +4749,118 @@ impl Kernel {
             self.ports.remove(index);
         }
         Ok(())
+    }
+
+    /// Converts a server-side session endpoint into CMIF domain mode.
+    ///
+    /// Object ID 1 is reserved for the root service object. Repeated conversion
+    /// returns the existing root object ID.
+    pub fn convert_session_to_domain(&mut self, server_handle: u32) -> Result<u32, KernelError> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| {
+                session.server_process_id == self.current_process_id
+                    && session.server_handle == server_handle
+                    && session.server_open
+            })
+            .ok_or(KernelError::InvalidSessionHandle {
+                handle: server_handle,
+            })?;
+        if self.sessions[index].domain_enabled {
+            return Ok(1);
+        }
+        self.sessions[index]
+            .domain_objects
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.sessions[index].domain_objects.push(1);
+        self.sessions[index].next_domain_object_id = 2;
+        self.sessions[index].domain_enabled = true;
+        Ok(1)
+    }
+
+    /// Allocates a new live domain object ID in a server-side session.
+    pub fn register_domain_object(&mut self, server_handle: u32) -> Result<u32, KernelError> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| {
+                session.server_process_id == self.current_process_id
+                    && session.server_handle == server_handle
+                    && session.server_open
+            })
+            .ok_or(KernelError::InvalidSessionHandle {
+                handle: server_handle,
+            })?;
+        if !self.sessions[index].domain_enabled {
+            return Err(KernelError::SessionNotInDomain {
+                handle: server_handle,
+            });
+        }
+        let id = self.sessions[index].next_domain_object_id;
+        if id == 0 {
+            return Err(KernelError::AllocationFailed);
+        }
+        let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
+        self.sessions[index]
+            .domain_objects
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.sessions[index].domain_objects.push(id);
+        self.sessions[index].next_domain_object_id = next_id;
+        Ok(id)
+    }
+
+    /// Releases a live domain object from a server-side session.
+    ///
+    /// Releasing the root object exits domain mode and invalidates all remaining
+    /// object IDs belonging to that session.
+    pub fn release_domain_object(
+        &mut self,
+        server_handle: u32,
+        object_id: u32,
+    ) -> Result<(), KernelError> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| {
+                session.server_process_id == self.current_process_id
+                    && session.server_handle == server_handle
+                    && session.server_open
+            })
+            .ok_or(KernelError::InvalidSessionHandle {
+                handle: server_handle,
+            })?;
+        if !self.sessions[index].domain_enabled
+            || !self.sessions[index].domain_objects.contains(&object_id)
+        {
+            return Err(KernelError::InvalidDomainObjectId {
+                session_handle: server_handle,
+                object_id,
+            });
+        }
+        if object_id == 1 {
+            self.sessions[index].domain_objects.clear();
+            self.sessions[index].domain_enabled = false;
+            self.sessions[index].next_domain_object_id = 1;
+        } else {
+            self.sessions[index]
+                .domain_objects
+                .retain(|registered| *registered != object_id);
+        }
+        Ok(())
+    }
+
+    /// Returns whether an object ID is live in a session owned by the caller.
+    pub fn domain_object_exists(&self, server_handle: u32, object_id: u32) -> bool {
+        self.sessions.iter().any(|session| {
+            session.server_process_id == self.current_process_id
+                && session.server_handle == server_handle
+                && session.server_open
+                && session.domain_enabled
+                && session.domain_objects.contains(&object_id)
+        })
     }
 
     /// Returns the light-session flag and name for a session endpoint in the current process.
