@@ -2080,6 +2080,7 @@ mod tests {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 4) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 3) as u64;
+        memory.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0x1234_5678)?;
         assert_eq!(memory.resident_pages(), 1);
 
@@ -2112,6 +2113,7 @@ mod tests {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 6) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 4) as u64;
+        memory.reserve_memory_state(source, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0x1111_1111)?;
         memory.write_u32(source + PAGE_SIZE as u64, 0x2222_2222)?;
         memory.map_memory(destination, source, PAGE_SIZE * 2)?;
@@ -2142,6 +2144,7 @@ mod tests {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 5) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 3) as u64;
+        memory.reserve_memory_state(source, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0xAABB_CCDD)?;
 
         let result = memory.map_memory(destination, source, PAGE_SIZE * 2);
@@ -2205,6 +2208,7 @@ mod tests {
         };
         let mut memory = GuestMemory::try_new_with_layout(0x20_000, layout)?;
         let source = 0x2000;
+        memory.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0xDEAD_BEEF)?;
 
         assert!(matches!(
@@ -2332,6 +2336,7 @@ mod tests {
     {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
+        memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(address, 0x1234_5678)?;
         assert!(matches!(
             memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::WRITE),
@@ -2352,6 +2357,7 @@ mod tests {
         let mut receiver = GuestMemory::try_new(0x10_000)?;
         let source = 0x2000;
         let destination = 0x6000;
+        owner.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         owner.write_u32(source, 0xCAFE_BABE)?;
         let transfer = owner.create_transfer_memory(source, PAGE_SIZE, read_only)?;
 
@@ -2390,6 +2396,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let read_only = MemoryPermissions::READ;
         let mut owner = GuestMemory::try_new(0x10_000)?;
+        owner.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         owner.write_u32(0x2000, 0x1234_5678)?;
         let transfer = owner.create_transfer_memory(0x2000, PAGE_SIZE, read_only)?;
         {
@@ -2406,6 +2413,7 @@ mod tests {
     fn transfer_memory_retains_existing_backing_and_checks_rights() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
+        memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(address, 0xAABB_CCDD)?;
         memory.set_permissions(address, PAGE_SIZE, MemoryPermissions::READ)?;
         let transfer =
