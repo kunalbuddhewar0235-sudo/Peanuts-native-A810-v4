@@ -1532,6 +1532,8 @@ mod tests {
 
         first.map_shared_memory(first_address, &shared, read_write)?;
         second.map_shared_memory(second_address, &shared, read_write)?;
+        assert_eq!(first.resident_pages(), 2);
+        assert_eq!(second.resident_pages(), 2);
         first.write_u32(first_address, 0x1234_5678)?;
         assert_eq!(second.read_u32(second_address)?, 0x1234_5678);
         second.write_u32(second_address + 4, 0xCAFE_BABE)?;
@@ -1540,8 +1542,10 @@ mod tests {
 
         first.unmap_shared_memory(first_address, &shared)?;
         assert_eq!(first.read_u32(first_address)?, 0);
+        assert_eq!(first.resident_pages(), 0);
         assert_eq!(second.read_u32(second_address)?, 0x1234_5678);
         second.unmap_shared_memory(second_address, &shared)?;
+        assert_eq!(second.resident_pages(), 0);
         Ok(())
     }
 
@@ -1552,6 +1556,10 @@ mod tests {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x4000;
 
+        assert!(matches!(
+            memory.map_shared_memory(address, &shared, MemoryPermissions::ALL),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
         memory.map_shared_memory(address, &shared, read_only)?;
         assert!(matches!(
             memory.write_u8(address, 0xAA),
@@ -1617,6 +1625,14 @@ mod tests {
         assert!(matches!(
             memory.set_permissions(address, PAGE_SIZE, MemoryPermissions::ALL),
             Err(MemoryError::MappingConflict { .. })
+        ));
+        assert!(matches!(
+            memory.set_attributes(address, PAGE_SIZE, 0x08, 0x08),
+            Err(MemoryError::MappingConflict { .. })
+        ));
+        assert!(matches!(
+            memory.write_u8(address, 0x55),
+            Err(MemoryError::PermissionDenied { .. })
         ));
         assert!(matches!(
             memory.create_transfer_memory(0x4000, PAGE_SIZE, MemoryPermissions::READ),
