@@ -9635,6 +9635,32 @@ mod hipc_transport_tests {
         message
     }
 
+    fn cmif_domain_invoke(method_id: u32, target_object: u32, input_object: u32) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&9_u32.to_le_bytes());
+        message[16] = 1;
+        message[17] = 1;
+        message[18..20].copy_from_slice(&16_u16.to_le_bytes());
+        message[20..24].copy_from_slice(&target_object.to_le_bytes());
+        message[32..36].copy_from_slice(b"SFCI");
+        message[36..38].copy_from_slice(&1_u16.to_le_bytes());
+        message[40..44].copy_from_slice(&method_id.to_le_bytes());
+        message[48..52].copy_from_slice(&input_object.to_le_bytes());
+        message
+    }
+
+    fn cmif_domain_response(object_id: u32) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&9_u32.to_le_bytes());
+        message[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        message[32..36].copy_from_slice(b"SFCO");
+        message[36..38].copy_from_slice(&1_u16.to_le_bytes());
+        message[48..52].copy_from_slice(&object_id.to_le_bytes());
+        message
+    }
+
     fn thread_info(entry_pc: u64, priority: i32) -> ThreadCreateInfo {
         ThreadCreateInfo {
             entry_pc,
@@ -10091,5 +10117,118 @@ mod hipc_transport_tests {
         client_memory.read(0x2020, &mut output)?;
         assert_eq!(&output, b"server!!");
         Ok(())
+    #[test]
+    fn domain_invoke_validates_input_objects_and_returns_registered_objects()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+        let server_port = kernel.manage_named_port("test:domain", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:domain")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        assert_eq!(kernel.convert_session_to_domain(server_session)?, 1);
+        let child_object = kernel.register_domain_object(server_session)?;
+        assert_eq!(child_object, 2);
+        assert!(kernel.domain_object_exists(server_session, 1));
+        assert!(kernel.domain_object_exists(server_session, child_object));
+
+        let mut server_memory = GuestMemory::try_new(0x10000)?;
+        for address in [0x2000, 0x3000, 0x4000] {
+            server_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        server_memory.write_u32(0x4000, server_session)?;
+        let mut client_memory = GuestMemory::try_new(0x10000)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        server_memory.write_u32(0x2004, 0)?;
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(server_process)?;
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let request = cmif_domain_invoke(0x21, 1, child_object);
+        client_memory.write(0x2000, &request)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        let mut received = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut received)?;
+        let hipc = super::ipc::HipcMessage::parse(&received)?;
+        let cmif = super::ipc::CmifRequest::parse(&hipc)?;
+        assert!(cmif.is_domain);
+        assert_eq!(cmif.domain_object_id, Some(1));
+        assert_eq!(cmif.domain_input_objects, vec![child_object]);
+        assert_eq!(cmif.method_id, 0x21);
+
+        let response = cmif_domain_response(child_object);
+        server_memory.write(0x2000, &response)?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        let mut returned = vec![0_u8; 0x100];
+        client_memory.read(0x2000, &mut returned)?;
+        let returned_hipc = super::ipc::HipcMessage::parse(&returned)?;
+        let domain_reply =
+            super::ipc::CmifDomainResponse::parse(returned_hipc.raw_data)?;
+        assert_eq!(domain_reply.result_code, 0);
+        assert_eq!(domain_reply.output_objects, vec![child_object]);
+        assert!(kernel.domain_object_exists(server_session, child_object));
+
+        kernel.set_current_process(server_process)?;
+        kernel.release_domain_object(server_session, child_object)?;
+        assert!(!kernel.domain_object_exists(server_session, child_object));
+        assert!(kernel.domain_object_exists(server_session, 1));
+        Ok(())
+    }
+
     }
 }
