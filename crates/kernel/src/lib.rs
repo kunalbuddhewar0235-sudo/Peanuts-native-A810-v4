@@ -7886,6 +7886,7 @@ mod session_resource_limit_tests {
         SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE,
     };
     use std::error::Error;
+    use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, PAGE_SIZE};
 
     fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
         ProcessId::new(raw)
@@ -7934,13 +7935,14 @@ mod session_resource_limit_tests {
         set_limit(&mut kernel, &mut cpu, resource_limit, 1)?;
         kernel.attach_process_resource_limit(client_process, resource_limit)?;
         kernel.set_current_process(client_process)?;
-
-        cpu.set_register(2, 0)?;
-        cpu.set_register(3, 0x1234_5678)?;
-        kernel.dispatch_svc(SVC_CREATE_SESSION, &mut cpu)?;
+        let mut memory = GuestMemory::try_new(0x4000)?;
+        memory.reserve_memory_state(0x1000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        cpu.set_register(0, 0x1000)?;
+        cpu.set_register(1, 0x1004)?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_SESSION, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
-        let server = cpu.register(1).unwrap_or_default() as u32;
-        let client = cpu.register(2).unwrap_or_default() as u32;
+        let server = memory.read_u32(0x1000)?;
+        let client = memory.read_u32(0x1004)?;
         assert_ne!(server, 0);
         assert_ne!(client, 0);
         assert_ne!(server, client);
@@ -7948,9 +7950,9 @@ mod session_resource_limit_tests {
         assert_eq!(kernel.session_info(client), Some((false, 0x1234_5678)));
 
         // A second session exceeds the process's one-session limit.
-        cpu.set_register(2, 1)?;
-        cpu.set_register(3, 0x8765_4321)?;
-        kernel.dispatch_svc(SVC_CREATE_SESSION, &mut cpu)?;
+        cpu.set_register(0, 0x1000)?;
+        cpu.set_register(1, 0x1004)?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_SESSION, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
 
         // Closing only one side leaves the session object and its charge alive.
