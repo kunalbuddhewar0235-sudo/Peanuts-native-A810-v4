@@ -2710,29 +2710,28 @@ mod tests {
     #[test]
     fn shared_memory_svc_create_map_and_unmap_round_trip() -> Result<(), Box<dyn Error>> {
         use super::{
-            MemoryHandle, RESULT_INVALID_HANDLE, SVC_CREATE_SHARED_MEMORY,
-            SVC_MAP_SHARED_MEMORY, SVC_UNMAP_SHARED_MEMORY,
+            MemoryHandle, RESULT_INVALID_HANDLE, RESULT_INVALID_STATE, SVC_CLOSE_HANDLE,
+            SVC_CREATE_SHARED_MEMORY, SVC_MAP_SHARED_MEMORY, SVC_UNMAP_SHARED_MEMORY,
         };
         let mut kernel = Kernel::new(0);
         let mut memory = GuestMemory::try_new(0x20_000)?;
         let mut cpu = Aarch64Cpu::new(0);
-        let output_handle = 0x100;
         let mapped_address = 0x8000;
 
-        cpu.set_register(0, output_handle)?;
+        // CreateSharedMemory returns its object handle in W1, not through a pointer.
         cpu.set_register(1, 0x1000)?;
         cpu.set_register(2, 3)?;
-        cpu.set_register(3, 3)?;
-        kernel.dispatch_svc_with_memory(SVC_CREATE_SHARED_MEMORY, &mut cpu, &mut memory)?;
+        cpu.set_register(3, 1)?;
+        kernel.dispatch_svc(SVC_CREATE_SHARED_MEMORY, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(0));
-        let raw_handle = memory.read_u32(output_handle)?;
+        let raw_handle = cpu.register(1).unwrap_or_default() as u32;
         assert_ne!(raw_handle, 0);
         let handle = MemoryHandle(raw_handle);
 
         cpu.set_register(0, u64::from(raw_handle))?;
         cpu.set_register(1, mapped_address)?;
         cpu.set_register(2, 0x1000)?;
-        cpu.set_register(3, 3)?;
+        cpu.set_register(3, 3)?; // creator's local permission mask
         kernel.dispatch_svc_with_memory(SVC_MAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
         assert!(memory.query_region(mapped_address)?.is_shared_memory);
@@ -2743,12 +2742,22 @@ mod tests {
             Some(0x1000)
         );
 
+        // A live mapping prevents the object's final handle from being closed.
+        cpu.set_register(0, u64::from(raw_handle))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+
         cpu.set_register(0, u64::from(raw_handle))?;
         cpu.set_register(1, mapped_address)?;
         cpu.set_register(2, 0x1000)?;
         kernel.dispatch_svc_with_memory(SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
         assert!(!memory.query_region(mapped_address)?.is_shared_memory);
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert!(kernel.shared_memory(handle).is_none());
 
         cpu.set_register(0, u64::MAX)?;
         cpu.set_register(1, mapped_address)?;
@@ -2760,24 +2769,22 @@ mod tests {
 
     #[test]
     fn create_transfer_memory_svc_returns_a_live_handle() -> Result<(), Box<dyn Error>> {
-        use super::{MemoryHandle, SVC_CREATE_TRANSFER_MEMORY};
+        use super::{MemoryHandle, SVC_CLOSE_HANDLE, SVC_CREATE_TRANSFER_MEMORY};
         use switch1_memory::MemoryPermissions;
 
         let mut kernel = Kernel::new(0);
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let source = 0x2000;
-        let output_handle = 0x100;
         memory.write_u32(source, 0xCAFE_BABE)?;
 
         let mut cpu = Aarch64Cpu::new(0);
-        cpu.set_register(0, output_handle)?;
         cpu.set_register(1, source)?;
         cpu.set_register(2, 0x1000)?;
         cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
         kernel.dispatch_svc_with_memory(SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut memory)?;
 
         assert_eq!(cpu.register(0), Some(0));
-        let raw_handle = memory.read_u32(output_handle)?;
+        let raw_handle = cpu.register(1).unwrap_or_default() as u32;
         assert_ne!(raw_handle, 0);
         let object = kernel
             .transfer_memory(MemoryHandle(raw_handle))
@@ -2785,7 +2792,20 @@ mod tests {
         assert_eq!(object.size(), 0x1000);
         assert_eq!(object.backing_pages(), 1);
         assert_eq!(object.permissions(), MemoryPermissions::READ);
+        let protected = memory.query_region(source)?;
+        assert!(protected.is_transfer_memory);
+        assert_eq!(protected.permissions, MemoryPermissions::READ);
+        assert_eq!(protected.attributes & 1, 1);
         assert_eq!(memory.read_u32(source)?, 0xCAFE_BABE);
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        kernel.dispatch_svc_with_memory(SVC_CLOSE_HANDLE, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        let restored = memory.query_region(source)?;
+        assert!(!restored.is_transfer_memory);
+        assert_eq!(restored.permissions, MemoryPermissions::ALL);
+        assert_eq!(restored.attributes & 1, 0);
+        assert!(kernel.transfer_memory(MemoryHandle(raw_handle)).is_none());
         Ok(())
     }
 
