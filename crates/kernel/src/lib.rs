@@ -1256,7 +1256,6 @@ impl fmt::Display for KernelError {
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
 
-            Self::InvalidTemporaryMemoryBorrowTarget { pool } => {
             Self::InvalidResourceLimitHandle { handle } => {
                 write!(f, "ResourceLimit handle {handle:#x} does not exist")
             }
