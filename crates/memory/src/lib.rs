@@ -78,6 +78,8 @@ pub struct MemoryRegionInfo {
     pub is_protected_source: bool,
     /// True when this region is mapped from a shared-memory object.
     pub is_shared_memory: bool,
+    /// True when this region is reserved by a live transfer-memory object.
+    pub is_transfer_memory: bool,
 }
 
 /// Errors returned by guest-memory operations.
@@ -232,6 +234,8 @@ pub struct GuestMemory {
     page_mapping_destination: Vec<u32>,
     page_saved_permissions: Vec<u8>,
     page_shared_memory: Vec<u64>,
+    page_transfer_memory: Vec<u64>,
+    page_saved_transfer_permissions: Vec<u8>,
 }
 
 /// A kernel-managed shared-memory object with page backing shared by address spaces.
@@ -293,8 +297,10 @@ impl SharedMemory {
 #[derive(Clone)]
 pub struct TransferMemory {
     id: u64,
+    address: u64,
     size: usize,
     pages: Arc<Vec<Page>>,
+    original_permissions: Vec<u8>,
     permissions: MemoryPermissions,
 }
 
@@ -373,6 +379,18 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         page_shared_memory.resize(page_count_usize, 0);
 
+        let mut page_transfer_memory = Vec::new();
+        page_transfer_memory
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_transfer_memory.resize(page_count_usize, 0);
+
+        let mut page_saved_transfer_permissions = Vec::new();
+        page_saved_transfer_permissions
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_saved_transfer_permissions.resize(page_count_usize, 0);
+
         Ok(Self {
             guest_size,
             segments,
@@ -383,6 +401,8 @@ impl GuestMemory {
             page_mapping_destination,
             page_saved_permissions,
             page_shared_memory,
+            page_transfer_memory,
+            page_saved_transfer_permissions,
         })
     }
 
@@ -692,6 +712,8 @@ impl GuestMemory {
                 || self.page_mapping_destination[destination_page] != NO_MAPPING
                 || self.page_shared_memory[source_page] != 0
                 || self.page_shared_memory[destination_page] != 0
+                || self.page_transfer_memory[source_page] != 0
+                || self.page_transfer_memory[destination_page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: source + (offset * PAGE_SIZE) as u64,
@@ -962,23 +984,33 @@ impl GuestMemory {
     /// The source mapping remains valid. The requested rights cannot exceed
     /// the source pages' current permissions; shared aliases are rejected.
     pub fn create_transfer_memory(
-        &self,
+        &mut self,
         address: u64,
         length: usize,
         permissions: MemoryPermissions,
     ) -> Result<TransferMemory, MemoryError> {
+        if permissions.bits() & MemoryPermissions::EXECUTE.bits() != 0 {
+            return Err(MemoryError::InvalidPermission {
+                bits: u32::from(permissions.bits()),
+            });
+        }
         self.validate_page_range(address, length)?;
         let first_page = usize::try_from(address / PAGE_SIZE as u64)
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
         let mut pages = Vec::new();
         pages.try_reserve_exact(page_count).map_err(|_| MemoryError::AllocationFailed)?;
+        let mut original_permissions = Vec::new();
+        original_permissions
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
 
         for offset in 0..page_count {
             let page = first_page + offset;
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
+                || self.page_transfer_memory[page] != 0
                 || permissions.bits() & !self.page_permissions[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
@@ -996,14 +1028,61 @@ impl GuestMemory {
             let backing = self.physical_pages.get(frame)
                 .ok_or(MemoryError::BackingStoreInvariant)?;
             pages.push(Arc::clone(backing));
+            original_permissions.push(self.page_permissions[page]);
+        }
+
+        let id = allocate_memory_object_id()?;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            self.page_saved_transfer_permissions[page] = original_permissions[offset];
+            self.page_permissions[page] = permissions.bits();
+            self.page_attributes[page] |= 0x01;
+            self.page_transfer_memory[page] = id;
         }
 
         Ok(TransferMemory {
-            id: allocate_memory_object_id()?,
+            id,
+            address,
             size: length,
             pages: Arc::new(pages),
+            original_permissions,
             permissions,
         })
+    }
+
+    /// Releases a transfer-memory reservation and restores source-page metadata.
+    ///
+    /// The reservation is released only when every page still belongs to the
+    /// supplied object, preventing stale or mismatched handles from changing memory.
+    pub fn release_transfer_memory(
+        &mut self,
+        transfer: &TransferMemory,
+    ) -> Result<(), MemoryError> {
+        self.validate_page_range(transfer.address, transfer.size)?;
+        let first_page = usize::try_from(transfer.address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = transfer.size / PAGE_SIZE;
+        if transfer.original_permissions.len() != page_count {
+            return Err(MemoryError::BackingStoreInvariant);
+        }
+
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            if self.page_transfer_memory[page] != transfer.id {
+                return Err(MemoryError::MappingConflict {
+                    address: transfer.address + (offset * PAGE_SIZE) as u64,
+                });
+            }
+        }
+
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            self.page_permissions[page] = transfer.original_permissions[offset];
+            self.page_saved_transfer_permissions[page] = 0;
+            self.page_attributes[page] &= !0x01;
+            self.page_transfer_memory[page] = 0;
+        }
+        Ok(())
     }
 
     /// Applies R/W/X permissions to a page-aligned range.
@@ -1021,6 +1100,7 @@ impl GuestMemory {
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
+                || self.page_transfer_memory[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: (page as u64) * PAGE_SIZE as u64,
@@ -1073,6 +1153,7 @@ impl GuestMemory {
         let is_mapped_alias = self.page_mapping_source[page] != NO_MAPPING;
         let is_protected_source = self.page_mapping_destination[page] != NO_MAPPING;
         let is_shared_memory = self.page_shared_memory[page] != 0;
+        let is_transfer_memory = self.page_transfer_memory[page] != 0;
 
         let mut first = page;
         while first > 0
@@ -1081,6 +1162,7 @@ impl GuestMemory {
             && (self.page_mapping_source[first - 1] != NO_MAPPING) == is_mapped_alias
             && (self.page_mapping_destination[first - 1] != NO_MAPPING) == is_protected_source
             && (self.page_shared_memory[first - 1] != 0) == is_shared_memory
+            && (self.page_transfer_memory[first - 1] != 0) == is_transfer_memory
         {
             first -= 1;
         }
@@ -1092,6 +1174,7 @@ impl GuestMemory {
             && (self.page_mapping_source[end_page] != NO_MAPPING) == is_mapped_alias
             && (self.page_mapping_destination[end_page] != NO_MAPPING) == is_protected_source
             && (self.page_shared_memory[end_page] != 0) == is_shared_memory
+            && (self.page_transfer_memory[end_page] != 0) == is_transfer_memory
         {
             end_page += 1;
         }
@@ -1109,6 +1192,7 @@ impl GuestMemory {
             is_mapped_alias,
             is_protected_source,
             is_shared_memory,
+            is_transfer_memory,
         })
     }
 
