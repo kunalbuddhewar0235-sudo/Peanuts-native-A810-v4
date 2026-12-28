@@ -9748,6 +9748,8 @@ mod hipc_transport_tests {
         assert_eq!(&output, b"changed!");
 
         Ok(())
+    }
+
     #[test]
     fn synchronous_ipc_copies_pointer_buffers_through_server_and_client_receive_lists()
     -> Result<(), Box<dyn Error>> {
