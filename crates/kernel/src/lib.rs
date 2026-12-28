@@ -2014,10 +2014,14 @@ impl Kernel {
             return RESULT_INVALID_MEMORY_STATE;
         }
         let process = &self.processes[process_index];
+        let pool = process.memory_pool;
         let requested_usage = process
-            .owned_memory_bytes
-            .saturating_add(process.mapped_memory_bytes)
-            .saturating_add(requested);
+            .memory_usage_bytes()
+            .checked_sub(old_size)
+            .and_then(|value| value.checked_add(requested));
+        let Some(requested_usage) = requested_usage else {
+            return RESULT_INVALID_MEMORY_STATE;
+        };
         if requested_usage > process.memory_limit_bytes {
             return RESULT_INVALID_MEMORY_STATE;
         }
@@ -2029,14 +2033,24 @@ impl Kernel {
             Ok(value) => value,
             Err(_) => return RESULT_INVALID_SIZE,
         };
+        let growth = requested.saturating_sub(old_size);
+        let shrink = old_size.saturating_sub(requested);
+        if growth != 0 && self.memory_pools.reserve(pool, growth).is_err() {
+            return RESULT_INVALID_MEMORY_STATE;
+        }
         if let Err(error) =
             memory.resize_memory_state(heap_base, old_length, new_length, MEMORY_STATE_HEAP)
         {
+            if growth != 0 && self.memory_pools.release(pool, growth).is_err() {
+                return 0xCE01;
+            }
             return Self::memory_result_code(&error);
         }
-        let process = &mut self.processes[process_index];
-        process.heap_base = heap_base;
-        process.heap_size = requested;
+        self.processes[process_index].heap_base = heap_base;
+        self.processes[process_index].heap_size = requested;
+        if shrink != 0 && self.memory_pools.release(pool, shrink).is_err() {
+            return 0xCE01;
+        }
         RESULT_SUCCESS
     }
 
@@ -3398,18 +3412,19 @@ impl Kernel {
                 limit: process.memory_limit_bytes,
             },
         )?;
-        if new_owned
-            .saturating_add(process.mapped_memory_bytes)
-            .saturating_add(process.heap_size)
-            > process.memory_limit_bytes
-        {
+        let requested_total = process.memory_usage_bytes().checked_add(size_u64).ok_or(
+            KernelError::ProcessMemoryLimitExceeded {
+                requested: u64::MAX,
+                limit: process.memory_limit_bytes,
+            },
+        )?;
+        if requested_total > process.memory_limit_bytes {
             return Err(KernelError::ProcessMemoryLimitExceeded {
-                requested: new_owned
-                    .saturating_add(process.mapped_memory_bytes)
-                    .saturating_add(process.heap_size),
+                requested: requested_total,
                 limit: process.memory_limit_bytes,
             });
         }
+        let pool = process.memory_pool;
         self.processes[process_index]
             .handles
             .try_reserve(1)
@@ -3420,6 +3435,7 @@ impl Kernel {
         let object = SharedMemory::try_new(size, owner_permissions, remote_permissions)?;
         let object_id = object.object_id();
         let handle = MemoryHandle(self.allocate_handle()?);
+        self.memory_pools.reserve(pool, size_u64)?;
         self.processes[process_index]
             .handles
             .push(ProcessMemoryHandle {
@@ -3484,32 +3500,33 @@ impl Kernel {
         process_id: ProcessId,
         size: u64,
     ) -> Result<(), KernelError> {
-        let process = self
+        let index = self
             .processes
-            .iter_mut()
-            .find(|process| process.id == process_id)
+            .iter()
+            .position(|process| process.id == process_id)
             .ok_or(KernelError::InvalidProcessId {
                 id: process_id.raw(),
             })?;
-        let requested = process
-            .owned_memory_bytes
-            .checked_add(process.mapped_memory_bytes)
-            .and_then(|value| value.checked_add(process.heap_size))
-            .and_then(|value| value.checked_add(size))
-            .ok_or(KernelError::ProcessMemoryLimitExceeded {
+        let process = &self.processes[index];
+        let requested = process.memory_usage_bytes().checked_add(size).ok_or(
+            KernelError::ProcessMemoryLimitExceeded {
                 requested: u64::MAX,
                 limit: process.memory_limit_bytes,
-            })?;
+            },
+        )?;
         if requested > process.memory_limit_bytes {
             return Err(KernelError::ProcessMemoryLimitExceeded {
                 requested,
                 limit: process.memory_limit_bytes,
             });
         }
-        process.mapped_memory_bytes = process
+        let mapped = process
             .mapped_memory_bytes
             .checked_add(size)
             .ok_or(KernelError::AllocationFailed)?;
+        let pool = process.memory_pool;
+        self.memory_pools.reserve(pool, size)?;
+        self.processes[index].mapped_memory_bytes = mapped;
         Ok(())
     }
 
@@ -3518,17 +3535,21 @@ impl Kernel {
         process_id: ProcessId,
         size: u64,
     ) -> Result<(), KernelError> {
-        let process = self
+        let index = self
             .processes
-            .iter_mut()
-            .find(|process| process.id == process_id)
+            .iter()
+            .position(|process| process.id == process_id)
             .ok_or(KernelError::InvalidProcessId {
                 id: process_id.raw(),
             })?;
-        process.mapped_memory_bytes = process
+        let process = &self.processes[index];
+        let remaining = process
             .mapped_memory_bytes
             .checked_sub(size)
             .ok_or(KernelError::AllocationFailed)?;
+        let pool = process.memory_pool;
+        self.memory_pools.release(pool, size)?;
+        self.processes[index].mapped_memory_bytes = remaining;
         Ok(())
     }
 
@@ -3577,22 +3598,29 @@ impl Kernel {
                         handle: handle.raw(),
                     });
                 }
-                self.processes[process_index].handles.remove(handle_index);
-                self.shared_memories[object_index].handle_count -= 1;
-                if self.shared_memories[object_index].handle_count == 0 {
-                    let owner = self.shared_memories[object_index].owner;
-                    let size = self.shared_memories[object_index].memory.size() as u64;
-                    self.shared_memories.remove(object_index);
-                    let owner_process = self
+                let last_handle = object.handle_count == 1;
+                if last_handle {
+                    let owner = object.owner;
+                    let size = u64::try_from(object.memory.size())
+                        .map_err(|_| KernelError::AllocationFailed)?;
+                    let owner_index = self
                         .processes
-                        .iter_mut()
-                        .find(|process| process.id == owner)
+                        .iter()
+                        .position(|process| process.id == owner)
                         .ok_or(KernelError::InvalidProcessId { id: owner.raw() })?;
-                    owner_process.owned_memory_bytes = owner_process
+                    let owner_process = &self.processes[owner_index];
+                    let owned_remaining = owner_process
                         .owned_memory_bytes
                         .checked_sub(size)
                         .ok_or(KernelError::AllocationFailed)?;
+                    let owner_pool = owner_process.memory_pool;
+                    self.memory_pools.release(owner_pool, size)?;
+                    self.processes[owner_index].owned_memory_bytes = owned_remaining;
+                    self.shared_memories.remove(object_index);
+                } else {
+                    self.shared_memories[object_index].handle_count -= 1;
                 }
+                self.processes[process_index].handles.remove(handle_index);
             }
             ProcessMemoryObject::Transfer(object_id) => {
                 let object_index = self
