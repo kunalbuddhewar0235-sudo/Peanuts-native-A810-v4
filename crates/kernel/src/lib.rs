@@ -911,16 +911,6 @@ struct KernelTransferMemoryObject {
     handle_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KernelSessionObject {
-    owner_process_id: ProcessId,
-    server_handle: u32,
-    client_handle: u32,
-    server_open: bool,
-    client_open: bool,
-    is_light: bool,
-    name: u64,
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KernelIpcRequest {
     id: u64,
@@ -938,6 +928,7 @@ struct PendingIpcWait {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KernelPortObject {
+    id: u64,
     owner_process_id: ProcessId,
     server_handle: u32,
     client_handle: Option<u32>,
@@ -960,6 +951,7 @@ struct KernelSessionObject {
     client_open: bool,
     is_light: bool,
     name: u64,
+    port_id: Option<u64>,
     pending_requests: VecDeque<KernelIpcRequest>,
     active_request: Option<KernelIpcRequest>,
 }
@@ -1508,6 +1500,7 @@ pub struct Kernel {
     sessions: Vec<KernelSessionObject>,
     ports: Vec<KernelPortObject>,
     next_session_id: u64,
+    next_port_id: u64,
     next_ipc_request_id: u64,
     temporary_memory_borrows: Vec<TemporaryMemoryBorrowRecord>,
     next_temporary_memory_borrow_id: u64,
@@ -1545,6 +1538,7 @@ impl Kernel {
             sessions: Vec::new(),
             ports: Vec::new(),
             next_session_id: 1,
+            next_port_id: 1,
             next_ipc_request_id: 1,
             temporary_memory_borrows: Vec::new(),
             next_temporary_memory_borrow_id: 1,
