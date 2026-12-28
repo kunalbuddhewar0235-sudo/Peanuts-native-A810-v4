@@ -6751,6 +6751,23 @@ mod resource_limit_lifecycle_tests {
         memory.write_u32(0x2000, 0xCAFE_BABE)?;
         memory.reserve_memory_state(0x4000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(0x4000, 0xABCD_EF01)?;
+        assert_eq!(memory.query_region(0x2000)?.memory_state, MEMORY_STATE_HEAP);
+        assert_eq!(memory.read_u32(0x2000)?, 0xCAFE_BABE);
+        assert_eq!(kernel.process(owner)?.resource_limit, Some(handle));
+        assert_eq!(
+            kernel.get_resource_limit_limit_value(
+                handle,
+                LimitableResource::TransferMemoryCountMax,
+            )?,
+            1
+        );
+        assert_eq!(
+            kernel.get_resource_limit_current_value(
+                handle,
+                LimitableResource::TransferMemoryCountMax,
+            )?,
+            0
+        );
 
         cpu.set_register(1, 0x2000)?;
         cpu.set_register(2, PAGE_SIZE as u64)?;
