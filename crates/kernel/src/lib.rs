@@ -4604,21 +4604,57 @@ impl Kernel {
                 return Err(KernelError::NoActiveSessionRequest);
             }
             let mut response = Self::read_ipc_message(memory, tls_address)?;
-            let (copy_handles, copy_offsets, move_handles, move_offsets) = {
+            let expected_domain = self.sessions[session_index]
+                .active_request
+                .as_ref()
+                .and_then(|request| request.domain.clone());
+            let (
+                copy_handles,
+                copy_offsets,
+                move_handles,
+                move_offsets,
+                returned_domain_objects,
+            ) = {
                 let response_hipc = ipc::HipcMessage::parse(&response)?;
                 if !matches!(response_hipc.message_type, 1 | 6)
-                    || !response_hipc.raw_data.starts_with(b"SFCO")
                     || !response_hipc.map_descriptors.is_empty()
                 {
                     return Err(KernelError::InvalidCmifReply);
                 }
+                let returned_domain_objects = if expected_domain.is_some() {
+                    ipc::CmifDomainResponse::parse(response_hipc.raw_data)?.output_objects
+                } else {
+                    if !response_hipc.raw_data.starts_with(b"SFCO") {
+                        return Err(KernelError::InvalidCmifReply);
+                    }
+                    Vec::new()
+                };
                 (
                     response_hipc.copy_handles.clone(),
                     response_hipc.copy_handle_offsets.clone(),
                     response_hipc.move_handles.clone(),
                     response_hipc.move_handle_offsets.clone(),
+                    returned_domain_objects,
                 )
             };
+            if expected_domain.is_some() {
+                let session = &self.sessions[session_index];
+                if !session.domain_enabled {
+                    return Err(KernelError::SessionNotInDomain {
+                        handle: reply_target,
+                    });
+                }
+                for (index, object_id) in returned_domain_objects.iter().copied().enumerate() {
+                    if !session.domain_objects.contains(&object_id)
+                        || returned_domain_objects[..index].contains(&object_id)
+                    {
+                        return Err(KernelError::InvalidDomainObjectId {
+                            session_handle: reply_target,
+                            object_id,
+                        });
+                    }
+                }
+            }
             let mut request = self.sessions[session_index]
                 .active_request
                 .take()
