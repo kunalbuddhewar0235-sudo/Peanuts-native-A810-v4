@@ -502,10 +502,10 @@ impl GuestMemory {
 
     fn validate_page_range(&self, address: u64, length: usize) -> Result<(), MemoryError> {
         self.checked_end(address, length)?;
-        if address % PAGE_SIZE as u64 != 0 {
+        if !address.is_multiple_of(PAGE_SIZE as u64) {
             return Err(MemoryError::UnalignedAddress { address });
         }
-        if length == 0 || length % PAGE_SIZE != 0 {
+        if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::InvalidAlignment { address, length });
         }
         Ok(())
@@ -525,8 +525,8 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let last_page = usize::try_from((end - 1) / PAGE_SIZE as u64)
             .map_err(|_| MemoryError::AddressOverflow)?;
-        for page in first_page..=last_page {
-            if !MemoryPermissions::from_bits(self.page_permissions[page])
+        for permission_bits in &self.page_permissions[first_page..=last_page] {
+            if !MemoryPermissions::from_bits(*permission_bits)
                 .is_some_and(|permissions| permissions.contains(required))
             {
                 return Err(MemoryError::PermissionDenied {
