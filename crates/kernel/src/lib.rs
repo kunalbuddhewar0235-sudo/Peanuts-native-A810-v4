@@ -9,9 +9,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
-use switch1_memory::{
-    GuestMemory, MemoryError, MemoryPermissions, PAGE_SIZE,
-};
+use switch1_memory::{GuestMemory, MemoryError, MemoryPermissions};
 
 /// Horizon SVC number: create a thread.
 pub const SVC_CREATE_THREAD: u16 = 0x08;
@@ -65,6 +63,10 @@ pub const RESULT_INVALID_ADDRESS: u32 = 0xE601;
 pub const RESULT_INVALID_HANDLE: u32 = 0xE401;
 /// Horizon result: timed out.
 pub const RESULT_TIMEOUT: u32 = 0xEA01;
+/// Horizon result: invalid event state.
+pub const RESULT_INVALID_STATE: u32 = 0xFA01;
+/// Horizon result: too many synchronization handles.
+pub const RESULT_TOO_MANY_HANDLES: u32 = 0xEE01;
 /// Highest supported Horizon thread priority value.
 pub const MAX_THREAD_PRIORITY: u8 = 0x3F;
 /// Valid Switch CPU core affinity bits for cores 0-3.
@@ -588,14 +590,22 @@ impl Kernel {
             .threads
             .values()
             .filter(|thread| {
-                thread.state == ThreadState::Waiting(WaitReason::Sleep)
-                    && thread
-                        .wake_deadline_ns
-                        .is_some_and(|deadline| deadline <= new_time_ns)
+                matches!(
+                    thread.state,
+                    ThreadState::Waiting(WaitReason::Sleep | WaitReason::Synchronization)
+                ) && thread
+                    .wake_deadline_ns
+                    .is_some_and(|deadline| deadline <= new_time_ns)
             })
             .map(KernelThread::handle)
             .collect();
         for handle in &expired {
+            if let Some(thread) = self.threads.get_mut(handle)
+                && thread.state == ThreadState::Waiting(WaitReason::Synchronization)
+            {
+                thread.pending_wait = None;
+                thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
+            }
             self.wake_thread(*handle)?;
         }
         Ok(expired)
@@ -615,6 +625,7 @@ impl Kernel {
             })?;
         thread.state = ThreadState::Terminated;
         thread.wake_deadline_ns = None;
+        self.wake_waiters_for_terminated_thread(handle)?;
         Ok(())
     }
 
@@ -984,7 +995,7 @@ impl Kernel {
                 }
                 Ok(SvcAction::Returned)
             }
-            SVC_CLEAR_EVENT | SVC_RESET_SIGNAL => {
+            SVC_CLEAR_EVENT => {
                 let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
                 match self.clear_event(handle) {
                     Ok(()) => cpu.set_register(0, u64::from(RESULT_SUCCESS))?,
@@ -992,6 +1003,17 @@ impl Kernel {
                         cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?
                     }
                     Err(error) => return Err(error),
+                }
+                Ok(SvcAction::Returned)
+            }
+            SVC_RESET_SIGNAL => {
+                let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
+                match self.events.get_mut(&handle) {
+                    Some(event) if event.clear_if_signaled() => {
+                        cpu.set_register(0, u64::from(RESULT_SUCCESS))?
+                    }
+                    Some(_) => cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?,
+                    None => cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?,
                 }
                 Ok(SvcAction::Returned)
             }
@@ -1007,6 +1029,191 @@ impl Kernel {
             }
             _ => Ok(SvcAction::Unhandled { immediate }),
         }
+    }
+
+    fn dispatch_wait_synchronization(
+        &mut self,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        let count = cpu.register(2).unwrap_or_default() as u32 as i32;
+        if count < 0 {
+            cpu.set_register(0, u64::from(RESULT_INVALID_SIZE))?;
+            return Ok(SvcAction::Returned);
+        }
+        if count > 0x40 {
+            cpu.set_register(0, u64::from(RESULT_TOO_MANY_HANDLES))?;
+            return Ok(SvcAction::Returned);
+        }
+
+        let timeout_ns = cpu.register(3).unwrap_or_default() as i64;
+        if timeout_ns < -1 {
+            cpu.set_register(0, u64::from(RESULT_INVALID_SIZE))?;
+            return Ok(SvcAction::Returned);
+        }
+
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(count as usize)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        if count > 0 {
+            let byte_count = (count as usize)
+                .checked_mul(4)
+                .ok_or(KernelError::InvalidWaitCount { count })?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(byte_count)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            bytes.resize(byte_count, 0);
+            if let Err(error) = memory.read(cpu.register(1).unwrap_or_default(), &mut bytes) {
+                cpu.set_register(0, u64::from(Self::memory_result_code(&error)))?;
+                return Ok(SvcAction::Returned);
+            }
+            for chunk in bytes.chunks_exact(4) {
+                handles.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+
+        // Horizon validates the complete handle array before waiting on any object.
+        for raw in &handles {
+            let event_exists = self.events.contains_key(&EventHandle(*raw));
+            let thread_exists = self.threads.contains_key(&ThreadHandle(*raw));
+            if !event_exists && !thread_exists {
+                cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                return Ok(SvcAction::Returned);
+            }
+        }
+
+        let current = self.current_thread.ok_or(KernelError::NoCurrentThread)?;
+        for (index, raw) in handles.iter().copied().enumerate() {
+            if let Some(event) = self.events.get_mut(&EventHandle(raw)) {
+                if event.is_signaled() {
+                    let _ = event.wait(current)?;
+                    cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                    cpu.set_register(1, index as u64)?;
+                    return Ok(SvcAction::Returned);
+                }
+            } else if self
+                .threads
+                .get(&ThreadHandle(raw))
+                .is_some_and(|thread| thread.state == ThreadState::Terminated)
+            {
+                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                cpu.set_register(1, index as u64)?;
+                return Ok(SvcAction::Returned);
+            }
+        }
+
+        if timeout_ns == 0 {
+            cpu.set_register(0, u64::from(RESULT_TIMEOUT))?;
+            return Ok(SvcAction::Returned);
+        }
+
+        let deadline_ns = if timeout_ns == -1 {
+            None
+        } else {
+            Some(
+                self.clock_ns
+                    .checked_add(timeout_ns as u64)
+                    .ok_or(KernelError::InvalidWaitTimeout { timeout_ns })?,
+            )
+        };
+
+        // All handles were validated before any wait queue is modified.
+        for raw in &handles {
+            if let Some(event) = self.events.get_mut(&EventHandle(*raw)) {
+                let _ = event.wait(current)?;
+            }
+        }
+
+        let thread = self
+            .threads
+            .get_mut(&current)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: current.raw(),
+            })?;
+        thread.state = ThreadState::Waiting(WaitReason::Synchronization);
+        thread.wake_deadline_ns = deadline_ns;
+        thread.pending_wait = Some(PendingWait {
+            handles,
+            deadline_ns,
+        });
+        self.current_thread = None;
+        self.schedule_next()?;
+        Ok(SvcAction::Reschedule)
+    }
+
+    fn complete_wait_for_signal(
+        &mut self,
+        waiter: ThreadHandle,
+        signaled_handle: u32,
+    ) -> Result<(), KernelError> {
+        let Some(pending) = self
+            .threads
+            .get(&waiter)
+            .and_then(|thread| thread.pending_wait.as_ref())
+        else {
+            return Ok(());
+        };
+
+        let ready_index = pending.handles.iter().enumerate().find_map(|(index, raw)| {
+            if *raw == signaled_handle {
+                return Some(index);
+            }
+            if self
+                .events
+                .get(&EventHandle(*raw))
+                .is_some_and(KernelEvent::is_signaled)
+            {
+                return Some(index);
+            }
+            if self
+                .threads
+                .get(&ThreadHandle(*raw))
+                .is_some_and(|thread| thread.state == ThreadState::Terminated)
+            {
+                return Some(index);
+            }
+            None
+        });
+
+        let Some(index) = ready_index else {
+            return Ok(());
+        };
+
+        let ready_handle = pending.handles[index];
+        if let Some(event) = self.events.get_mut(&EventHandle(ready_handle)) {
+            let _ = event.wait(waiter)?;
+        }
+
+        if let Some(thread) = self.threads.get_mut(&waiter) {
+            thread.pending_wait = None;
+            thread.pending_svc_result = Some((RESULT_SUCCESS, index as u64));
+            thread.wake_deadline_ns = None;
+        }
+        self.wake_thread(waiter)
+    }
+
+    fn wake_waiters_for_terminated_thread(
+        &mut self,
+        terminated: ThreadHandle,
+    ) -> Result<(), KernelError> {
+        let raw = terminated.raw();
+        let waiters: Vec<ThreadHandle> = self
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.pending_wait.as_ref().is_some_and(|pending| {
+                    pending.handles.iter().any(|handle| *handle == raw)
+                })
+            })
+            .map(KernelThread::handle)
+            .collect();
+
+        for waiter in waiters {
+            self.complete_wait_for_signal(waiter, raw)?;
+        }
+        Ok(())
     }
 
     fn sleep_current(&mut self, nanoseconds: i64) -> Result<SvcAction, KernelError> {
@@ -1186,6 +1393,13 @@ impl KernelEvent {
     /// Clears the signal state without changing queued waiters.
     pub fn clear(&mut self) {
         self.signaled = false;
+    }
+
+    /// Clears a signal and reports whether it had been set.
+    pub fn clear_if_signaled(&mut self) -> bool {
+        let was_signaled = self.signaled;
+        self.signaled = false;
+        was_signaled
     }
 }
 
