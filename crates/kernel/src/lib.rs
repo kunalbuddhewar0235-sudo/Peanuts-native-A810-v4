@@ -727,7 +727,8 @@ impl Kernel {
             })?;
         thread.state = ThreadState::Terminated;
         thread.wake_deadline_ns = None;
-        self.arbitration_waiters.retain(|waiter| waiter.thread != handle);
+        self.arbitration_waiters
+            .retain(|waiter| waiter.thread != handle);
         self.process_wide_key_waiters
             .retain(|waiter| waiter.thread != handle);
         self.wake_waiters_for_terminated_thread(handle)?;
@@ -1062,8 +1063,8 @@ impl Kernel {
             SVC_UNMAP_MEMORY => {
                 let destination = cpu.register(0).unwrap_or_default();
                 let source = cpu.register(1).unwrap_or_default();
-                let length = usize::try_from(cpu.register(2).unwrap_or_default())
-                    .unwrap_or(usize::MAX);
+                let length =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
