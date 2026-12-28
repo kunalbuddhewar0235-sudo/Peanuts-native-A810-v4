@@ -1977,13 +1977,6 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
         for page in first_page..first_page + page_count {
-            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE == 0 {
-                return Err(MemoryError::InvalidMemoryState {
-                    address: (page as u64) * PAGE_SIZE as u64,
-                    expected: MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE,
-                    actual: self.page_memory_state[page],
-                });
-            }
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
@@ -2016,6 +2009,13 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
         for page in first_page..first_page + page_count {
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: (page as u64) * PAGE_SIZE as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE,
+                    actual: self.page_memory_state[page],
+                });
+            }
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
@@ -2411,6 +2411,7 @@ mod tests {
 
         let mut owner = GuestMemory::try_new(0x10_000)?;
         let mut receiver = GuestMemory::try_new(0x10_000)?;
+        owner.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         owner.write_u32(0x2000, 0x1234_5678)?;
         let transfer = owner.create_transfer_memory(0x2000, PAGE_SIZE, MemoryPermissions::READ)?;
         receiver.map_transfer_memory(0x6000, &transfer, PAGE_SIZE, MemoryPermissions::READ)?;
