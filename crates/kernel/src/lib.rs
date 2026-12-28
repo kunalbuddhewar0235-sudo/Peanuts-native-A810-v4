@@ -4653,21 +4653,7 @@ impl Kernel {
     }
 
     fn discard_new_ipc_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
-        let event = self
-            .events
-            .get(&handle)
-            .ok_or(KernelError::InvalidEventHandle {
-                handle: handle.raw(),
-            })?;
-        if event.owner_process_id != self.current_process_id || !event.waiters.is_empty() {
-            return Err(KernelError::InvalidEventHandle {
-                handle: handle.raw(),
-            });
-        }
-        let owner = event.owner_process_id;
-        self.adjust_process_resource_limit(owner, LimitableResource::EventCountMax, -1)?;
-        self.events.remove(&handle);
-        Ok(())
+        self.close_event_handle_for_process(self.current_process_id, handle)
     }
 
     fn send_ipc_request_from_buffer(
