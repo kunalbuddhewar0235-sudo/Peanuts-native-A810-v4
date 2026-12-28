@@ -652,8 +652,8 @@ impl GuestMemory {
         }
 
         let page_count = length / PAGE_SIZE;
-        let source_first = usize::try_from(source / PAGE_SIZE as u64)
-            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_first =
+            usize::try_from(source / PAGE_SIZE as u64).map_err(|_| MemoryError::AddressOverflow)?;
         let destination_first = usize::try_from(destination / PAGE_SIZE as u64)
             .map_err(|_| MemoryError::AddressOverflow)?;
 
