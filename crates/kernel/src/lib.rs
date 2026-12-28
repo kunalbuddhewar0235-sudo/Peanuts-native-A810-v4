@@ -6089,6 +6089,14 @@ impl Kernel {
                             cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
                             Ok(SvcAction::Returned)
                         }
+                        Err(KernelError::SessionNotInDomain { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidDomainObjectId { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                            Ok(SvcAction::Returned)
+                        }
                         Err(KernelError::SessionRemoteClosed) => {
                             cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
                             Ok(SvcAction::Returned)
@@ -6122,6 +6130,14 @@ impl Kernel {
                             Ok(SvcAction::Returned)
                         }
                         Err(KernelError::InvalidSessionHandle { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::SessionNotInDomain { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidDomainObjectId { .. }) => {
                             cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
                             Ok(SvcAction::Returned)
                         }
@@ -6162,6 +6178,14 @@ impl Kernel {
                             Ok(SvcAction::Returned)
                         }
                         Err(KernelError::InvalidSessionHandle { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::SessionNotInDomain { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidDomainObjectId { .. }) => {
                             cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
                             Ok(SvcAction::Returned)
                         }
