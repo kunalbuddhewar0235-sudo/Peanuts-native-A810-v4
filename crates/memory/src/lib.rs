@@ -2058,7 +2058,8 @@ impl GuestMemory {
 mod tests {
     use super::{
         GuestMemory, GuestMemoryLayout, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_FREE,
-        MEMORY_STATE_HEAP, MEMORY_STATE_SHARED, MEMORY_STATE_STACK, MemoryError, MemoryPermissions,
+        MEMORY_STATE_ALIAS, MEMORY_STATE_HEAP, MEMORY_STATE_SHARED, MEMORY_STATE_STACK,
+        MemoryError, MemoryPermissions,
         MemoryRange, PAGE_SIZE, SharedMemory,
     };
     use std::error::Error;
@@ -2268,6 +2269,27 @@ mod tests {
             MEMORY_STATE_STACK
         );
         memory.unmap_memory(0x8000, source, PAGE_SIZE)?;
+        assert_eq!(memory.query_region(0x8000)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_alias_region_uses_the_firmware_alias_memory_state() -> Result<(), Box<dyn Error>> {
+        let layout = GuestMemoryLayout {
+            heap_region: None,
+            stack_region: None,
+            alias_region: Some(MemoryRange {
+                base_address: 0x8000,
+                size: 0x4000,
+            }),
+        };
+        let mut memory = GuestMemory::try_new_with_layout(0x20_000, layout)?;
+        memory.write_u32(0x2000, 0xABCD_EF01)?;
+        memory.map_memory(0x8000, 0x2000, PAGE_SIZE)?;
+        let mapped = memory.query_region(0x8000)?;
+        assert_eq!(mapped.memory_state, MEMORY_STATE_ALIAS);
+        assert_eq!(mapped.memory_state & 0xFF, 0x07);
+        memory.unmap_memory(0x8000, 0x2000, PAGE_SIZE)?;
         assert_eq!(memory.query_region(0x8000)?.memory_state, MEMORY_STATE_FREE);
         Ok(())
     }
