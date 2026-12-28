@@ -262,7 +262,6 @@ struct ProcessMemoryHandle {
     rights: MemoryHandleRights,
 }
 
-
 const MEBIBYTE: u64 = 1024 * 1024;
 /// Default applet-pool ceiling in fixed 4 GiB mode.
 pub const DEFAULT_APPLET_POOL_BYTES: u64 = 40 * MEBIBYTE;
@@ -306,9 +305,7 @@ impl MemoryPoolLimits {
     /// Returns the sum of all configured pool capacities, or None on overflow.
     pub const fn total_bytes(self) -> Option<u64> {
         match self.application_bytes.checked_add(self.applet_bytes) {
-            Some(application_and_applet) => {
-                application_and_applet.checked_add(self.system_bytes)
-            }
+            Some(application_and_applet) => application_and_applet.checked_add(self.system_bytes),
             None => None,
         }
     }
@@ -411,13 +408,14 @@ impl MemoryPoolAccountant {
     }
 
     fn reserve(&mut self, pool: MemoryPoolKind, bytes: u64) -> Result<(), KernelError> {
-        let requested = self.used(pool).checked_add(bytes).ok_or(
-            KernelError::MemoryPoolLimitExceeded {
-                pool,
-                requested: u64::MAX,
-                limit: self.limit(pool),
-            },
-        )?;
+        let requested =
+            self.used(pool)
+                .checked_add(bytes)
+                .ok_or(KernelError::MemoryPoolLimitExceeded {
+                    pool,
+                    requested: u64::MAX,
+                    limit: self.limit(pool),
+                })?;
         if requested > self.limit(pool) {
             return Err(KernelError::MemoryPoolLimitExceeded {
                 pool,
@@ -439,10 +437,12 @@ impl MemoryPoolAccountant {
     }
 
     fn set_limits(&mut self, limits: MemoryPoolLimits) -> Result<(), KernelError> {
-        let total = limits.total_bytes().ok_or(KernelError::ProcessMemoryLimitExceeded {
-            requested: u64::MAX,
-            limit: MAX_GUEST_ADDRESS_SPACE,
-        })?;
+        let total = limits
+            .total_bytes()
+            .ok_or(KernelError::ProcessMemoryLimitExceeded {
+                requested: u64::MAX,
+                limit: MAX_GUEST_ADDRESS_SPACE,
+            })?;
         if total > MAX_GUEST_ADDRESS_SPACE {
             return Err(KernelError::ProcessMemoryLimitExceeded {
                 requested: total,
@@ -473,7 +473,6 @@ impl MemoryPoolAccountant {
         Ok(())
     }
 }
-
 
 /// Process-owned memory accounting and memory-object handle table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,7 +561,6 @@ impl KernelProcess {
     pub fn memory_mapping_count(&self) -> usize {
         self.mappings.len()
     }
-
 
     /// Returns the global pool assigned to this process.
     pub const fn memory_pool(&self) -> MemoryPoolKind {
@@ -777,7 +775,6 @@ pub enum KernelError {
         limit: u64,
     },
 
-
     /// A global memory pool would exceed its configured capacity.
     MemoryPoolLimitExceeded {
         /// Pool that could not satisfy the reservation.
@@ -897,11 +894,20 @@ impl fmt::Display for KernelError {
                 "process memory request {requested} exceeds its {limit}-byte limit"
             ),
 
-            Self::MemoryPoolLimitExceeded { pool, requested, limit } => write!(
+            Self::MemoryPoolLimitExceeded {
+                pool,
+                requested,
+                limit,
+            } => write!(
                 f,
                 "{pool:?} memory pool request {requested} exceeds its {limit}-byte limit"
             ),
-            Self::ProcessResourceLimitExceeded { process_id, class, requested, limit } => write!(
+            Self::ProcessResourceLimitExceeded {
+                process_id,
+                class,
+                requested,
+                limit,
+            } => write!(
                 f,
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
@@ -1074,10 +1080,7 @@ impl Kernel {
     }
 
     /// Reconfigures pool ceilings without invalidating existing reservations.
-    pub fn set_memory_pool_limits(
-        &mut self,
-        limits: MemoryPoolLimits,
-    ) -> Result<(), KernelError> {
+    pub fn set_memory_pool_limits(&mut self, limits: MemoryPoolLimits) -> Result<(), KernelError> {
         self.memory_pools.set_limits(limits)
     }
 
@@ -1155,7 +1158,9 @@ impl Kernel {
                     resource_charges[..reserved_count].iter().rev().copied()
                 {
                     if reserved_bytes != 0
-                        && self.release_process_memory(id, reserved_class, reserved_bytes).is_err()
+                        && self
+                            .release_process_memory(id, reserved_class, reserved_bytes)
+                            .is_err()
                     {
                         return Err(KernelError::AllocationFailed);
                     }
@@ -1166,14 +1171,15 @@ impl Kernel {
             reserved_count += 1;
         }
 
-        if let Err(error) =
-            self.reserve_process_system_resources(id, charges.system_resource_bytes)
+        if let Err(error) = self.reserve_process_system_resources(id, charges.system_resource_bytes)
         {
             for (reserved_class, reserved_bytes) in
                 resource_charges[..reserved_count].iter().rev().copied()
             {
                 if reserved_bytes != 0
-                    && self.release_process_memory(id, reserved_class, reserved_bytes).is_err()
+                    && self
+                        .release_process_memory(id, reserved_class, reserved_bytes)
+                        .is_err()
                 {
                     return Err(KernelError::AllocationFailed);
                 }
@@ -1198,14 +1204,15 @@ impl Kernel {
             .ok_or(KernelError::InvalidProcessId { id: id.raw() })?;
         let process = &self.processes[index];
         let current_class = process.resource_usage(class);
-        let requested_class = current_class.checked_add(bytes).ok_or(
-            KernelError::ProcessResourceLimitExceeded {
-                process_id: id.raw(),
-                class,
-                requested: u64::MAX,
-                limit: process.resource_limit(class),
-            },
-        )?;
+        let requested_class =
+            current_class
+                .checked_add(bytes)
+                .ok_or(KernelError::ProcessResourceLimitExceeded {
+                    process_id: id.raw(),
+                    class,
+                    requested: u64::MAX,
+                    limit: process.resource_limit(class),
+                })?;
         if requested_class > process.resource_limit(class) {
             return Err(KernelError::ProcessResourceLimitExceeded {
                 process_id: id.raw(),
@@ -5042,20 +5049,20 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod pool_accounting_tests {
     use super::{
-        Kernel, KernelError, MemoryPoolKind, MemoryPoolLimits, MemoryPoolUsage,
-        ProcessId, ProcessMemoryClass, ProcessResourceLimits, DEFAULT_APPLET_POOL_BYTES,
-        DEFAULT_PROCESS_MEMORY_LIMIT, DEFAULT_SYSTEM_POOL_BYTES,
+        DEFAULT_APPLET_POOL_BYTES, DEFAULT_PROCESS_MEMORY_LIMIT, DEFAULT_SYSTEM_POOL_BYTES, Kernel,
+        KernelError, MemoryPoolKind, MemoryPoolLimits, MemoryPoolUsage, ProcessId,
+        ProcessMemoryClass, ProcessResourceLimits,
     };
     use std::error::Error;
     use switch1_loader::{AslrSelectedRegions, NpdmInfo, ProcessAddressSpaceLayout};
     use switch1_memory::MemoryRange;
 
     fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
-        ProcessId::new(raw).ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
+        ProcessId::new(raw)
+            .ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
     }
 
     fn synthetic_npdm() -> Vec<u8> {
@@ -5108,7 +5115,9 @@ mod pool_accounting_tests {
             }),
             ..AslrSelectedRegions::default()
         };
-        Ok(ProcessAddressSpaceLayout::build(&npdm, process_id, 0x80000, regions)?)
+        Ok(ProcessAddressSpaceLayout::build(
+            &npdm, process_id, 0x80000, regions,
+        )?)
     }
 
     #[test]
@@ -5171,14 +5180,18 @@ mod pool_accounting_tests {
         );
         kernel.release_process_memory(first, ProcessMemoryClass::StaticCode, 0x1000)?;
         kernel.reserve_process_memory(second, ProcessMemoryClass::Stack, 0x1000)?;
-        assert_eq!(kernel.process(second)?.resource_usage(ProcessMemoryClass::Stack), 0x1000);
+        assert_eq!(
+            kernel
+                .process(second)?
+                .resource_usage(ProcessMemoryClass::Stack),
+            0x1000
+        );
         assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
         Ok(())
     }
 
     #[test]
-    fn system_resource_heap_uses_system_pool_and_releases_cleanly()
-    -> Result<(), Box<dyn Error>> {
+    fn system_resource_heap_uses_system_pool_and_releases_cleanly() -> Result<(), Box<dyn Error>> {
         let mut kernel = Kernel::new(0);
         kernel.set_memory_pool_limits(MemoryPoolLimits {
             application_bytes: DEFAULT_PROCESS_MEMORY_LIMIT - 0x1000,
@@ -5209,15 +5222,13 @@ mod pool_accounting_tests {
         let id = process_id(9)?;
         let layout = process_layout(id.raw())?;
         let mut kernel = Kernel::new(0);
-        kernel.create_process_with_layout(
-            id,
-            0x10000,
-            MemoryPoolKind::Application,
-            &layout,
-        )?;
+        kernel.create_process_with_layout(id, 0x10000, MemoryPoolKind::Application, &layout)?;
 
         let process = kernel.process(id)?;
-        assert_eq!(process.resource_usage(ProcessMemoryClass::StaticCode), 0x1000);
+        assert_eq!(
+            process.resource_usage(ProcessMemoryClass::StaticCode),
+            0x1000
+        );
         assert_eq!(process.resource_usage(ProcessMemoryClass::Stack), 0x2000);
         assert_eq!(process.resource_usage(ProcessMemoryClass::Tls), 0x1000);
         assert_eq!(process.resource_usage(ProcessMemoryClass::Ipc), 0x1000);
@@ -5248,14 +5259,17 @@ mod pool_accounting_tests {
                 ..
             })
         ));
-        assert!(matches!(kernel.process(id), Err(KernelError::InvalidProcessId { .. })));
+        assert!(matches!(
+            kernel.process(id),
+            Err(KernelError::InvalidProcessId { .. })
+        ));
         assert_eq!(kernel.memory_pool_usage(), MemoryPoolUsage::default());
         Ok(())
     }
 
     #[test]
-    fn pool_limits_cannot_exceed_four_gib_or_shrink_below_live_usage()
-    -> Result<(), Box<dyn Error>> {
+    fn pool_limits_cannot_exceed_four_gib_or_shrink_below_live_usage() -> Result<(), Box<dyn Error>>
+    {
         let id = process_id(11)?;
         let mut kernel = Kernel::new(0);
         kernel.create_process(id, 0x4000)?;
