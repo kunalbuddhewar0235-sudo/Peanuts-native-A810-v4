@@ -845,6 +845,16 @@ impl Kernel {
         Ok(handle)
     }
 
+    /// Returns a shared-memory object by guest handle.
+    pub fn shared_memory(&self, handle: MemoryHandle) -> Option<&SharedMemory> {
+        self.shared_memories.get(&handle)
+    }
+
+    /// Returns a transfer-memory object by guest handle.
+    pub fn transfer_memory(&self, handle: MemoryHandle) -> Option<&TransferMemory> {
+        self.transfer_memories.get(&handle)
+    }
+
     /// Signals an event and wakes its eligible synchronization waiters.
     pub fn signal_event(&mut self, handle: EventHandle) -> Result<(), KernelError> {
         let waking = self
@@ -2675,4 +2685,88 @@ mod tests {
         assert!(!event.is_signaled());
         Ok(())
     }
+    #[test]
+    fn shared_memory_svc_create_map_and_unmap_round_trip() -> Result<(), Box<dyn Error>> {
+        use super::{
+            MemoryHandle, RESULT_INVALID_HANDLE, SVC_CREATE_SHARED_MEMORY,
+            SVC_MAP_SHARED_MEMORY, SVC_UNMAP_SHARED_MEMORY,
+        };
+        use switch1_memory::MemoryPermissions;
+
+        let mut kernel = Kernel::new(0);
+        let mut memory = GuestMemory::try_new(0x20_000)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        let output_handle = 0x100;
+        let mapped_address = 0x8000;
+
+        cpu.set_register(0, output_handle)?;
+        cpu.set_register(1, 0x1000)?;
+        cpu.set_register(2, 3)?;
+        cpu.set_register(3, 3)?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_SHARED_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        let raw_handle = memory.read_u32(output_handle)?;
+        assert_ne!(raw_handle, 0);
+        let handle = MemoryHandle(raw_handle);
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        cpu.set_register(1, mapped_address)?;
+        cpu.set_register(2, 0x1000)?;
+        cpu.set_register(3, 3)?;
+        kernel.dispatch_svc_with_memory(SVC_MAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert!(memory.query_region(mapped_address)?.is_shared_memory);
+        memory.write_u32(mapped_address, 0x1234_5678)?;
+        assert_eq!(memory.read_u32(mapped_address)?, 0x1234_5678);
+        assert_eq!(
+            kernel.shared_memory(handle).map(|object| object.size()),
+            Some(0x1000)
+        );
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        cpu.set_register(1, mapped_address)?;
+        cpu.set_register(2, 0x1000)?;
+        kernel.dispatch_svc_with_memory(SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert!(!memory.query_region(mapped_address)?.is_shared_memory);
+
+        cpu.set_register(0, u64::MAX)?;
+        cpu.set_register(1, mapped_address)?;
+        cpu.set_register(2, 0x1000)?;
+        kernel.dispatch_svc_with_memory(SVC_MAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
+        let _ = MemoryPermissions::READ;
+        Ok(())
+    }
+
+    #[test]
+    fn create_transfer_memory_svc_returns_a_live_handle() -> Result<(), Box<dyn Error>> {
+        use super::{MemoryHandle, SVC_CREATE_TRANSFER_MEMORY};
+        use switch1_memory::MemoryPermissions;
+
+        let mut kernel = Kernel::new(0);
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let source = 0x2000;
+        let output_handle = 0x100;
+        memory.write_u32(source, 0xCAFE_BABE)?;
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(0, output_handle)?;
+        cpu.set_register(1, source)?;
+        cpu.set_register(2, 0x1000)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut memory)?;
+
+        assert_eq!(cpu.register(0), Some(0));
+        let raw_handle = memory.read_u32(output_handle)?;
+        assert_ne!(raw_handle, 0);
+        let object = kernel.transfer_memory(MemoryHandle(raw_handle))
+            .ok_or("transfer-memory handle was not registered")?;
+        assert_eq!(object.size(), 0x1000);
+        assert_eq!(object.backing_pages(), 1);
+        assert_eq!(object.permissions(), MemoryPermissions::READ);
+        assert_eq!(memory.read_u32(source)?, 0xCAFE_BABE);
+        Ok(())
+    }
+
 }
