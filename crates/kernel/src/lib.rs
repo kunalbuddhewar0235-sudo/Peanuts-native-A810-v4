@@ -10833,7 +10833,9 @@ mod hipc_transport_tests {
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
         assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
         Ok(())
-        #[test]
+    }
+
+    #[test]
     fn cancel_synchronization_removes_queued_ipc_request_and_releases_quota()
     -> Result<(), Box<dyn Error>> {
         let server_process = process_id(1)?;
