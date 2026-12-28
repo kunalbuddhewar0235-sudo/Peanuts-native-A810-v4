@@ -3926,6 +3926,77 @@ impl Kernel {
         Ok(())
     }
 
+    fn deliver_ipc_request_to_server(
+        request: &mut KernelIpcRequest,
+        receive_list: &IpcReceiveListSpec,
+        tls_address: u64,
+        index_address: u64,
+        handle_index: usize,
+        server_memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        Self::map_ipc_buffers_to_server(request, server_memory)?;
+        let message_end = {
+            let hipc = ipc::HipcMessage::parse(&request.message)?;
+            hipc.raw_data_offset
+                .checked_add(hipc.raw_data.len())
+                .ok_or(KernelError::AllocationFailed)?
+        };
+        let message = request
+            .message
+            .get(..message_end)
+            .ok_or(KernelError::UnsupportedIpcDescriptors)?;
+        if let Err(error) = server_memory.write(tls_address, message) {
+            Self::release_server_ipc_mapping_state(request, server_memory)?;
+            return Err(error.into());
+        }
+        if let Err(error) = Self::map_ipc_pointer_buffers_to_server(
+            request,
+            receive_list,
+            tls_address,
+            server_memory,
+        ) {
+            Self::release_server_ipc_mapping_state(request, server_memory)?;
+            return Err(error);
+        }
+        let message = request
+            .message
+            .get(..message_end)
+            .ok_or(KernelError::UnsupportedIpcDescriptors)?;
+        if let Err(error) = server_memory
+            .write(tls_address, message)
+            .and_then(|()| server_memory.write_u32(index_address, handle_index as u32))
+        {
+            Self::release_server_ipc_mapping_state(request, server_memory)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn release_server_ipc_mapping_state(
+        request: &mut KernelIpcRequest,
+        server_memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(request.map_buffers.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
+        for buffer in &request.map_buffers {
+            if let Some(base) = buffer.server_base {
+                ranges.push((
+                    base,
+                    buffer.allocation_size,
+                    Self::ipc_target_memory_state(buffer.descriptor.transfer_attributes)?,
+                ));
+            }
+        }
+        server_memory.release_memory_states_atomic(&ranges)?;
+        for buffer in &mut request.map_buffers {
+            buffer.server_base = None;
+            buffer.server_address = None;
+        }
+        Ok(())
+    }
+
     fn collect_ipc_pointer_outputs(
         request: &KernelIpcRequest,
         response: &mut [u8],
@@ -4545,30 +4616,19 @@ impl Kernel {
                     .pending_requests
                     .pop_front()
                     .ok_or(KernelError::AllocationFailed)?;
-                if let Err(error) = Self::map_ipc_buffers_to_server(&mut request, memory)
-                    .and_then(|()| {
-                        Self::map_ipc_pointer_buffers_to_server(
-                            &mut request,
-                            &server_receive_list,
-                            tls_address,
-                            memory,
-                        )
-                    })
-                {
+                if let Err(error) = Self::deliver_ipc_request_to_server(
+                    &mut request,
+                    &server_receive_list,
+                    tls_address,
+                    index_address,
+                    index,
+                    memory,
+                ) {
                     self.release_ipc_buffer_mappings(&mut request, memory)?;
                     self.sessions[session_index]
                         .pending_requests
                         .push_front(request);
                     return Err(error);
-                }
-                if let Err(error) = memory
-                    .write(tls_address, &request.message)
-                    .and_then(|()| memory.write_u32(index_address, index as u32))
-                {
-                    self.sessions[session_index]
-                        .pending_requests
-                        .push_front(request);
-                    return Err(error.into());
                 }
                 self.sessions[session_index].active_request = Some(request);
                 cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
@@ -4741,36 +4801,23 @@ impl Kernel {
                     .active_request
                     .take()
                     .ok_or(KernelError::NoActiveSessionRequest)?;
-                let map_result = Self::map_ipc_buffers_to_server(&mut request, memory).and_then(|()| {
-                    Self::map_ipc_pointer_buffers_to_server(
-                        &mut request,
-                        &wait.receive_list,
-                        wait.tls_address,
-                        memory,
-                    )
-                });
-                self.sessions[session_index].active_request = Some(request);
-                if let Err(error) = map_result {
+                let delivery_result = Self::deliver_ipc_request_to_server(
+                    &mut request,
+                    &wait.receive_list,
+                    wait.tls_address,
+                    wait.index_address,
+                    usize::try_from(index).map_err(|_| KernelError::AllocationFailed)?,
+                    memory,
+                );
+                if let Err(error) = delivery_result {
                     if let Some(thread) = self.threads.get_mut(&handle) {
                         thread.pending_ipc_incoming = Some((request_id, index));
                         thread.pending_ipc_wait = Some(wait);
                     }
+                    self.sessions[session_index].active_request = Some(request);
                     return Err(error);
                 }
-                let request = self.sessions[session_index]
-                    .active_request
-                    .as_ref()
-                    .ok_or(KernelError::NoActiveSessionRequest)?;
-                let write_result = memory
-                    .write(wait.tls_address, &request.message)
-                    .and_then(|()| memory.write_u32(wait.index_address, index as u32));
-                if let Err(error) = write_result {
-                    if let Some(thread) = self.threads.get_mut(&handle) {
-                        thread.pending_ipc_incoming = Some((request_id, index));
-                        thread.pending_ipc_wait = Some(wait);
-                    }
-                    return Err(error.into());
-                }
+                self.sessions[session_index].active_request = Some(request);
             }
             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
         } else if let Some(response) = response {
