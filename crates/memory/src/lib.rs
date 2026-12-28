@@ -1137,7 +1137,7 @@ impl GuestMemory {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, PAGE_SIZE};
+    use super::{GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, SharedMemory, PAGE_SIZE};
     use std::error::Error;
 
     #[test]
@@ -1290,4 +1290,73 @@ mod tests {
             Err(MemoryError::InvalidGuestSize { .. })
         ));
     }
+    #[test]
+    fn shared_memory_is_coherent_across_guest_address_spaces() -> Result<(), Box<dyn Error>> {
+        let read_write = MemoryPermissions::from_bits(3).ok_or("invalid test permissions")?;
+        let shared = SharedMemory::try_new(PAGE_SIZE * 2, read_write, read_write)?;
+        let mut first = GuestMemory::try_new(0x20_000)?;
+        let mut second = GuestMemory::try_new(0x20_000)?;
+        let first_address = 0x4000;
+        let second_address = 0x8000;
+
+        first.map_shared_memory(first_address, &shared, read_write)?;
+        second.map_shared_memory(second_address, &shared, read_write)?;
+        first.write_u32(first_address, 0x1234_5678)?;
+        assert_eq!(second.read_u32(second_address)?, 0x1234_5678);
+        second.write_u32(second_address + 4, 0xCAFE_BABE)?;
+        assert_eq!(first.read_u32(first_address + 4)?, 0xCAFE_BABE);
+        assert!(first.query_region(first_address)?.is_shared_memory);
+
+        first.unmap_shared_memory(first_address, &shared)?;
+        assert_eq!(first.read_u32(first_address)?, 0);
+        assert_eq!(second.read_u32(second_address)?, 0x1234_5678);
+        second.unmap_shared_memory(second_address, &shared)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_memory_enforces_remote_permissions_and_mapping_identity() -> Result<(), Box<dyn Error>> {
+        let read_only = MemoryPermissions::READ;
+        let shared = SharedMemory::try_new(PAGE_SIZE, MemoryPermissions::ALL, read_only)?;
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x4000;
+
+        memory.map_shared_memory(address, &shared, read_only)?;
+        assert!(matches!(
+            memory.write_u8(address, 0xAA),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        memory.unmap_shared_memory(address, &shared)?;
+
+        let other = SharedMemory::try_new(PAGE_SIZE, MemoryPermissions::ALL, read_only)?;
+        memory.map_shared_memory(address, &shared, read_only)?;
+        assert!(matches!(
+            memory.unmap_shared_memory(address, &other),
+            Err(MemoryError::MappingConflict { .. })
+        ));
+        memory.unmap_shared_memory(address, &shared)?;
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_memory_retains_existing_backing_and_checks_rights() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x2000;
+        memory.write_u32(address, 0xAABB_CCDD)?;
+        let transfer = memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::READ)?;
+        assert_eq!(transfer.size(), PAGE_SIZE);
+        assert_eq!(transfer.backing_pages(), 1);
+        assert_eq!(transfer.permissions(), MemoryPermissions::READ);
+
+        assert!(matches!(
+            memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::ALL),
+            Err(MemoryError::MappingConflict { .. })
+        ));
+        assert!(matches!(
+            memory.create_transfer_memory(0x4000, PAGE_SIZE, MemoryPermissions::READ),
+            Err(MemoryError::UnbackedPage { .. })
+        ));
+        Ok(())
+    }
+
 }
