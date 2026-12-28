@@ -2691,8 +2691,6 @@ mod tests {
             MemoryHandle, RESULT_INVALID_HANDLE, SVC_CREATE_SHARED_MEMORY,
             SVC_MAP_SHARED_MEMORY, SVC_UNMAP_SHARED_MEMORY,
         };
-        use switch1_memory::MemoryPermissions;
-
         let mut kernel = Kernel::new(0);
         let mut memory = GuestMemory::try_new(0x20_000)?;
         let mut cpu = Aarch64Cpu::new(0);
@@ -2735,7 +2733,6 @@ mod tests {
         cpu.set_register(2, 0x1000)?;
         kernel.dispatch_svc_with_memory(SVC_MAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
-        let _ = MemoryPermissions::READ;
         Ok(())
     }
 
@@ -2760,8 +2757,9 @@ mod tests {
         assert_eq!(cpu.register(0), Some(0));
         let raw_handle = memory.read_u32(output_handle)?;
         assert_ne!(raw_handle, 0);
-        let object = kernel.transfer_memory(MemoryHandle(raw_handle))
-            .ok_or("transfer-memory handle was not registered")?;
+        let object = kernel
+            .transfer_memory(MemoryHandle(raw_handle))
+            .ok_or_else(|| std::io::Error::other("transfer-memory handle was not registered"))?;
         assert_eq!(object.size(), 0x1000);
         assert_eq!(object.backing_pages(), 1);
         assert_eq!(object.permissions(), MemoryPermissions::READ);
