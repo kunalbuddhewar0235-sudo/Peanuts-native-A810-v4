@@ -736,17 +736,20 @@ mod tests {
         encode(3, 32, &mut data);
         data[48..52].copy_from_slice(&CMIF_REQUEST_SIGNATURE.to_le_bytes());
 
-        let parsed = HipcMessage::parse(&data).expect("parse HIPC map descriptors");
-        assert_eq!(parsed.map_descriptors.len(), 3);
-        assert_eq!(parsed.map_descriptors[0].kind, MapDescriptorKind::Send);
-        assert_eq!(parsed.map_descriptors[1].kind, MapDescriptorKind::Receive);
-        assert_eq!(parsed.map_descriptors[2].kind, MapDescriptorKind::Exchange);
-        assert_eq!(parsed.map_descriptors[0].address, source_address);
-        assert_eq!(parsed.map_descriptors[1].size, size);
-        assert_eq!(parsed.map_descriptors[2].transfer_attributes, 3);
+        let receive_descriptor = {
+            let parsed = HipcMessage::parse(&data).expect("parse HIPC map descriptors");
+            assert_eq!(parsed.map_descriptors.len(), 3);
+            assert_eq!(parsed.map_descriptors[0].kind, MapDescriptorKind::Send);
+            assert_eq!(parsed.map_descriptors[1].kind, MapDescriptorKind::Receive);
+            assert_eq!(parsed.map_descriptors[2].kind, MapDescriptorKind::Exchange);
+            assert_eq!(parsed.map_descriptors[0].address, source_address);
+            assert_eq!(parsed.map_descriptors[1].size, size);
+            assert_eq!(parsed.map_descriptors[2].transfer_attributes, 3);
+            parsed.map_descriptors[1]
+        };
 
         let rewritten = 0x0A_1234_5000_u64;
-        rewrite_map_descriptor_address(&mut data, &parsed.map_descriptors[1], rewritten)
+        rewrite_map_descriptor_address(&mut data, &receive_descriptor, rewritten)
             .expect("rewrite descriptor address");
         let reparsed = HipcMessage::parse(&data).expect("parse rewritten descriptor");
         assert_eq!(reparsed.map_descriptors[1].address, rewritten);
