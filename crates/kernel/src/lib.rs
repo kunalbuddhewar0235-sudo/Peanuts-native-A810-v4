@@ -6748,7 +6748,9 @@ mod resource_limit_lifecycle_tests {
 
         let mut memory = GuestMemory::try_new(0x10_000)?;
         memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        memory.write_u32(0x2000, 0xCAFE_BABE)?;
         memory.reserve_memory_state(0x4000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        memory.write_u32(0x4000, 0xABCD_EF01)?;
 
         cpu.set_register(1, 0x2000)?;
         cpu.set_register(2, PAGE_SIZE as u64)?;
