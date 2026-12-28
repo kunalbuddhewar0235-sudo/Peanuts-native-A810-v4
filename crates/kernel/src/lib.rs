@@ -901,7 +901,8 @@ impl Kernel {
         let region = memory.query_region(address)?;
         let heap_end = self.heap_base.saturating_add(self.heap_size);
         let (base, size, memory_type) = if region.is_mapped_alias {
-            (region.base_address, region.size, 0x0000_0007_u32)
+            // Switch 2.0.0+ MapMemory targets the stack region (MemoryType 0x0B).
+            (region.base_address, region.size, 0x0000_000B_u32)
         } else if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
             (
                 region.base_address.max(self.heap_base),
