@@ -53,6 +53,10 @@ pub const MEMORY_STATE_SHARED_TRANSFERRED: u32 = 0x005C_38_0E;
 pub const MEMORY_STATE_FLAG_CAN_REPROTECT: u32 = 1 << 8;
 /// State flag permitting SetMemoryAttribute.
 pub const MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
+/// State flag permitting MapMemory source use.
+pub const MEMORY_STATE_FLAG_MAP_ALLOWED: u32 = 1 << 15;
+/// State flag permitting CreateTransferMemory source use.
+pub const MEMORY_STATE_FLAG_TRANSFER_ALLOWED: u32 = 1 << 17;
 
 /// A half-open guest virtual-address range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +636,13 @@ impl GuestMemory {
                     actual: self.page_memory_state[page],
                 });
             }
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_TRANSFER_ALLOWED == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_TRANSFER_ALLOWED,
+                    actual: self.page_memory_state[page],
+                });
+            }
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
@@ -1092,6 +1103,13 @@ impl GuestMemory {
                 })?;
             if frame >= self.physical_pages.len() {
                 return Err(MemoryError::BackingStoreInvariant);
+            }
+            if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_MAP_ALLOWED == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: source + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_MAP_ALLOWED,
+                    actual: self.page_memory_state[source_page],
+                });
             }
             if self.page_mapping_source[source_page] != NO_MAPPING
                 || self.page_mapping_destination[source_page] != NO_MAPPING
