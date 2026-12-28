@@ -1747,52 +1747,6 @@ impl Kernel {
                 }
                 Ok(SvcAction::Returned)
             }
-            SVC_MAP_TRANSFER_MEMORY => {
-                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
-                let address = cpu.register(1).unwrap_or_default();
-                let size =
-                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
-                let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
-                let Some(memory) = memory.as_deref_mut() else {
-                    return Err(KernelError::MemoryUnavailable);
-                };
-                let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
-                    if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
-                        .filter(|_| raw_permissions <= 7)
-                    {
-                        memory
-                            .map_transfer_memory(address, &transfer, size, permissions)
-                            .map_or_else(
-                                |error| Self::memory_result_code(&error),
-                                |_| RESULT_SUCCESS,
-                            )
-                    } else {
-                        0xD801
-                    }
-                } else {
-                    RESULT_INVALID_HANDLE
-                };
-                cpu.set_register(0, u64::from(result))?;
-                Ok(SvcAction::Returned)
-            }
-            SVC_UNMAP_TRANSFER_MEMORY => {
-                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
-                let address = cpu.register(1).unwrap_or_default();
-                let size =
-                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
-                let Some(memory) = memory.as_deref_mut() else {
-                    return Err(KernelError::MemoryUnavailable);
-                };
-                let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
-                    memory
-                        .unmap_transfer_memory(address, &transfer, size)
-                        .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
-                } else {
-                    RESULT_INVALID_HANDLE
-                };
-                cpu.set_register(0, u64::from(result))?;
-                Ok(SvcAction::Returned)
-            }
             SVC_CLOSE_HANDLE => {
                 let raw_handle = cpu.register(0).unwrap_or_default() as u32;
                 let handle = MemoryHandle(raw_handle);
