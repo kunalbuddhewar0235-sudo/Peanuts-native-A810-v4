@@ -633,6 +633,7 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
+                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -668,6 +669,7 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
+                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -1046,6 +1048,15 @@ impl GuestMemory {
             });
         }
 
+        if let Some(stack_region) = self.layout.stack_region
+            && !stack_region.contains(destination, length as u64)
+        {
+            return Err(MemoryError::InvalidMemoryState {
+                address: destination,
+                expected: MEMORY_STATE_STACK,
+                actual: MEMORY_STATE_FREE,
+            });
+        }
         let page_count = length / PAGE_SIZE;
         let source_first =
             usize::try_from(source / PAGE_SIZE as u64).map_err(|_| MemoryError::AddressOverflow)?;
@@ -1088,7 +1099,9 @@ impl GuestMemory {
             let destination_frame = self.segments[destination_segment]
                 .as_ref()
                 .and_then(|segment| segment[destination_index]);
-            if destination_frame.is_some() {
+            if destination_frame.is_some()
+                || self.page_memory_state[destination_page] != MEMORY_STATE_FREE
+            {
                 return Err(MemoryError::MappingConflict {
                     address: destination + (offset * PAGE_SIZE) as u64,
                 });
@@ -1144,6 +1157,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = Some(frame);
             self.page_permissions[destination_page] = source_permissions;
             self.page_attributes[destination_page] = source_attributes;
+            self.page_memory_state[destination_page] = MEMORY_STATE_STACK;
             self.page_mapping_source[destination_page] = source_page as u32;
             self.page_mapping_destination[source_page] = destination_page as u32;
             self.page_saved_permissions[source_page] = source_permissions;
@@ -1186,7 +1200,8 @@ impl GuestMemory {
         for offset in 0..page_count {
             let source_page = source_first + offset;
             let destination_page = destination_first + offset;
-            if self.page_mapping_source[destination_page]
+            if self.page_memory_state[destination_page] != MEMORY_STATE_STACK
+                || self.page_mapping_source[destination_page]
                 != u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?
                 || self.page_mapping_destination[source_page]
                     != u32::try_from(destination_page).map_err(|_| MemoryError::AddressOverflow)?
@@ -1222,6 +1237,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = None;
             self.page_permissions[destination_page] = MemoryPermissions::ALL.bits();
             self.page_attributes[destination_page] = 0;
+            self.page_memory_state[destination_page] = MEMORY_STATE_FREE;
             self.page_mapping_source[destination_page] = NO_MAPPING;
 
             self.page_permissions[source_page] = self.page_saved_permissions[source_page];
@@ -1358,6 +1374,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = Some(frame);
             self.page_permissions[page] = permissions.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_SHARED;
             self.page_shared_memory[page] = shared.id;
         }
         self.active_physical_pages = new_active_count;
@@ -1384,7 +1401,8 @@ impl GuestMemory {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
-            if self.page_shared_memory[page] != shared.id {
+            if self.page_memory_state[page] != MEMORY_STATE_SHARED
+                || self.page_shared_memory[page] != shared.id {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
                 });
@@ -1426,6 +1444,7 @@ impl GuestMemory {
             self.free_physical_pages.push(frame);
             self.page_permissions[page] = MemoryPermissions::ALL.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
             self.page_shared_memory[page] = 0;
         }
         self.active_physical_pages = new_active_count;
@@ -1543,6 +1562,11 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = Some(frame);
             self.page_permissions[page] = permissions.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = if transfer.permissions.bits() == 0 {
+                MEMORY_STATE_TRANSFER_ISOLATED
+            } else {
+                MEMORY_STATE_SHARED_TRANSFERRED
+            };
             self.page_transfer_mapping[page] = transfer.id;
         }
         self.active_physical_pages = new_active_count;
@@ -1578,7 +1602,13 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         for offset in 0..page_count {
             let page = first_page + offset;
-            if self.page_transfer_mapping[page] != transfer.id {
+            let expected_state = if transfer.permissions.bits() == 0 {
+                MEMORY_STATE_TRANSFER_ISOLATED
+            } else {
+                MEMORY_STATE_SHARED_TRANSFERRED
+            };
+            if self.page_memory_state[page] != expected_state
+                || self.page_transfer_mapping[page] != transfer.id {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
                 });
@@ -1616,6 +1646,7 @@ impl GuestMemory {
             self.free_physical_pages.push(frame);
             self.page_permissions[page] = MemoryPermissions::ALL.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
             self.page_transfer_mapping[page] = 0;
         }
         self.active_physical_pages = new_active_count;
@@ -1813,6 +1844,7 @@ impl GuestMemory {
         let is_shared_memory = self.page_shared_memory[page] != 0;
         let is_transfer_memory =
             self.page_transfer_memory[page] != 0 || self.page_transfer_mapping[page] != 0;
+        let memory_state = self.page_memory_state[page];
 
         let mut first = page;
         while first > 0
@@ -1824,6 +1856,7 @@ impl GuestMemory {
             && ((self.page_transfer_memory[first - 1] != 0)
                 || (self.page_transfer_mapping[first - 1] != 0))
                 == is_transfer_memory
+            && self.page_memory_state[first - 1] == memory_state
         {
             first -= 1;
         }
@@ -1838,6 +1871,7 @@ impl GuestMemory {
             && ((self.page_transfer_memory[end_page] != 0)
                 || (self.page_transfer_mapping[end_page] != 0))
                 == is_transfer_memory
+            && self.page_memory_state[end_page] == memory_state
         {
             end_page += 1;
         }
@@ -1856,6 +1890,7 @@ impl GuestMemory {
             is_protected_source,
             is_shared_memory,
             is_transfer_memory,
+            memory_state,
         })
     }
 
