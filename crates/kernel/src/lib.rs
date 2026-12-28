@@ -4374,6 +4374,7 @@ impl Kernel {
             map_descriptors,
             pointer_descriptors,
             client_receive_list,
+            domain,
         ) = {
             let hipc = ipc::HipcMessage::parse(&message)?;
             if !matches!(hipc.message_type, 1 | 6) {
@@ -4383,7 +4384,20 @@ impl Kernel {
                     },
                 ));
             }
-            let _cmif = ipc::CmifRequest::parse(&hipc)?;
+            let cmif = ipc::CmifRequest::parse(&hipc)?;
+            let domain = if cmif.is_domain {
+                Some(KernelIpcDomainRequest {
+                    target_object_id: cmif
+                        .domain_object_id
+                        .ok_or(KernelError::UnsupportedIpcDescriptors)?,
+                    request_kind: cmif
+                        .domain_request_kind
+                        .ok_or(KernelError::UnsupportedIpcDescriptors)?,
+                    input_objects: cmif.domain_input_objects.clone(),
+                })
+            } else {
+                None
+            };
             (
                 hipc.copy_handles.clone(),
                 hipc.copy_handle_offsets.clone(),
@@ -4392,6 +4406,7 @@ impl Kernel {
                 hipc.map_descriptors.clone(),
                 hipc.pointer_descriptors.clone(),
                 Self::ipc_receive_list_spec(&hipc)?,
+                domain,
             )
         };
         let session_index = self
@@ -4407,6 +4422,31 @@ impl Kernel {
             })?;
         if !self.sessions[session_index].server_open {
             return Err(KernelError::SessionRemoteClosed);
+        }
+        if let Some(domain_request) = domain.as_ref() {
+            let session = &self.sessions[session_index];
+            if !session.domain_enabled {
+                return Err(KernelError::SessionNotInDomain {
+                    handle: session_handle,
+                });
+            }
+            if !session
+                .domain_objects
+                .contains(&domain_request.target_object_id)
+            {
+                return Err(KernelError::InvalidDomainObjectId {
+                    session_handle,
+                    object_id: domain_request.target_object_id,
+                });
+            }
+            for object_id in &domain_request.input_objects {
+                if !session.domain_objects.contains(object_id) {
+                    return Err(KernelError::InvalidDomainObjectId {
+                        session_handle,
+                        object_id: *object_id,
+                    });
+                }
+            }
         }
         self.sessions[session_index]
             .pending_requests
@@ -4464,6 +4504,7 @@ impl Kernel {
             client_thread: Some(client_thread),
             client_tls_address: tls_address,
             message,
+            domain,
             map_buffers,
             pointer_buffers,
             client_receive_list,
