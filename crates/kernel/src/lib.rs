@@ -1370,6 +1370,7 @@ impl Kernel {
                             self.transfer_memories.remove(&handle);
                             RESULT_SUCCESS
                         }
+                        Err(MemoryError::MappingConflict { .. }) => RESULT_INVALID_STATE,
                         Err(error) => Self::memory_result_code(&error),
                     }
                 } else if let Some(shared) = self.shared_memories.get(&handle) {
