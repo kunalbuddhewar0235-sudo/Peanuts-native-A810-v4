@@ -3536,6 +3536,10 @@ impl Kernel {
         allocated
             .try_reserve_exact(request.map_buffers.len())
             .map_err(|_| KernelError::AllocationFailed)?;
+        let mut release_ranges = Vec::new();
+        release_ranges
+            .try_reserve_exact(request.map_buffers.len())
+            .map_err(|_| KernelError::AllocationFailed)?;
 
         let result = (|| {
             for (index, buffer) in request.map_buffers.iter_mut().enumerate() {
@@ -3546,6 +3550,7 @@ impl Kernel {
                 let base =
                     server_memory.reserve_highest_free_range(buffer.allocation_size, state)?;
                 allocated.push((index, base, buffer.allocation_size, state));
+                release_ranges.push((base, buffer.allocation_size, state));
                 let server_address = base.checked_add(buffer.client_offset as u64).ok_or(
                     KernelError::IpcBufferOutOfRange {
                         address: base,
@@ -3573,12 +3578,7 @@ impl Kernel {
         })();
 
         if let Err(error) = result {
-            let mut release_ranges = Vec::new();
-            release_ranges
-                .try_reserve_exact(allocated.len())
-                .map_err(|_| KernelError::AllocationFailed)?;
-            for (index, base, size, state) in allocated {
-                release_ranges.push((base, size, state));
+            for (index, _, _, _) in allocated {
                 let buffer = &mut request.map_buffers[index];
                 buffer.server_base = None;
                 buffer.server_address = None;

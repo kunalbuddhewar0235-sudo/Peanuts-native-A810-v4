@@ -912,12 +912,12 @@ impl GuestMemory {
                 let page = (page_address / PAGE_SIZE as u64) as usize;
                 let segment_index = page / PAGES_PER_SEGMENT;
                 let page_index = page % PAGES_PER_SEGMENT;
-                if let Some(segment) = self.segments[segment_index].as_mut() {
-                    if let Some(frame) = segment[page_index] {
-                        segment[page_index] = None;
-                        self.physical_pages[frame] = empty_backing_page();
-                        self.free_physical_pages.push(frame);
-                    }
+                if let Some(segment) = self.segments[segment_index].as_mut()
+                    && let Some(frame) = segment[page_index]
+                {
+                    segment[page_index] = None;
+                    self.physical_pages[frame] = empty_backing_page();
+                    self.free_physical_pages.push(frame);
                 }
                 self.page_permissions[page] = MemoryPermissions::ALL.bits();
                 self.page_attributes[page] = 0;
