@@ -939,6 +939,7 @@ struct KernelIpcRequest {
     client_buffer_address: u64,
     client_buffer_size: usize,
     async_event_handle: Option<EventHandle>,
+    client_cancelled: bool,
     message: Vec<u8>,
     domain: Option<KernelIpcDomainRequest>,
     map_buffers: Vec<KernelIpcMapBuffer>,
@@ -3018,13 +3019,11 @@ impl Kernel {
                     thread.pending_wait = None;
                     thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
                 }
-            } else if timed_out_state == Some(ThreadState::Waiting(WaitReason::Ipc))
-                && let Some(thread) = self.threads.get_mut(handle)
-            {
-                thread.pending_ipc_wait = None;
-                thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
+            } else if timed_out_state == Some(ThreadState::Waiting(WaitReason::Ipc)) {
+                self.interrupt_ipc_wait(*handle, RESULT_TIMEOUT)?;
+            } else {
+                self.wake_thread(*handle)?;
             }
-            self.wake_thread(*handle)?;
         }
         Ok(expired)
     }
@@ -4694,6 +4693,7 @@ impl Kernel {
             client_buffer_address,
             client_buffer_size,
             async_event_handle,
+            client_cancelled: false,
             message,
             domain,
             map_buffers,
@@ -4849,8 +4849,11 @@ impl Kernel {
                 .active_request
                 .take()
                 .ok_or(KernelError::NoActiveSessionRequest)?;
-            let client_thread = request.client_thread;
-            if let Some(client_thread) = client_thread {
+            if request.client_cancelled {
+                self.release_ipc_buffer_mappings(&mut request, memory)?;
+            } else {
+                let client_thread = request.client_thread;
+                if let Some(client_thread) = client_thread {
                 let client_valid = self.threads.get(&client_thread).is_some_and(|client| {
                     client.state == ThreadState::Waiting(WaitReason::Ipc)
                         && client.process_id == request.client_process_id
@@ -4941,6 +4944,7 @@ impl Kernel {
                         event_handle: event,
                     });
                 self.signal_event(event)?;
+            }
             }
         }
 
@@ -7151,8 +7155,67 @@ impl Kernel {
         }
     }
 
+    fn interrupt_ipc_wait(
+        &mut self,
+        handle: ThreadHandle,
+        result: u32,
+    ) -> Result<(), KernelError> {
+        let server_waiting = self
+            .threads
+            .get(&handle)
+            .is_some_and(|thread| thread.pending_ipc_wait.is_some());
+        if server_waiting {
+            if let Some(thread) = self.threads.get_mut(&handle) {
+                thread.pending_ipc_wait = None;
+                thread.pending_ipc_incoming = None;
+                thread.pending_svc_result = Some((result, 0));
+                thread.wake_deadline_ns = None;
+            }
+            self.wake_thread(handle)?;
+            return Ok(());
+        }
+
+        let mut removed_request = None;
+        for session in &mut self.sessions {
+            if let Some(index) = session
+                .pending_requests
+                .iter()
+                .position(|request| request.client_thread == Some(handle))
+            {
+                removed_request = session.pending_requests.remove(index);
+                break;
+            }
+            if let Some(request) = session.active_request.as_mut()
+                && request.client_thread == Some(handle)
+            {
+                request.client_cancelled = true;
+                break;
+            }
+        }
+        if let Some(request) = removed_request
+            && request.ipc_charge_bytes != 0
+        {
+            self.release_process_memory(
+                request.server_process_id,
+                ProcessMemoryClass::Ipc,
+                request.ipc_charge_bytes,
+            )?;
+        }
+        if let Some(thread) = self.threads.get_mut(&handle) {
+            thread.pending_ipc_wait = None;
+            thread.pending_ipc_incoming = None;
+            thread.pending_svc_result = Some((result, 0));
+            thread.wake_deadline_ns = None;
+        }
+        self.wake_thread(handle)?;
+        Ok(())
+    }
+
     fn cancel_synchronization(&mut self, handle: ThreadHandle) -> Result<(), KernelError> {
         let state = self.thread(handle)?.state;
+        if state == ThreadState::Waiting(WaitReason::Ipc) {
+            return self.interrupt_ipc_wait(handle, RESULT_INTERRUPTED);
+        }
         let is_waiting = self
             .threads
             .get(&handle)
