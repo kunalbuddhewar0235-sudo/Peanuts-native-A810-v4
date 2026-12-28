@@ -8,7 +8,7 @@
 
 use core::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Maximum supported guest address space (4 GiB).
 pub const MAX_GUEST_ADDRESS_SPACE: u64 = 4 * 1024 * 1024 * 1024;
@@ -19,6 +19,13 @@ pub const PAGES_PER_SEGMENT: usize = 1024;
 
 type Page = Arc<RwLock<Vec<u8>>>;
 type Segment = Vec<Option<usize>>;
+static EMPTY_BACKING_PAGE: OnceLock<Page> = OnceLock::new();
+
+fn empty_backing_page() -> Page {
+    EMPTY_BACKING_PAGE
+        .get_or_init(|| Arc::new(RwLock::new(Vec::new())))
+        .clone()
+}
 const NO_MAPPING: u32 = u32::MAX;
 static NEXT_MEMORY_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -228,6 +235,8 @@ pub struct GuestMemory {
     guest_size: u64,
     segments: Vec<Option<Segment>>,
     physical_pages: Vec<Page>,
+    free_physical_pages: Vec<usize>,
+    active_physical_pages: usize,
     page_permissions: Vec<u8>,
     page_attributes: Vec<u8>,
     page_mapping_source: Vec<u32>,
@@ -413,6 +422,8 @@ impl GuestMemory {
             guest_size,
             segments,
             physical_pages: Vec::new(),
+            free_physical_pages: Vec::new(),
+            active_physical_pages: 0,
             page_permissions,
             page_attributes,
             page_mapping_source,
@@ -432,7 +443,7 @@ impl GuestMemory {
 
     /// Returns the number of physically backed 4 KiB pages.
     pub fn resident_pages(&self) -> usize {
-        self.physical_pages.len()
+        self.active_physical_pages
     }
 
     /// Returns the number of guest virtual pages that alias an existing frame.
@@ -579,18 +590,30 @@ impl GuestMemory {
             }
         }
 
+        let new_frame_count = pending_pages.len().saturating_sub(self.free_physical_pages.len());
         self.physical_pages
-            .try_reserve_exact(pending_pages.len())
+            .try_reserve_exact(new_frame_count)
             .map_err(|_| MemoryError::AllocationFailed)?;
+        let new_active_count = self
+            .active_physical_pages
+            .checked_add(pending_pages.len())
+            .ok_or(MemoryError::AllocationFailed)?;
 
         for (segment_index, page_index, page) in pending_pages {
-            let frame_index = self.physical_pages.len();
-            self.physical_pages.push(page);
+            let frame_index = if let Some(reusable) = self.free_physical_pages.pop() {
+                self.physical_pages[reusable] = page;
+                reusable
+            } else {
+                let frame_index = self.physical_pages.len();
+                self.physical_pages.push(page);
+                frame_index
+            };
             let Some(segment) = self.segments[segment_index].as_mut() else {
                 return Err(MemoryError::BackingStoreInvariant);
             };
             segment[page_index] = Some(frame_index);
         }
+        self.active_physical_pages = new_active_count;
         for (frame, data) in pending_shared_pages {
             let backing = self.physical_pages.get(frame)
                 .ok_or(MemoryError::BackingStoreInvariant)?;
@@ -956,12 +979,17 @@ impl GuestMemory {
                 pending_segments.push((index, segment));
             }
         }
+        let new_frame_count = page_count.saturating_sub(self.free_physical_pages.len());
         self.physical_pages
-            .try_reserve_exact(page_count)
+            .try_reserve_exact(new_frame_count)
             .map_err(|_| MemoryError::AllocationFailed)?;
         self.shared_mappings
             .try_reserve(1)
             .map_err(|_| MemoryError::AllocationFailed)?;
+        let new_active_count = self
+            .active_physical_pages
+            .checked_add(page_count)
+            .ok_or(MemoryError::AllocationFailed)?;
         shared
             .active_mappings
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1))
@@ -975,8 +1003,14 @@ impl GuestMemory {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
-            let frame = self.physical_pages.len();
-            self.physical_pages.push(Arc::clone(&shared.pages[offset]));
+            let frame = if let Some(reusable) = self.free_physical_pages.pop() {
+                self.physical_pages[reusable] = Arc::clone(&shared.pages[offset]);
+                reusable
+            } else {
+                let frame = self.physical_pages.len();
+                self.physical_pages.push(Arc::clone(&shared.pages[offset]));
+                frame
+            };
             self.segments[segment_index]
                 .as_mut()
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = Some(frame);
@@ -984,6 +1018,7 @@ impl GuestMemory {
             self.page_attributes[page] = 0;
             self.page_shared_memory[page] = shared.id;
         }
+        self.active_physical_pages = new_active_count;
         Ok(())
     }
 
@@ -999,23 +1034,32 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
 
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(page_count).map_err(|_| MemoryError::AllocationFailed)?;
         for offset in 0..page_count {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
-            if self.page_shared_memory[page] != shared.id
-                || self.segments[segment_index].as_ref()
-                    .and_then(|segment| segment[page_index]).is_none()
-            {
+            if self.page_shared_memory[page] != shared.id {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
                 });
             }
+            let frame = self.segments[segment_index].as_ref()
+                .and_then(|segment| segment[page_index])
+                .ok_or(MemoryError::BackingStoreInvariant)?;
+            frames.push(frame);
         }
 
         let mapping_index = self.shared_mappings
             .iter()
             .position(|mapping| mapping.id == shared.id)
+            .ok_or(MemoryError::BackingStoreInvariant)?;
+        self.free_physical_pages
+            .try_reserve(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        let new_active_count = self.active_physical_pages
+            .checked_sub(page_count)
             .ok_or(MemoryError::BackingStoreInvariant)?;
         shared
             .active_mappings
@@ -1029,10 +1073,13 @@ impl GuestMemory {
             self.segments[segment_index]
                 .as_mut()
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = None;
+            self.physical_pages[frames[offset]] = empty_backing_page();
+            self.free_physical_pages.push(frames[offset]);
             self.page_permissions[page] = MemoryPermissions::ALL.bits();
             self.page_attributes[page] = 0;
             self.page_shared_memory[page] = 0;
         }
+        self.active_physical_pages = new_active_count;
         Ok(())
     }
 
