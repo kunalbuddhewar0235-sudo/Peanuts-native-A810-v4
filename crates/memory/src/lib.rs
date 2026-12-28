@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Maximum supported guest address space (4 GiB).
@@ -246,6 +246,7 @@ pub struct SharedMemory {
     pages: Arc<Vec<Page>>,
     owner_permissions: MemoryPermissions,
     remote_permissions: MemoryPermissions,
+    active_mappings: Arc<AtomicUsize>,
 }
 
 impl SharedMemory {
@@ -277,6 +278,7 @@ impl SharedMemory {
             pages: Arc::new(pages),
             owner_permissions,
             remote_permissions,
+            active_mappings: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -291,6 +293,11 @@ impl SharedMemory {
 
     /// Returns the stable identity of this in-process memory object.
     pub const fn object_id(&self) -> u64 { self.id }
+
+    /// Returns the number of active mappings across address spaces.
+    pub fn mapping_count(&self) -> usize {
+        self.active_mappings.load(Ordering::Relaxed)
+    }
 }
 
 /// A transfer-memory capability retaining references to an existing guest range.
@@ -877,8 +884,28 @@ impl GuestMemory {
         shared: &SharedMemory,
         permissions: MemoryPermissions,
     ) -> Result<(), MemoryError> {
+        self.map_shared_memory_with_limit(address, shared, permissions, shared.remote_permissions)
+    }
+
+    /// Maps a shared-memory object using the creator's local permission mask.
+    pub fn map_shared_memory_as_owner(
+        &mut self,
+        address: u64,
+        shared: &SharedMemory,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        self.map_shared_memory_with_limit(address, shared, permissions, shared.owner_permissions)
+    }
+
+    fn map_shared_memory_with_limit(
+        &mut self,
+        address: u64,
+        shared: &SharedMemory,
+        permissions: MemoryPermissions,
+        permission_limit: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
         let length = shared.size;
-        if permissions.bits() & !shared.remote_permissions.bits() != 0 {
+        if permissions.bits() & !permission_limit.bits() != 0 {
             return Err(MemoryError::InvalidPermission { bits: u32::from(permissions.bits()) });
         }
         self.validate_page_range(address, length)?;
@@ -894,6 +921,7 @@ impl GuestMemory {
                 || self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
+                || self.page_transfer_memory[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -918,6 +946,10 @@ impl GuestMemory {
         }
         self.physical_pages
             .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        shared
+            .active_mappings
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1))
             .map_err(|_| MemoryError::AllocationFailed)?;
 
         for (index, segment) in pending_segments {
@@ -965,6 +997,10 @@ impl GuestMemory {
             }
         }
 
+        shared
+            .active_mappings
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+            .map_err(|_| MemoryError::BackingStoreInvariant)?;
         for offset in 0..page_count {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
@@ -989,7 +1025,7 @@ impl GuestMemory {
         length: usize,
         permissions: MemoryPermissions,
     ) -> Result<TransferMemory, MemoryError> {
-        if permissions.bits() & MemoryPermissions::EXECUTE.bits() != 0 {
+        if !matches!(permissions.bits(), 0 | 1 | 3) {
             return Err(MemoryError::InvalidPermission {
                 bits: u32::from(permissions.bits()),
             });
