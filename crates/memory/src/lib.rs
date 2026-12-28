@@ -22,11 +22,19 @@ type Segment = Vec<Option<Page>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryError {
     /// The requested guest address-space size is zero or exceeds 4 GiB.
-    InvalidGuestSize { requested: u64 },
+    InvalidGuestSize {
+        /// Requested guest address-space size in bytes.
+        requested: u64,
+    },
     /// An address or range calculation overflowed.
     AddressOverflow,
     /// A requested range is outside the configured guest address space.
-    OutOfBounds { address: u64, length: usize },
+    OutOfBounds {
+        /// Starting guest address of the rejected range.
+        address: u64,
+        /// Number of bytes requested.
+        length: usize,
+    },
     /// Host allocation for guest-memory metadata or a page failed.
     AllocationFailed,
     /// An internal page-table invariant was violated.
@@ -165,14 +173,19 @@ impl GuestMemory {
 
         let first_segment = first_page / PAGES_PER_SEGMENT;
         let last_segment = last_page / PAGES_PER_SEGMENT;
-        for segment_index in first_segment..=last_segment {
-            if self.segments[segment_index].is_none() {
+        for segment_slot in self
+            .segments
+            .iter_mut()
+            .take(last_segment + 1)
+            .skip(first_segment)
+        {
+            if segment_slot.is_none() {
                 let mut segment = Vec::new();
                 segment
                     .try_reserve_exact(PAGES_PER_SEGMENT)
                     .map_err(|_| MemoryError::AllocationFailed)?;
                 segment.resize_with(PAGES_PER_SEGMENT, || None);
-                self.segments[segment_index] = Some(segment);
+                *segment_slot = Some(segment);
             }
         }
 
