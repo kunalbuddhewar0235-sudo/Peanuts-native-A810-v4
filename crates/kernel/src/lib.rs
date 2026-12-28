@@ -200,8 +200,6 @@ struct ProcessWideKeyWaiter {
     tag: u32,
 }
 
-/// A typed handle for a kernel-managed memory object.
-
 /// Typed guest-visible handle to a Horizon ResourceLimit object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceLimitHandle(u32);
@@ -2806,35 +2804,33 @@ impl Kernel {
         if let Err(error) =
             memory.resize_memory_state(heap_base, old_length, new_length, MEMORY_STATE_HEAP)
         {
-            if growth != 0 {
-                if self.memory_pools.release(pool, growth).is_err()
+            if growth != 0
+                && (self.memory_pools.release(pool, growth).is_err()
                     || self
                         .adjust_process_resource_limit(
                             process_id,
                             LimitableResource::PhysicalMemoryMax,
                             -i64::try_from(growth).unwrap_or(i64::MAX),
                         )
-                        .is_err()
-                {
-                    return 0xCE01;
-                }
+                        .is_err())
+            {
+                return 0xCE01;
             }
             return Self::memory_result_code(&error);
         }
         self.processes[process_index].heap_base = heap_base;
         self.processes[process_index].heap_size = requested;
-        if shrink != 0 {
-            if self.memory_pools.release(pool, shrink).is_err()
+        if shrink != 0
+            && (self.memory_pools.release(pool, shrink).is_err()
                 || self
                     .adjust_process_resource_limit(
                         process_id,
                         LimitableResource::PhysicalMemoryMax,
                         -i64::try_from(shrink).unwrap_or(i64::MAX),
                     )
-                    .is_err()
-            {
-                return 0xCE01;
-            }
+                    .is_err())
+        {
+            return 0xCE01;
         }
         RESULT_SUCCESS
     }
