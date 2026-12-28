@@ -2340,9 +2340,10 @@ impl Kernel {
             (session.server_process_id == id && session.server_open)
                 || (session.client_process_id == id && session.client_open)
         });
-        let has_open_port = self.ports.iter().any(|port| {
-            port.owner_process_id == id && (port.server_open || port.client_open)
-        });
+        let has_open_port = self
+            .ports
+            .iter()
+            .any(|port| port.owner_process_id == id && (port.server_open || port.client_open));
         let has_open_resource_limit = self
             .resource_limits
             .iter()
@@ -3182,7 +3183,9 @@ impl Kernel {
             .filter(|thread| {
                 thread.process_id == server_process_id
                     && thread.state == ThreadState::Waiting(WaitReason::Ipc)
-                    && thread.pending_ipc_wait.as_ref()
+                    && thread
+                        .pending_ipc_wait
+                        .as_ref()
                         .is_some_and(|wait| wait.handles.contains(&server_port_handle))
             })
             .min_by_key(|thread| (thread.priority, thread.ready_order))
@@ -3192,7 +3195,11 @@ impl Kernel {
                 .threads
                 .get(&server_thread)
                 .and_then(|thread| thread.pending_ipc_wait.as_ref())
-                .and_then(|wait| wait.handles.iter().position(|handle| *handle == server_port_handle))
+                .and_then(|wait| {
+                    wait.handles
+                        .iter()
+                        .position(|handle| *handle == server_port_handle)
+                })
                 .ok_or(KernelError::AllocationFailed)?;
             if let Some(thread) = self.threads.get_mut(&server_thread) {
                 thread.pending_ipc_incoming = Some((0, Vec::new(), wait_index as u64));
@@ -3614,7 +3621,9 @@ impl Kernel {
             let thread = self
                 .threads
                 .get_mut(&handle)
-                .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: handle.raw(),
+                })?;
             (
                 thread.pending_ipc_incoming.take(),
                 thread.pending_ipc_response.take(),
@@ -4773,9 +4782,11 @@ impl Kernel {
                     }
                 } else if self.sessions.iter().any(|session| {
                     (session.server_process_id == self.current_process_id
-                        && session.server_handle == raw_handle && session.server_open)
+                        && session.server_handle == raw_handle
+                        && session.server_open)
                         || (session.client_process_id == self.current_process_id
-                            && session.client_handle == raw_handle && session.client_open)
+                            && session.client_handle == raw_handle
+                            && session.client_open)
                 }) {
                     match self.close_session_handle(raw_handle) {
                         Ok(()) => RESULT_SUCCESS,
@@ -8080,13 +8091,12 @@ mod session_resource_limit_tests {
     }
 }
 
-
 #[cfg(test)]
 mod hipc_transport_tests {
     use super::{
-        Aarch64Cpu, Kernel, ProcessId, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT,
-        SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE, SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
-        RESULT_SUCCESS, RESULT_TIMEOUT,
+        Aarch64Cpu, Kernel, ProcessId, RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION,
+        SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE,
+        SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
     };
     use std::error::Error;
     use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, PAGE_SIZE};
@@ -8118,8 +8128,8 @@ mod hipc_transport_tests {
     }
 
     #[test]
-    fn named_port_svc_uses_pointer_outputs_and_accepts_remote_client()
-    -> Result<(), Box<dyn Error>> {
+    fn named_port_svc_uses_pointer_outputs_and_accepts_remote_client() -> Result<(), Box<dyn Error>>
+    {
         let server_process = process_id(1)?;
         let client_process = process_id(2)?;
         let mut kernel = Kernel::new(0);
