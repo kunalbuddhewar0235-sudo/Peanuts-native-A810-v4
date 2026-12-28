@@ -402,11 +402,11 @@ impl Kernel {
     pub fn schedule_next(&mut self) -> Result<Option<ThreadHandle>, KernelError> {
         if let Some(current) = self.current_thread.take() {
             let order = self.allocate_ready_order()?;
-            if let Some(thread) = self.threads.get_mut(&current) {
-                if thread.state == ThreadState::Running {
-                    thread.state = ThreadState::Runnable;
-                    thread.ready_order = order;
-                }
+            if let Some(thread) = self.threads.get_mut(&current)
+                && thread.state == ThreadState::Running
+            {
+                thread.state = ThreadState::Runnable;
+                thread.ready_order = order;
             }
         }
         let selected = self
