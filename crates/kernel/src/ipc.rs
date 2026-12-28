@@ -277,7 +277,7 @@ impl<'a> CmifRequest<'a> {
             return Err(IpcFormatError::TruncatedCmifHeader);
         }
         let (offset, is_domain, object_id, declared) = if raw.starts_with(b"SFCI") {
-            (0, false, None, raw.len())
+            (0_usize, false, None, raw.len())
         } else {
             if raw.len() < 32 {
                 return Err(IpcFormatError::TruncatedCmifHeader);
@@ -362,7 +362,7 @@ mod tests {
         if with_handles {
             data[0..4].copy_from_slice(&(0x4_u32 | (1 << 16)).to_le_bytes());
             data[4..8].copy_from_slice(&(0x8000_0000_u32 | 6).to_le_bytes());
-            data[8..12].copy_from_slice(&((1 << 1) | (1 << 5)).to_le_bytes());
+            data[8..12].copy_from_slice(&((1_u32 << 1) | (1_u32 << 5)).to_le_bytes());
             data[12..16].copy_from_slice(&0x1234_u32.to_le_bytes());
             data[16..20].copy_from_slice(&0x5678_u32.to_le_bytes());
         } else {
