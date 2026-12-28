@@ -1784,7 +1784,6 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
     fn cancel_synchronization_interrupts_a_blocked_waiter() -> Result<(), Box<dyn Error>> {
         use super::{
@@ -1828,10 +1827,12 @@ mod tests {
         assert_eq!(waiter_cpu.register(0), Some(u64::from(RESULT_INTERRUPTED)));
 
         // Cancellation must also remove the waiter from the actual event queue.
-        assert!(kernel
-            .events
-            .get(&event)
-            .is_some_and(|event| !event.waiters.contains(&waiter)));
+        assert!(
+            kernel
+                .events
+                .get(&event)
+                .is_some_and(|event| !event.waiters.contains(&waiter))
+        );
         Ok(())
     }
 
