@@ -89,6 +89,11 @@ impl MemoryRange {
 /// Process-provided virtual-address regions used to validate memory SVC targets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GuestMemoryLayout {
+    /// Owning Horizon process ID, when the loader has assigned one.
+    ///
+    /// The memory crate treats this as an opaque non-zero identifier; the
+    /// kernel checks it against the active process when dispatching SVCs.
+    pub process_id: Option<u64>,
     /// Heap reservation, when supplied by the process loader/NPDM.
     pub heap_region: Option<MemoryRange>,
     /// Stack region in which modern MapMemory destinations must reside.
@@ -590,6 +595,13 @@ impl GuestMemory {
     }
 
     fn validate_layout(guest_size: u64, layout: GuestMemoryLayout) -> Result<(), MemoryError> {
+        if layout.process_id == Some(0) {
+            return Err(MemoryError::InvalidMemoryState {
+                address: 0,
+                expected: 1,
+                actual: 0,
+            });
+        }
         let ranges = [layout.heap_region, layout.stack_region, layout.alias_region];
         for (index, range) in ranges.iter().enumerate() {
             let Some(range) = range else {
@@ -2327,6 +2339,7 @@ mod tests {
     #[test]
     fn configured_stack_bounds_are_enforced_by_map_memory() -> Result<(), Box<dyn Error>> {
         let layout = GuestMemoryLayout {
+            process_id: None,
             heap_region: None,
             stack_region: Some(MemoryRange {
                 base_address: 0x8000,
