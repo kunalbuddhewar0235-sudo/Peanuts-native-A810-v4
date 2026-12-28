@@ -43,7 +43,9 @@ pub const MEMORY_STATE_FREE: u32 = 0x0000_0000;
 pub const MEMORY_STATE_HEAP: u32 = 0x037E_BD05;
 /// Shared-memory mappings.
 pub const MEMORY_STATE_SHARED: u32 = 0x0040_2006;
-/// Modern stack mapping target for MapMemory.
+/// Legacy alias-region mapping state used by MapMemory on firmware 1.0.0.
+pub const MEMORY_STATE_ALIAS: u32 = 0x0048_2907;
+/// Modern stack mapping target for MapMemory (2.0.0+).
 pub const MEMORY_STATE_STACK: u32 = 0x005C_3C0B;
 /// Transfer-memory mapping for owner permissions equal to zero.
 pub const MEMORY_STATE_TRANSFER_ISOLATED: u32 = 0x015C_3C0D;
@@ -1086,15 +1088,27 @@ impl GuestMemory {
             });
         }
 
-        if let Some(stack_region) = self.layout.stack_region
-            && !stack_region.contains(destination, length as u64)
-        {
-            return Err(MemoryError::InvalidMemoryState {
-                address: destination,
-                expected: MEMORY_STATE_STACK,
-                actual: MEMORY_STATE_FREE,
-            });
-        }
+        let mapping_state = if let Some(stack_region) = self.layout.stack_region {
+            if !stack_region.contains(destination, length as u64) {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: destination,
+                    expected: MEMORY_STATE_STACK,
+                    actual: MEMORY_STATE_FREE,
+                });
+            }
+            MEMORY_STATE_STACK
+        } else if let Some(alias_region) = self.layout.alias_region {
+            if !alias_region.contains(destination, length as u64) {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: destination,
+                    expected: MEMORY_STATE_ALIAS,
+                    actual: MEMORY_STATE_FREE,
+                });
+            }
+            MEMORY_STATE_ALIAS
+        } else {
+            MEMORY_STATE_STACK
+        };
         let page_count = length / PAGE_SIZE;
         let source_first =
             usize::try_from(source / PAGE_SIZE as u64).map_err(|_| MemoryError::AddressOverflow)?;
@@ -1202,7 +1216,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = Some(frame);
             self.page_permissions[destination_page] = source_permissions;
             self.page_attributes[destination_page] = source_attributes;
-            self.page_memory_state[destination_page] = MEMORY_STATE_STACK;
+            self.page_memory_state[destination_page] = mapping_state;
             self.page_mapping_source[destination_page] = source_page as u32;
             self.page_mapping_destination[source_page] = destination_page as u32;
             self.page_saved_permissions[source_page] = source_permissions;
@@ -1834,6 +1848,11 @@ impl GuestMemory {
         length: usize,
         permissions: MemoryPermissions,
     ) -> Result<(), MemoryError> {
+        if !matches!(permissions.bits(), 0 | 1 | 3) {
+            return Err(MemoryError::InvalidPermission {
+                bits: u32::from(permissions.bits()),
+            });
+        }
         self.validate_page_range(address, length)?;
         let first_page = usize::try_from(address / PAGE_SIZE as u64)
             .map_err(|_| MemoryError::AddressOverflow)?;
