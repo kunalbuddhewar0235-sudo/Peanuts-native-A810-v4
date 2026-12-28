@@ -1697,6 +1697,10 @@ impl Kernel {
             ),
             (LimitableResource::SessionCountMax, 0),
         ];
+        let next_attached_processes = self.resource_limits[limit_index]
+            .attached_processes
+            .checked_add(1)
+            .ok_or(KernelError::AllocationFailed)?;
         for (resource, increment) in increments {
             let value = self.resource_limits[limit_index].value(resource);
             let requested = value
@@ -1716,10 +1720,7 @@ impl Kernel {
             value.current += increment;
             value.peak = value.peak.max(value.current);
         }
-        self.resource_limits[limit_index].attached_processes = self.resource_limits[limit_index]
-            .attached_processes
-            .checked_add(1)
-            .ok_or(KernelError::AllocationFailed)?;
+        self.resource_limits[limit_index].attached_processes = next_attached_processes;
         self.processes[process_index].resource_limit = Some(handle);
         Ok(())
     }
@@ -1765,6 +1766,87 @@ impl Kernel {
         }
         value.current = requested;
         value.peak = value.peak.max(requested);
+        Ok(())
+    }
+
+    /// Detaches a process from its ResourceLimit and releases its aggregate counters.
+    ///
+    /// This is called during process destruction after live resources have been
+    /// released. A closed ResourceLimit object is reclaimed when its last
+    /// attached process detaches.
+    fn detach_process_resource_limit(&mut self, process_id: ProcessId) -> Result<(), KernelError> {
+        let process_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        let Some(handle) = self.processes[process_index].resource_limit else {
+            return Ok(());
+        };
+        let limit_index = self
+            .resource_limits
+            .iter()
+            .position(|entry| entry.handle == handle)
+            .ok_or(KernelError::InvalidResourceLimitHandle { handle: handle.raw() })?;
+        let process = &self.processes[process_index];
+        let thread_count = self
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.process_id == process_id && thread.state != ThreadState::Terminated
+            })
+            .count();
+        let event_count = self
+            .events
+            .values()
+            .filter(|event| event.owner_process_id == process_id)
+            .count();
+        let transfer_count = self
+            .transfer_memories
+            .iter()
+            .filter(|transfer| transfer.owner == process_id)
+            .count();
+        let decrements = [
+            (
+                LimitableResource::PhysicalMemoryMax,
+                i64::try_from(process.memory_usage_bytes())
+                    .map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (
+                LimitableResource::ThreadCountMax,
+                i64::try_from(thread_count).map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (
+                LimitableResource::EventCountMax,
+                i64::try_from(event_count).map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (
+                LimitableResource::TransferMemoryCountMax,
+                i64::try_from(transfer_count).map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (LimitableResource::SessionCountMax, 0),
+        ];
+        let next_attached_processes = self.resource_limits[limit_index]
+            .attached_processes
+            .checked_sub(1)
+            .ok_or(KernelError::AllocationFailed)?;
+        let mut next_values = [0_i64; 5];
+        for (resource, decrement) in decrements {
+            let current = self.resource_limits[limit_index].value(resource).current;
+            next_values[resource as usize] = current
+                .checked_sub(decrement)
+                .filter(|value| *value >= 0)
+                .ok_or(KernelError::AllocationFailed)?;
+        }
+        for (resource, _) in decrements {
+            let value = self.resource_limits[limit_index].value_mut(resource);
+            value.current = next_values[resource as usize];
+        }
+        self.resource_limits[limit_index].attached_processes = next_attached_processes;
+        self.processes[process_index].resource_limit = None;
+        if next_attached_processes == 0 && !self.resource_limits[limit_index].handle_open {
+            self.resource_limits.remove(limit_index);
+        }
         Ok(())
     }
 
@@ -2055,13 +2137,29 @@ impl Kernel {
             .threads
             .values()
             .any(|thread| thread.process_id == id && thread.state != ThreadState::Terminated);
+        let has_owned_event = self
+            .events
+            .values()
+            .any(|event| event.owner_process_id == id);
+        let has_owned_transfer_memory = self
+            .transfer_memories
+            .iter()
+            .any(|transfer| transfer.owner == id);
+        let has_open_resource_limit = self
+            .resource_limits
+            .iter()
+            .any(|limit| limit.owner_process == id && limit.handle_open);
         if !process.handles.is_empty()
             || !process.mappings.is_empty()
             || process.memory_usage_bytes() != 0
             || has_live_thread
+            || has_owned_event
+            || has_owned_transfer_memory
+            || has_open_resource_limit
         {
             return Err(KernelError::ProcessBusy { id: id.raw() });
         }
+        self.detach_process_resource_limit(id)?;
         self.threads.retain(|_, thread| thread.process_id != id);
         self.processes.remove(index);
         Ok(())
@@ -4352,9 +4450,24 @@ impl Kernel {
         self.transfer_memories
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
-        // Reserve the kernel handle before reprotecting the source pages.
+        // Reserve the kernel handle and ResourceLimit count before reprotecting source pages.
         let handle = MemoryHandle(self.allocate_handle()?);
-        let object = memory.create_transfer_memory(address, size, permissions)?;
+        self.adjust_process_resource_limit(
+            process_id,
+            LimitableResource::TransferMemoryCountMax,
+            1,
+        )?;
+        let object = match memory.create_transfer_memory(address, size, permissions) {
+            Ok(object) => object,
+            Err(error) => {
+                self.adjust_process_resource_limit(
+                    process_id,
+                    LimitableResource::TransferMemoryCountMax,
+                    -1,
+                )?;
+                return Err(KernelError::Memory(error));
+            }
+        };
         let object_id = object.object_id();
         self.processes[process_index]
             .handles
@@ -4550,7 +4663,19 @@ impl Kernel {
                         });
                     }
                     let memory = memory.ok_or(KernelError::MemoryUnavailable)?;
-                    memory.release_transfer_memory(&object.memory)?;
+                    self.adjust_process_resource_limit(
+                        object.owner,
+                        LimitableResource::TransferMemoryCountMax,
+                        -1,
+                    )?;
+                    if let Err(error) = memory.release_transfer_memory(&object.memory) {
+                        self.adjust_process_resource_limit(
+                            object.owner,
+                            LimitableResource::TransferMemoryCountMax,
+                            1,
+                        )?;
+                        return Err(KernelError::Memory(error));
+                    }
                     self.processes[process_index].handles.remove(handle_index);
                     self.transfer_memories.remove(object_index);
                 }
