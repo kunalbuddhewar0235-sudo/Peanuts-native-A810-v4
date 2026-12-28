@@ -10967,6 +10967,4 @@ mod hipc_transport_tests {
         assert_eq!(&client_message[16..20], b"SFCI");
         Ok(())
     }
-
-}
 }
