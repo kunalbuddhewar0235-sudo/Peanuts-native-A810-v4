@@ -8874,10 +8874,8 @@ mod hipc_transport_tests {
                     | ((((*size >> 32) as u32) & 0xF) << 24)
                     | ((((*address >> 32) as u32) & 0xF) << 28)
                     | ((((*address >> 36) as u32) & 0x7) << 2);
-                message[cursor..cursor + 4]
-                    .copy_from_slice(&(*size as u32).to_le_bytes());
-                message[cursor + 4..cursor + 8]
-                    .copy_from_slice(&(*address as u32).to_le_bytes());
+                message[cursor..cursor + 4].copy_from_slice(&(*size as u32).to_le_bytes());
+                message[cursor + 4..cursor + 8].copy_from_slice(&(*address as u32).to_le_bytes());
                 message[cursor + 8..cursor + 12].copy_from_slice(&tag.to_le_bytes());
                 cursor += 12;
             }
@@ -8886,8 +8884,7 @@ mod hipc_transport_tests {
         message[raw_offset..raw_offset + 4].copy_from_slice(signature);
         message[raw_offset + 4..raw_offset + 6].copy_from_slice(&1_u16.to_le_bytes());
         message[raw_offset + 8..raw_offset + 12].copy_from_slice(&method_id.to_le_bytes());
-        message[raw_offset + 12..raw_offset + 16]
-            .copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
+        message[raw_offset + 12..raw_offset + 16].copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
         message
     }
 
@@ -9218,14 +9215,8 @@ mod hipc_transport_tests {
             super::SvcAction::Returned
         );
         assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_TIMEOUT)));
-        assert_eq!(
-            server_memory.query_region(send_address)?.memory_state,
-            0
-        );
-        assert_eq!(
-            server_memory.query_region(receive_address)?.memory_state,
-            0
-        );
+        assert_eq!(server_memory.query_region(send_address)?.memory_state, 0);
+        assert_eq!(server_memory.query_region(receive_address)?.memory_state, 0);
         assert_eq!(
             server_memory.query_region(exchange_address)?.memory_state,
             0
