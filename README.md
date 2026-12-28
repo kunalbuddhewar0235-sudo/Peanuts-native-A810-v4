@@ -3,9 +3,8 @@
 A clean Rust-first Nintendo Switch 1 emulator research and implementation workspace.
 
 ## Language policy
-- Rust is the implementation language for CPU, Horizon OS HLE, memory, GPU, shaders, audio, frontend, and tools.
-- C#/.NET 8+ is an explicitly permitted alternative for a separately approved implementation.
-- C++ and Kotlin are prohibited. Do not add C++, Kotlin, Java, JNI, or CMake dependencies.
+- Rust 1.101.0 is the sole implementation language for CPU, Horizon OS HLE, memory, GPU, shaders, audio, frontend, and tools.
+- Do not add C, C++, C#, Kotlin, Java, JNI, CMake, or non-Rust application source trees or build dependencies.
 
 ## Project status
 The workspace has executable guest-memory, AArch64 interpreter, and early Horizon kernel foundations. It is not yet a bootable, complete, or game-compatible emulator. No Android APK or physical-device validation is currently provided.
@@ -37,14 +36,15 @@ Implemented SVC dispatch currently includes:
 
 ## Known limitations
 
-- This is not a complete Horizon ABI. HIPC/CMIF, service-manager sessions, the process/handle table, full context switching, multi-core preemption, and many other kernel calls are not implemented.
-- MapMemory/UnmapMemory currently model page-aligned shared-frame aliases with matching source/destination pairs and partial unmapping. The source is made inaccessible while borrowed and its original permissions are restored on unmap. This is not yet a complete Horizon address-space manager: the 2.0.0+ stack-region address bounds and region-state transitions are not enforced, and older firmware-specific Alias Region behavior is not modeled.
-- SharedMemory creation, handle registration, creator/remote-rights checks, mapping/unmapping, mapping reference counts, and address-space teardown release are implemented. TransferMemory creation retains physical frames, reprotects its source pages, and restores the previous permissions/attribute when its handle is closed. MapTransferMemory/UnmapTransferMemory (0x51/0x52), transfer-memory mapping state, cross-process handle delivery, and process-specific handle tables remain unimplemented.
-- SharedMemory objects currently allocate a sparse page-reference table for the object and commit page contents lazily on first write. The model does not yet enforce process resource limits or the full Horizon memory-state transition matrix.
+- This is not a complete Horizon ABI. HIPC/CMIF, service-manager sessions, process-specific thread/event handles, automatic IPC handle delivery, full context switching, multi-core preemption, and many other kernel calls are not implemented.
+- MapMemory/UnmapMemory model page-aligned shared-frame aliases, exact source/destination pairs, source reprotection, partial unmapping, and the modern Stack state. When a loader supplies `GuestMemoryLayout.stack_region`, the destination is constrained to those bounds; actual ASLR-selected stack/heap/alias ranges must still be supplied by the loader. Legacy Alias Region behavior is not modeled.
+- Memory-object handles are stored in process-local tables. SharedMemory objects record their owner, creator/remote permission masks, duplicated process-local handles, mapping ownership, reference counts, and receiver mapped-memory quota. TransferMemory handles can be duplicated between processes; the owner must retain its handle until all remote mappings and duplicated handles are released. `CloseHandle` is rejected while the calling process still has a mapping that requires that handle.
+- Per-process heap base/size, memory limits, shared-object ownership accounting, remote mapping quotas, explicit process-scoped SVC dispatch, and guarded process destruction are modeled. `duplicate_memory_handle` is the kernel-side handle-transfer primitive; HIPC/CMIF does not yet deliver handles automatically.
+- SharedMemory objects allocate a sparse page-reference table and commit page contents lazily on first write. Process quotas currently account shared-memory ownership, remote shared/transfer mappings, and heap size; static code, stacks, TLS, IPC buffers, GPU allocations, and the application/applet/system pool model are not yet charged.
 - ArbitrateLock/ArbitrateUnlock use the W0 wait-tag, X1 tag-location, W2 self-tag convention. WaitProcessWideKeyAtomic uses X0 key address, X1 mutex/tag address, W2 self-tag, and X3 timeout. The model queues by key address and reacquires the mutex before returning after a signal or timeout.
-- SetHeapSize currently tracks a bounded synthetic heap at a fixed base. It does not yet reproduce Horizon's ASLR-selected heap region, physical allocation, resource-limit accounting, or full memory-state transitions.
-- SetMemoryPermission and SetMemoryAttribute validate a restricted subset of flags. Memory-block state such as CanReprotect, Locked, and Uncached interaction is not fully represented.
-- QueryMemory returns a 0x28-byte MemoryInfo-compatible layout, but page-state output, IPC/device reference counts, and the complete Horizon memory map are not modeled. Some non-heap regions are represented as free in this early model.
+- SetHeapSize uses the process-provided `GuestMemoryLayout.heap_region` when present, otherwise a legacy synthetic base. It reserves/releases the modern Heap state and charges the process quota; ASLR selection, loader/NPDM integration, full physical-page pool policy, and complete Horizon resource-limit objects are not implemented.
+- SetMemoryPermission and SetMemoryAttribute enforce the modeled CanReprotect and CanChangeAttribute state flags, with a restricted permission/attribute subset. IPC/device references, GPU-sharing attributes, and complete memory-block transitions remain incomplete.
+- QueryMemory returns the 0x28-byte MemoryInfo layout with MemoryType encoded as the low byte of MemoryState. PageInfo output is currently zero; IPC/device reference counts, physical page flags, and a complete Horizon region map are not modeled.
 - Thread scheduling is a deterministic single-core model. It does not yet save/restore full guest CPU contexts across real multi-core execution or implement Horizon's preemption model.
 - Process-wide-key timeouts must be advanced through `Kernel::advance_time_with_memory` so the guest mutex can be reacquired; the plain timer API cannot complete those waits.
 - CancelSynchronization currently covers WaitSynchronization waits; it does not yet cancel mutex-arbitration or process-wide-key waits.
