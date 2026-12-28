@@ -2337,7 +2337,8 @@ impl Kernel {
             .iter()
             .any(|transfer| transfer.owner == id);
         let has_owned_session = self.sessions.iter().any(|session| {
-            (session.server_process_id == id && session.server_open)
+            session.owner_process_id == id
+                || (session.server_process_id == id && session.server_open)
                 || (session.client_process_id == id && session.client_open)
         });
         let has_open_port = self
