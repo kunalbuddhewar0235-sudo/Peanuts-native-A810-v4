@@ -236,6 +236,17 @@ pub struct GuestMemory {
     page_shared_memory: Vec<u64>,
     page_transfer_memory: Vec<u64>,
     page_saved_transfer_permissions: Vec<u8>,
+    shared_mappings: Vec<SharedMemory>,
+}
+
+impl Drop for GuestMemory {
+    fn drop(&mut self) {
+        for shared in &self.shared_mappings {
+            let _ = shared
+                .active_mappings
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1));
+        }
+    }
 }
 
 /// A kernel-managed shared-memory object with page backing shared by address spaces.
@@ -410,6 +421,7 @@ impl GuestMemory {
             page_shared_memory,
             page_transfer_memory,
             page_saved_transfer_permissions,
+            shared_mappings: Vec::new(),
         })
     }
 
@@ -947,6 +959,9 @@ impl GuestMemory {
         self.physical_pages
             .try_reserve_exact(page_count)
             .map_err(|_| MemoryError::AllocationFailed)?;
+        self.shared_mappings
+            .try_reserve(1)
+            .map_err(|_| MemoryError::AllocationFailed)?;
         shared
             .active_mappings
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1))
@@ -955,6 +970,7 @@ impl GuestMemory {
         for (index, segment) in pending_segments {
             self.segments[index] = Some(segment);
         }
+        self.shared_mappings.push(shared.clone());
         for offset in 0..page_count {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
@@ -997,10 +1013,15 @@ impl GuestMemory {
             }
         }
 
+        let mapping_index = self.shared_mappings
+            .iter()
+            .position(|mapping| mapping.id == shared.id)
+            .ok_or(MemoryError::BackingStoreInvariant)?;
         shared
             .active_mappings
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
             .map_err(|_| MemoryError::BackingStoreInvariant)?;
+        self.shared_mappings.remove(mapping_index);
         for offset in 0..page_count {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
@@ -1167,6 +1188,7 @@ impl GuestMemory {
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
+                || self.page_transfer_memory[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: (page as u64) * PAGE_SIZE as u64,
