@@ -1779,7 +1779,9 @@ impl Kernel {
             .processes
             .iter()
             .position(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
         let Some(handle) = self.processes[process_index].resource_limit else {
             return Ok(());
         };
@@ -1787,7 +1789,9 @@ impl Kernel {
             .resource_limits
             .iter()
             .position(|entry| entry.handle == handle)
-            .ok_or(KernelError::InvalidResourceLimitHandle { handle: handle.raw() })?;
+            .ok_or(KernelError::InvalidResourceLimitHandle {
+                handle: handle.raw(),
+            })?;
         let process = &self.processes[process_index];
         let thread_count = self
             .threads
@@ -6497,20 +6501,18 @@ mod temporary_pool_borrow_tests {
     }
 }
 
-
 #[cfg(test)]
 mod resource_limit_lifecycle_tests {
     use super::{
         Aarch64Cpu, EventResetMode, Kernel, KernelError, LimitableResource, MemoryPoolKind,
-        ProcessId, ProcessMemoryClass, ResourceLimitHandle, SVC_CLOSE_HANDLE,
-        SVC_CREATE_RESOURCE_LIMIT, SVC_CREATE_TRANSFER_MEMORY,
-        SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE, SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE,
-        SVC_GET_RESOURCE_LIMIT_PEAK_VALUE, SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE,
-        SvcAction, ThreadCreateInfo, ThreadState, RESULT_INVALID_HANDLE,
-        RESULT_INVALID_MEMORY_STATE, RESULT_SUCCESS,
+        ProcessId, ProcessMemoryClass, RESULT_INVALID_HANDLE, RESULT_INVALID_MEMORY_STATE,
+        RESULT_SUCCESS, ResourceLimitHandle, SVC_CLOSE_HANDLE, SVC_CREATE_RESOURCE_LIMIT,
+        SVC_CREATE_TRANSFER_MEMORY, SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+        SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE, SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+        SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE, SvcAction, ThreadCreateInfo, ThreadState,
     };
     use std::error::Error;
-    use switch1_memory::{GuestMemory, MemoryPermissions, MEMORY_STATE_HEAP, PAGE_SIZE};
+    use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
 
     fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
         ProcessId::new(raw)
@@ -6553,7 +6555,7 @@ mod resource_limit_lifecycle_tests {
         kernel.dispatch_svc(SVC_CREATE_RESOURCE_LIMIT, cpu)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
         Ok(ResourceLimitHandle(
-            cpu.register(1).unwrap_or_default() as u32,
+            cpu.register(1).unwrap_or_default() as u32
         ))
     }
 
@@ -6752,11 +6754,7 @@ mod resource_limit_lifecycle_tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
         assert_eq!(
-            kernel.dispatch_svc_with_memory(
-                SVC_CREATE_TRANSFER_MEMORY,
-                &mut cpu,
-                &mut memory,
-            )?,
+            kernel.dispatch_svc_with_memory(SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut memory,)?,
             SvcAction::Returned
         );
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
@@ -6791,10 +6789,7 @@ mod resource_limit_lifecycle_tests {
             cpu.register(0),
             Some(u64::from(RESULT_INVALID_MEMORY_STATE))
         );
-        assert_eq!(
-            memory.query_region(0x4000)?.memory_state,
-            MEMORY_STATE_HEAP
-        );
+        assert_eq!(memory.query_region(0x4000)?.memory_state, MEMORY_STATE_HEAP);
 
         cpu.set_register(0, u64::from(transfer_handle))?;
         kernel.dispatch_svc_with_memory(SVC_CLOSE_HANDLE, &mut cpu, &mut memory)?;
