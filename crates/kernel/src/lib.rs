@@ -41,6 +41,10 @@ pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
 pub const SVC_CREATE_TRANSFER_MEMORY: u16 = 0x15;
 /// Horizon SVC number: close a kernel object handle.
 pub const SVC_CLOSE_HANDLE: u16 = 0x16;
+/// Horizon SVC number: map transfer memory into an address space.
+pub const SVC_MAP_TRANSFER_MEMORY: u16 = 0x51;
+/// Horizon SVC number: unmap transfer memory from an address space.
+pub const SVC_UNMAP_TRANSFER_MEMORY: u16 = 0x52;
 /// Horizon SVC number: query memory metadata.
 pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// Horizon SVC number: create a shared-memory object.
@@ -1293,6 +1297,45 @@ impl Kernel {
                 }
                 Ok(SvcAction::Returned)
             }
+            SVC_MAP_TRANSFER_MEMORY => {
+                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
+                    if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
+                        .filter(|_| raw_permissions <= 7)
+                    {
+                        memory.map_transfer_memory(address, &transfer, size, permissions)
+                            .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                    } else {
+                        0xD801
+                    }
+                } else {
+                    RESULT_INVALID_HANDLE
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_UNMAP_TRANSFER_MEMORY => {
+                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
+                    memory.unmap_transfer_memory(address, &transfer, size)
+                        .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                } else {
+                    RESULT_INVALID_HANDLE
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
             SVC_CLOSE_HANDLE => {
                 let raw_handle = cpu.register(0).unwrap_or_default() as u32;
                 let handle = MemoryHandle(raw_handle);
@@ -1307,9 +1350,13 @@ impl Kernel {
                         }
                         Err(error) => Self::memory_result_code(&error),
                     }
-                } else if self.shared_memories.remove(&handle).is_some() {
-                    // GuestMemory retains mapping references until unmap or teardown.
-                    RESULT_SUCCESS
+                } else if let Some(shared) = self.shared_memories.get(&handle) {
+                    if shared.mapping_count() != 0 {
+                        RESULT_INVALID_STATE
+                    } else {
+                        self.shared_memories.remove(&handle);
+                        RESULT_SUCCESS
+                    }
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
                     if event.waiters.is_empty() {
                         self.events.remove(&EventHandle(raw_handle));
