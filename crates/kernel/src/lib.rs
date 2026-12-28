@@ -4181,7 +4181,15 @@ impl Kernel {
     ) -> Result<SvcAction, KernelError> {
         let (client_thread, tls_address) = self.current_thread_tls()?;
         let mut message = Self::read_ipc_message(memory, tls_address)?;
-        let (copy_handles, copy_offsets, move_handles, move_offsets, map_descriptors) = {
+        let (
+            copy_handles,
+            copy_offsets,
+            move_handles,
+            move_offsets,
+            map_descriptors,
+            pointer_descriptors,
+            client_receive_list,
+        ) = {
             let hipc = ipc::HipcMessage::parse(&message)?;
             if !matches!(hipc.message_type, 1 | 6) {
                 return Err(KernelError::IpcFormat(
@@ -4190,9 +4198,6 @@ impl Kernel {
                     },
                 ));
             }
-            if !hipc.pointer_descriptors.is_empty() || hipc.receive_list_count != 0 {
-                return Err(KernelError::UnsupportedIpcDescriptors);
-            }
             let _cmif = ipc::CmifRequest::parse(&hipc)?;
             (
                 hipc.copy_handles.clone(),
@@ -4200,6 +4205,8 @@ impl Kernel {
                 hipc.move_handles.clone(),
                 hipc.move_handle_offsets.clone(),
                 hipc.map_descriptors.clone(),
+                hipc.pointer_descriptors.clone(),
+                Self::ipc_receive_list_spec(&hipc)?,
             )
         };
         let session_index = self
@@ -4225,8 +4232,13 @@ impl Kernel {
         let next_request_id = request_id
             .checked_add(1)
             .ok_or(KernelError::AllocationFailed)?;
-        let (mut map_buffers, ipc_charge_bytes) =
+        let (mut map_buffers, map_charge_bytes) =
             Self::prepare_ipc_map_buffers(memory, &map_descriptors)?;
+        let (pointer_buffers, pointer_charge_bytes) =
+            Self::prepare_ipc_pointer_buffers(memory, &pointer_descriptors)?;
+        let ipc_charge_bytes = map_charge_bytes
+            .checked_add(pointer_charge_bytes)
+            .ok_or(KernelError::AllocationFailed)?;
         if ipc_charge_bytes != 0 {
             self.reserve_process_memory(server_process, ProcessMemoryClass::Ipc, ipc_charge_bytes)?;
         }
@@ -4268,6 +4280,8 @@ impl Kernel {
             client_tls_address: tls_address,
             message,
             map_buffers,
+            pointer_buffers,
+            client_receive_list,
             ipc_charge_bytes,
         };
         self.sessions[session_index]
