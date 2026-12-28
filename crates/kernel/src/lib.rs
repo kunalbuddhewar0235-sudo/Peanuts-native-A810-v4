@@ -614,12 +614,9 @@ impl Kernel {
             .map(KernelThread::handle)
             .collect();
         for handle in &expired {
-            let synchronization_timed_out = self
-                .threads
-                .get(handle)
-                .is_some_and(|thread| {
-                    thread.state == ThreadState::Waiting(WaitReason::Synchronization)
-                });
+            let synchronization_timed_out = self.threads.get(handle).is_some_and(|thread| {
+                thread.state == ThreadState::Waiting(WaitReason::Synchronization)
+            });
             if synchronization_timed_out {
                 self.remove_thread_from_event_waiters(*handle);
                 if let Some(thread) = self.threads.get_mut(handle) {
@@ -1789,11 +1786,10 @@ mod tests {
 
 
     #[test]
-    fn cancel_synchronization_interrupts_a_blocked_waiter(
-    ) -> Result<(), Box<dyn Error>> {
+    fn cancel_synchronization_interrupts_a_blocked_waiter() -> Result<(), Box<dyn Error>> {
         use super::{
-            EventResetMode, Kernel, KernelEvent, SVC_CANCEL_SYNCHRONIZATION,
-            SVC_WAIT_SYNCHRONIZATION, RESULT_INTERRUPTED, SvcAction,
+            EventResetMode, Kernel, RESULT_INTERRUPTED, SVC_CANCEL_SYNCHRONIZATION,
+            SVC_WAIT_SYNCHRONIZATION, SvcAction,
         };
 
         let mut kernel = Kernel::new(0);
@@ -1831,20 +1827,17 @@ mod tests {
         kernel.step_guest(&mut waiter_cpu, &mut memory)?;
         assert_eq!(waiter_cpu.register(0), Some(u64::from(RESULT_INTERRUPTED)));
 
-        // Cancellation must also remove stale entries from event wait queues.
-        let mut event_object = KernelEvent::new(EventResetMode::Auto);
-        event_object.wait(waiter)?;
-        event_object.remove_waiter(waiter);
-        assert!(!event_object.waiters.contains(&waiter));
+        // Cancellation must also remove the waiter from the actual event queue.
+        assert!(kernel
+            .events
+            .get(&event)
+            .is_some_and(|event| !event.waiters.contains(&waiter)));
         Ok(())
     }
 
     #[test]
-    fn cancel_synchronization_sets_a_flag_for_the_next_wait(
-    ) -> Result<(), Box<dyn Error>> {
-        use super::{
-            SVC_CANCEL_SYNCHRONIZATION, SVC_WAIT_SYNCHRONIZATION, RESULT_INTERRUPTED,
-        };
+    fn cancel_synchronization_sets_a_flag_for_the_next_wait() -> Result<(), Box<dyn Error>> {
+        use super::{RESULT_INTERRUPTED, SVC_CANCEL_SYNCHRONIZATION, SVC_WAIT_SYNCHRONIZATION};
 
         let mut kernel = Kernel::new(0);
         let thread = kernel.create_thread(thread_info(5, -2))?;
