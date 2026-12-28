@@ -8,7 +8,13 @@ A clean Rust-first Nintendo Switch 1 emulator research and implementation worksp
 - C++ and Kotlin are prohibited. Do not add C++, Kotlin, Java, JNI, or CMake dependencies.
 
 ## Project status
-This repository starts as an architecture and implementation scaffold. It is not yet a functioning emulator and does not claim commercial-game compatibility.
+The repository now contains the first executable CPU and guest-memory foundations. It is still an early emulator implementation, not a complete or game-compatible emulator.
+
+### Implemented foundation
+- Sparse guest memory with a hard 4 GiB address-space limit, 4 KiB pages, lazy backing, explicit allocation errors, and checked range access.
+- Initial AArch64 interpreter with instruction fetch, register/SP state, NZCV flags, MOVZ, ADD/SUB immediate, B/BL, CBZ/CBNZ, BR/BLR/RET, and 32-/64-bit unsigned-offset LDR/STR.
+- Unit tests cover sparse memory, page-boundary access, bounds rejection, arithmetic, branches, loads/stores, unsupported instructions, and misaligned PC handling.
+- The CPU instruction subset is intentionally incomplete; unsupported encodings return an error rather than being treated as no-ops.
 
 ## Architecture
 - **CPU:** ARMv8-A/AArch64 interpreter first; later AArch64 host JIT using Cranelift or a custom IR where supported.
