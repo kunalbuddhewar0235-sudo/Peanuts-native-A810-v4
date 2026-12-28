@@ -405,7 +405,7 @@ mod tests {
 
 
     #[test]
-    fn 32_bit_add_sets_carry_and_zero_flags() -> Result<(), Box<dyn Error>> {
+    fn adds_32_bit_value_and_sets_carry_and_zero_flags() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x1000)?;
         memory.write_u32(0, 0x3100_0420)?; // ADDS W0, W1, #1
 
