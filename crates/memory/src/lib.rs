@@ -2373,6 +2373,7 @@ mod tests {
     #[test]
     fn legacy_alias_region_uses_the_firmware_alias_memory_state() -> Result<(), Box<dyn Error>> {
         let layout = GuestMemoryLayout {
+            process_id: None,
             heap_region: None,
             stack_region: None,
             alias_region: Some(MemoryRange {
