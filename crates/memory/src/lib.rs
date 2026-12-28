@@ -86,15 +86,26 @@ pub enum MemoryError {
     /// An internal page-table invariant was violated.
     BackingStoreInvariant,
     /// The requested range is not page aligned.
-    InvalidAlignment { address: u64, length: usize },
+    InvalidAlignment {
+        /// Starting guest address of the rejected range.
+        address: u64,
+        /// Number of bytes in the rejected range.
+        length: usize,
+    },
     /// The requested access is not permitted for the range.
     PermissionDenied {
+        /// Starting guest address of the denied access.
         address: u64,
+        /// Number of bytes in the denied access.
         length: usize,
+        /// Required R/W/X bits.
         required: u8,
     },
     /// A requested permission or attribute contains unsupported bits.
-    InvalidPermission { bits: u32 },
+    InvalidPermission {
+        /// Combined permission or attribute bits that were rejected.
+        bits: u32,
+    },
 }
 
 impl fmt::Display for MemoryError {
