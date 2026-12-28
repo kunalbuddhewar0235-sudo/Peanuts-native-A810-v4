@@ -7,6 +7,7 @@ pub const CMIF_REQUEST_SIGNATURE: u32 = u32::from_le_bytes(*b"SFCI");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcFormatError {
     TruncatedHeader,
+    InvalidHipcMessageType { value: u16 },
     MessageTooLarge { size: usize },
     OffsetOverflow,
     TruncatedDescriptor { offset: usize, size: usize },
@@ -24,6 +25,9 @@ impl fmt::Display for IpcFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TruncatedHeader => write!(f, "HIPC header is truncated"),
+            Self::InvalidHipcMessageType { value } => {
+                write!(f, "HIPC CMIF request type {value} is not supported")
+            }
             Self::MessageTooLarge { size } => write!(
                 f,
                 "HIPC message size {size:#x} exceeds the TLS message-buffer limit"
