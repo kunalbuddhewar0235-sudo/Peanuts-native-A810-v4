@@ -9854,7 +9854,9 @@ mod hipc_transport_tests {
     use super::{
         Aarch64Cpu, Kernel, MemoryHandle, ProcessId, RESULT_SUCCESS, RESULT_TIMEOUT,
         SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT,
-        SVC_REPLY_AND_RECEIVE, SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
+        SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER,
+        SVC_SEND_SYNC_REQUEST, SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER,
+        SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
     };
     use std::error::Error;
     use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
@@ -10548,4 +10550,212 @@ mod hipc_transport_tests {
         assert!(kernel.domain_object_exists(server_session, 1));
         Ok(())
     }
+
+    #[test]
+    fn send_sync_request_with_user_buffer_copies_reply_into_custom_buffer()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+        let server_port = kernel.manage_named_port("test:userbuffer-sync", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:userbuffer-sync")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut server_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x3000, 0x4000] {
+            server_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        server_memory.write_u32(0x4000, server_session)?;
+        let mut client_memory = GuestMemory::try_new(0x20000)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        client_memory.reserve_memory_state(0x10000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        client_memory.write(0x10000, &cmif_message(b"SFCI", 0x41))?;
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(server_process)?;
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        client_cpu.set_register(0, 0x10000)?;
+        client_cpu.set_register(1, PAGE_SIZE as u64)?;
+        client_cpu.set_register(2, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        let mut server_request = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut server_request)?;
+        assert_eq!(&server_request[16..20], b"SFCI");
+        assert_eq!(u32::from_le_bytes(server_request[24..28].try_into()?), 0x41);
+
+        server_memory.write(0x2000, &cmif_message(b"SFCO", 0))?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        let mut client_reply = vec![0_u8; 0x100];
+        client_memory.read(0x10000, &mut client_reply)?;
+        assert_eq!(&client_reply[16..20], b"SFCO");
+        assert_eq!(u32::from_le_bytes(client_reply[24..28].try_into()?), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn send_async_request_with_user_buffer_signals_event_after_reply_copyback()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+        let server_port = kernel.manage_named_port("test:userbuffer-async", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:userbuffer-async")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut server_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x3000, 0x4000] {
+            server_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        server_memory.write_u32(0x4000, server_session)?;
+        let mut client_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x3000, 0x4000, 0x10000] {
+            client_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        client_memory.write(0x10000, &cmif_message(b"SFCI", 0x42))?;
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(server_process)?;
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        client_cpu.set_register(1, 0x10000)?;
+        client_cpu.set_register(2, PAGE_SIZE as u64)?;
+        client_cpu.set_register(3, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let event_handle = client_cpu.register(1).unwrap_or_default() as u32;
+        assert_ne!(event_handle, 0);
+
+        client_memory.write_u32(0x3000, event_handle)?;
+        client_cpu.set_register(0, 0x4000)?;
+        client_cpu.set_register(1, 0x3000)?;
+        client_cpu.set_register(2, 1)?;
+        client_cpu.set_register(3, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_WAIT_SYNCHRONIZATION,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        let mut server_request = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut server_request)?;
+        assert_eq!(&server_request[16..20], b"SFCI");
+        assert_eq!(u32::from_le_bytes(server_request[24..28].try_into()?), 0x42);
+
+        server_memory.write(0x2000, &cmif_message(b"SFCO", 0))?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(client_cpu.register(1), Some(0));
+        let mut client_reply = vec![0_u8; 0x100];
+        client_memory.read(0x10000, &mut client_reply)?;
+        assert_eq!(&client_reply[16..20], b"SFCO");
+        assert_eq!(u32::from_le_bytes(client_reply[24..28].try_into()?), 0);
+
+        client_cpu.set_register(0, u64::from(event_handle))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(())
+    }
+
 }
