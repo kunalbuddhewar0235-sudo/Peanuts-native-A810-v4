@@ -1304,13 +1304,9 @@ impl Kernel {
                         }
                         Err(error) => Self::memory_result_code(&error),
                     }
-                } else if let Some(shared) = self.shared_memories.get(&handle) {
-                    if shared.mapping_count() != 0 {
-                        RESULT_INVALID_STATE
-                    } else {
-                        self.shared_memories.remove(&handle);
-                        RESULT_SUCCESS
-                    }
+                } else if self.shared_memories.remove(&handle).is_some() {
+                    // GuestMemory retains mapping references until unmap or teardown.
+                    RESULT_SUCCESS
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
                     if event.waiters.is_empty() {
                         self.events.remove(&EventHandle(raw_handle));
@@ -2714,7 +2710,7 @@ mod tests {
     #[test]
     fn shared_memory_svc_create_map_and_unmap_round_trip() -> Result<(), Box<dyn Error>> {
         use super::{
-            MemoryHandle, RESULT_INVALID_HANDLE, RESULT_INVALID_STATE, SVC_CLOSE_HANDLE,
+            MemoryHandle, RESULT_INVALID_HANDLE, SVC_CLOSE_HANDLE,
             SVC_CREATE_SHARED_MEMORY, SVC_MAP_SHARED_MEMORY, SVC_UNMAP_SHARED_MEMORY,
         };
         let mut kernel = Kernel::new(0);
@@ -2745,11 +2741,6 @@ mod tests {
             kernel.shared_memory(handle).map(|object| object.size()),
             Some(0x1000)
         );
-
-        // A live mapping prevents the object's final handle from being closed.
-        cpu.set_register(0, u64::from(raw_handle))?;
-        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
 
         cpu.set_register(0, u64::from(raw_handle))?;
         cpu.set_register(1, mapped_address)?;
