@@ -4360,6 +4360,7 @@ impl Kernel {
             return Err(KernelError::InvalidWaitTimeout { timeout_ns });
         }
         let (server_thread, tls_address) = self.current_thread_tls()?;
+        let server_receive_list = Self::read_ipc_receive_list(memory, tls_address)?;
 
         if reply_target != 0 {
             let session_index = self
@@ -4381,9 +4382,7 @@ impl Kernel {
                 let response_hipc = ipc::HipcMessage::parse(&response)?;
                 if !matches!(response_hipc.message_type, 1 | 6)
                     || !response_hipc.raw_data.starts_with(b"SFCO")
-                    || !response_hipc.pointer_descriptors.is_empty()
                     || !response_hipc.map_descriptors.is_empty()
-                    || response_hipc.receive_list_count != 0
                 {
                     return Err(KernelError::InvalidCmifReply);
                 }
@@ -4412,13 +4411,28 @@ impl Kernel {
                 return Err(KernelError::SessionRemoteClosed);
             }
 
-            let buffer_writes = match Self::collect_ipc_buffer_outputs(&request, memory) {
+            let mut buffer_writes = match Self::collect_ipc_buffer_outputs(&request, memory) {
                 Ok(writes) => writes,
                 Err(error) => {
                     self.sessions[session_index].active_request = Some(request);
                     return Err(error);
                 }
             };
+            let mut pointer_writes = match Self::collect_ipc_pointer_outputs(
+                &request,
+                &mut response,
+                memory,
+            ) {
+                Ok(writes) => writes,
+                Err(error) => {
+                    self.sessions[session_index].active_request = Some(request);
+                    return Err(error);
+                }
+            };
+            buffer_writes
+                .try_reserve(pointer_writes.len())
+                .map_err(|_| KernelError::AllocationFailed)?;
+            buffer_writes.append(&mut pointer_writes);
             if let Err(error) = self.transfer_ipc_handles(
                 self.current_process_id,
                 request.client_process_id,
@@ -4463,7 +4477,24 @@ impl Kernel {
                     .pending_requests
                     .pop_front()
                     .ok_or(KernelError::AllocationFailed)?;
-                if let Err(error) = Self::map_ipc_buffers_to_server(&mut request, memory) {
+                if let Err(error) = Self::map_ipc_buffers_to_server(&mut request, memory)
+                    .and_then(|()| {
+                        Self::map_ipc_pointer_buffers_to_server(
+                            &mut request,
+                            &server_receive_list,
+                            tls_address,
+                            memory,
+                        )
+                    })
+                {
+                    if request.ipc_charge_bytes != 0 {
+                        self.release_process_memory(
+                            request.server_process_id,
+                            ProcessMemoryClass::Ipc,
+                            request.ipc_charge_bytes,
+                        )?;
+                        request.ipc_charge_bytes = 0;
+                    }
                     self.sessions[session_index]
                         .pending_requests
                         .push_front(request);
@@ -4523,6 +4554,7 @@ impl Kernel {
             handles: stored_handles,
             tls_address,
             index_address,
+            receive_list: server_receive_list,
         });
         thread.state = ThreadState::Waiting(WaitReason::Ipc);
         thread.wake_deadline_ns = deadline;
