@@ -41,9 +41,14 @@ impl fmt::Display for MemoryError {
             }
             Self::AddressOverflow => formatter.write_str("guest address range overflowed"),
             Self::OutOfBounds { address, length } => {
-                write!(formatter, "guest range {address:#x}+{length:#x} is out of bounds")
+                write!(
+                    formatter,
+                    "guest range {address:#x}+{length:#x} is out of bounds"
+                )
             }
-            Self::AllocationFailed => formatter.write_str("host allocation for guest memory failed"),
+            Self::AllocationFailed => {
+                formatter.write_str("host allocation for guest memory failed")
+            }
             Self::BackingStoreInvariant => {
                 formatter.write_str("guest-memory backing-store invariant was violated")
             }
@@ -284,8 +289,8 @@ mod tests {
     use std::error::Error;
 
     #[test]
-    fn sparse_reads_are_zero_and_writes_allocate_only_touched_pages(
-    ) -> Result<(), Box<dyn Error>> {
+    fn sparse_reads_are_zero_and_writes_allocate_only_touched_pages() -> Result<(), Box<dyn Error>>
+    {
         let mut memory = GuestMemory::try_new(MAX_GUEST_ADDRESS_SPACE)?;
         assert_eq!(memory.resident_pages(), 0);
         assert_eq!(memory.read_u8(0x1000)?, 0);
