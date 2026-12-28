@@ -4450,7 +4450,8 @@ mod tests {
         cpu.set_register(3, 3)?; // creator's local permission mask
         kernel.dispatch_svc_with_memory(SVC_MAP_SHARED_MEMORY, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(0));
-        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x2000);
+        // Owner mappings alias already-owned backing and do not reserve it twice.
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
         assert!(memory.query_region(mapped_address)?.is_shared_memory);
         memory.write_u32(mapped_address, 0x1234_5678)?;
         assert_eq!(memory.read_u32(mapped_address)?, 0x1234_5678);
