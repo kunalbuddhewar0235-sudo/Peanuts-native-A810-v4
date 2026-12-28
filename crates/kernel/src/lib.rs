@@ -4899,6 +4899,10 @@ mod tests {
             kernel.process(receiver)?.memory_usage_bytes(),
             PAGE_SIZE as u64
         );
+        assert_eq!(
+            kernel.memory_pool_usage().application_bytes,
+            (PAGE_SIZE * 2) as u64
+        );
         assert_eq!(kernel.process(receiver)?.memory_mapping_count(), 1);
 
         cpu.set_register(0, u64::from(receiver_handle.raw()))?;
@@ -4933,6 +4937,7 @@ mod tests {
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, PAGE_SIZE as u64);
 
         cpu.set_register(0, u64::from(receiver_handle.raw()))?;
         kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
@@ -4953,6 +4958,7 @@ mod tests {
         kernel.dispatch_svc_for_process(owner, SVC_CLOSE_HANDLE, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0);
+        assert_eq!(kernel.memory_pool_usage().application_bytes, 0);
         assert!(kernel.shared_memory(owner_handle).is_none());
         Ok(())
     }
