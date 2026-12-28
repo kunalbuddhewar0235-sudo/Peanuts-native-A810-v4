@@ -3463,7 +3463,7 @@ impl Kernel {
                 if region.attributes & 0x09 != 0 {
                     return Err(KernelError::IpcBufferStateDenied {
                         address: page_address,
-                        actual: u32::from(region.attributes),
+                        actual: region.attributes,
                         required: 0,
                     });
                 }
