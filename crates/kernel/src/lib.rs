@@ -272,6 +272,8 @@ pub const DEFAULT_SYSTEM_MOD_HEAP_BYTES: u64 = 32 * MEBIBYTE;
 /// Total System-pool ceiling: runtime reserve plus the bounded base heap.
 pub const DEFAULT_SYSTEM_POOL_BYTES: u64 =
     DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES + DEFAULT_SYSTEM_MOD_HEAP_BYTES;
+/// Maximum temporary capacity that may be reallocated from Application.
+pub const MAX_APPLICATION_TEMPORARY_BORROW_BYTES: u64 = 10 * MEBIBYTE;
 
 /// Global memory pool charged for process-owned allocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +329,32 @@ pub struct MemoryPoolUsage {
     pub system_bytes: u64,
 }
 
+/// Opaque token for returning a temporary Application-pool capacity borrow.
+#[must_use = "temporary pool capacity must be returned after transient work"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemporaryMemoryBorrow {
+    id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TemporaryMemoryBorrowRecord {
+    id: u64,
+    target: MemoryPoolKind,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MemoryPoolBorrowUsage {
+    applet_bytes: u64,
+    system_bytes: u64,
+}
+
+impl MemoryPoolBorrowUsage {
+    const fn total_bytes(self) -> u64 {
+        self.applet_bytes.saturating_add(self.system_bytes)
+    }
+}
+
 /// Per-process resource ceilings for separately charged memory categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessResourceLimits {
@@ -374,6 +402,7 @@ pub enum ProcessMemoryClass {
 struct MemoryPoolAccountant {
     limits: MemoryPoolLimits,
     usage: MemoryPoolUsage,
+    borrowed: MemoryPoolBorrowUsage,
 }
 
 impl MemoryPoolAccountant {
@@ -385,15 +414,116 @@ impl MemoryPoolAccountant {
                 applet_bytes: 0,
                 system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES,
             },
+            borrowed: MemoryPoolBorrowUsage::default(),
         }
     }
 
     const fn limit(&self, pool: MemoryPoolKind) -> u64 {
         match pool {
-            MemoryPoolKind::Application => self.limits.application_bytes,
+            MemoryPoolKind::Application => self
+                .limits
+                .application_bytes
+                .saturating_sub(self.borrowed.total_bytes()),
+            MemoryPoolKind::Applet => self.limits.applet_bytes.saturating_add(self.borrowed.applet_bytes),
+            MemoryPoolKind::System => self.limits.system_bytes.saturating_add(self.borrowed.system_bytes),
+        }
+    }
+
+    fn borrow_from_application(
+        &mut self,
+        target: MemoryPoolKind,
+        bytes: u64,
+    ) -> Result<(), KernelError> {
+        if bytes == 0 || target == MemoryPoolKind::Application {
+            return Err(KernelError::InvalidTemporaryMemoryBorrowTarget { pool: target });
+        }
+        let requested_borrow = self
+            .borrowed
+            .total_bytes()
+            .checked_add(bytes)
+            .ok_or(KernelError::TemporaryMemoryBorrowLimitExceeded {
+                requested: u64::MAX,
+                limit: MAX_APPLICATION_TEMPORARY_BORROW_BYTES,
+            })?;
+        if requested_borrow > MAX_APPLICATION_TEMPORARY_BORROW_BYTES {
+            return Err(KernelError::TemporaryMemoryBorrowLimitExceeded {
+                requested: requested_borrow,
+                limit: MAX_APPLICATION_TEMPORARY_BORROW_BYTES,
+            });
+        }
+        let application_limit = self
+            .limits
+            .application_bytes
+            .checked_sub(requested_borrow)
+            .ok_or(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                requested: requested_borrow,
+                limit: self.limits.application_bytes,
+            })?;
+        if self.usage.application_bytes > application_limit {
+            return Err(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                requested: self.usage.application_bytes,
+                limit: application_limit,
+            });
+        }
+
+        match target {
+            MemoryPoolKind::Application => unreachable!("validated above"),
+            MemoryPoolKind::Applet => {
+                self.borrowed.applet_bytes = self
+                    .borrowed
+                    .applet_bytes
+                    .checked_add(bytes)
+                    .ok_or(KernelError::AllocationFailed)?;
+            }
+            MemoryPoolKind::System => {
+                self.borrowed.system_bytes = self
+                    .borrowed
+                    .system_bytes
+                    .checked_add(bytes)
+                    .ok_or(KernelError::AllocationFailed)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn return_to_application(
+        &mut self,
+        target: MemoryPoolKind,
+        bytes: u64,
+    ) -> Result<(), KernelError> {
+        let current_borrow = match target {
+            MemoryPoolKind::Application => {
+                return Err(KernelError::InvalidTemporaryMemoryBorrowTarget { pool: target });
+            }
+            MemoryPoolKind::Applet => self.borrowed.applet_bytes,
+            MemoryPoolKind::System => self.borrowed.system_bytes,
+        };
+        let remaining_borrow = current_borrow
+            .checked_sub(bytes)
+            .ok_or(KernelError::AllocationFailed)?;
+        let base_limit = match target {
             MemoryPoolKind::Applet => self.limits.applet_bytes,
             MemoryPoolKind::System => self.limits.system_bytes,
+            MemoryPoolKind::Application => unreachable!("validated above"),
+        };
+        let restored_limit = base_limit
+            .checked_add(remaining_borrow)
+            .ok_or(KernelError::AllocationFailed)?;
+        if self.used(target) > restored_limit {
+            return Err(KernelError::TemporaryMemoryBorrowInUse {
+                pool: target,
+                used: self.used(target),
+                limit: restored_limit,
+            });
         }
+        match target {
+            MemoryPoolKind::Application => unreachable!("validated above"),
+            MemoryPoolKind::Applet => self.borrowed.applet_bytes = remaining_borrow,
+            MemoryPoolKind::System => self.borrowed.system_bytes = remaining_borrow,
+        }
+        Ok(())
     }
 
     const fn used(&self, pool: MemoryPoolKind) -> u64 {
@@ -455,6 +585,15 @@ impl MemoryPoolAccountant {
             });
         }
 
+        let borrowed_total = self.borrowed.total_bytes();
+        let effective_application_limit = limits
+            .application_bytes
+            .checked_sub(borrowed_total)
+            .ok_or(KernelError::MemoryPoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                requested: borrowed_total,
+                limit: limits.application_bytes,
+            })?;
         for pool in [
             MemoryPoolKind::Application,
             MemoryPoolKind::Applet,
@@ -462,9 +601,9 @@ impl MemoryPoolAccountant {
         ] {
             let requested = self.used(pool);
             let limit = match pool {
-                MemoryPoolKind::Application => limits.application_bytes,
-                MemoryPoolKind::Applet => limits.applet_bytes,
-                MemoryPoolKind::System => limits.system_bytes,
+                MemoryPoolKind::Application => effective_application_limit,
+                MemoryPoolKind::Applet => limits.applet_bytes.saturating_add(self.borrowed.applet_bytes),
+                MemoryPoolKind::System => limits.system_bytes.saturating_add(self.borrowed.system_bytes),
             };
             if requested > limit {
                 return Err(KernelError::MemoryPoolLimitExceeded {
@@ -800,6 +939,33 @@ pub enum KernelError {
         /// Configured category capacity.
         limit: u64,
     },
+
+    /// A temporary borrow requested an invalid destination pool.
+    InvalidTemporaryMemoryBorrowTarget {
+        /// Pool supplied as the borrow destination.
+        pool: MemoryPoolKind,
+    },
+    /// Global temporary borrowing from Application exceeded its configured cap.
+    TemporaryMemoryBorrowLimitExceeded {
+        /// Aggregate borrowed bytes after the requested lease.
+        requested: u64,
+        /// Maximum permitted temporary borrow.
+        limit: u64,
+    },
+    /// Borrowed capacity cannot be returned while destination-pool use exceeds its base limit.
+    TemporaryMemoryBorrowInUse {
+        /// Pool whose use still depends on borrowed capacity.
+        pool: MemoryPoolKind,
+        /// Current destination-pool use.
+        used: u64,
+        /// Capacity available after returning this borrow.
+        limit: u64,
+    },
+    /// A temporary memory-borrow token is not active.
+    InvalidTemporaryMemoryBorrow {
+        /// Rejected borrow identifier.
+        id: u64,
+    },
     /// A memory-object handle is not present in the calling process table.
     InvalidMemoryHandle {
         /// Rejected process-local memory handle.
@@ -916,6 +1082,21 @@ impl fmt::Display for KernelError {
                 f,
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
+
+            Self::InvalidTemporaryMemoryBorrowTarget { pool } => {
+                write!(f, "{pool:?} cannot be a temporary Application-pool borrow target")
+            }
+            Self::TemporaryMemoryBorrowLimitExceeded { requested, limit } => write!(
+                f,
+                "temporary Application-pool borrow {requested} exceeds its {limit}-byte cap"
+            ),
+            Self::TemporaryMemoryBorrowInUse { pool, used, limit } => write!(
+                f,
+                "cannot return temporary capacity from {pool:?}: {used} bytes remain in use, limit after return is {limit}"
+            ),
+            Self::InvalidTemporaryMemoryBorrow { id } => {
+                write!(f, "temporary memory-borrow token {id} is not active")
+            }
             Self::InvalidMemoryHandle { handle } => {
                 write!(
                     f,
@@ -985,6 +1166,8 @@ pub struct Kernel {
     events: BTreeMap<EventHandle, KernelEvent>,
     processes: Vec<KernelProcess>,
     memory_pools: MemoryPoolAccountant,
+    temporary_memory_borrows: Vec<TemporaryMemoryBorrowRecord>,
+    next_temporary_memory_borrow_id: u64,
     shared_memories: Vec<KernelSharedMemoryObject>,
     transfer_memories: Vec<KernelTransferMemoryObject>,
     arbitration_waiters: Vec<ArbitrationWaiter>,
@@ -1015,6 +1198,8 @@ impl Kernel {
                 MemoryPoolKind::Application,
             )],
             memory_pools: MemoryPoolAccountant::four_gib_mode(),
+            temporary_memory_borrows: Vec::new(),
+            next_temporary_memory_borrow_id: 1,
             shared_memories: Vec::new(),
             transfer_memories: Vec::new(),
             arbitration_waiters: Vec::new(),
@@ -1089,6 +1274,56 @@ impl Kernel {
         self.memory_pools
             .limit(MemoryPoolKind::System)
             .saturating_sub(self.memory_pools.used(MemoryPoolKind::System))
+    }
+
+    /// Returns a pool's currently effective capacity after active temporary reallocations.
+    pub const fn effective_memory_pool_limit(&self, pool: MemoryPoolKind) -> u64 {
+        self.memory_pools.limit(pool)
+    }
+
+    /// Temporarily reallocates Application capacity to Applet or System.
+    ///
+    /// The global borrow cap is 10 MiB. Application's effective capacity is
+    /// reduced by the borrowed amount, preserving the fixed combined 4 GiB
+    /// capacity. The returned token must be released after transient work ends.
+    pub fn borrow_temporary_memory_from_application(
+        &mut self,
+        target: MemoryPoolKind,
+        bytes: u64,
+    ) -> Result<TemporaryMemoryBorrow, KernelError> {
+        self.temporary_memory_borrows
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let id = self.next_temporary_memory_borrow_id;
+        let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
+        self.memory_pools.borrow_from_application(target, bytes)?;
+        self.temporary_memory_borrows.push(TemporaryMemoryBorrowRecord {
+            id,
+            target,
+            bytes,
+        });
+        self.next_temporary_memory_borrow_id = next_id;
+        Ok(TemporaryMemoryBorrow { id })
+    }
+
+    /// Returns a temporary capacity borrow to Application.
+    ///
+    /// The operation is rejected until the destination pool's live use fits
+    /// its configured non-borrowed capacity.
+    pub fn release_temporary_memory_borrow(
+        &mut self,
+        borrow: TemporaryMemoryBorrow,
+    ) -> Result<(), KernelError> {
+        let index = self
+            .temporary_memory_borrows
+            .iter()
+            .position(|record| record.id == borrow.id)
+            .ok_or(KernelError::InvalidTemporaryMemoryBorrow { id: borrow.id })?;
+        let record = self.temporary_memory_borrows[index];
+        self.memory_pools
+            .return_to_application(record.target, record.bytes)?;
+        self.temporary_memory_borrows.remove(index);
+        Ok(())
     }
 
     /// Reconfigures pool ceilings without invalidating existing reservations.
@@ -5359,5 +5594,161 @@ mod pool_accounting_tests {
         ));
         assert_eq!(kernel.memory_pool_usage().application_bytes, 0x1000);
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod temporary_pool_borrow_tests {
+    use super::{
+        DEFAULT_PROCESS_MEMORY_LIMIT, DEFAULT_SYSTEM_POOL_BYTES, Kernel, KernelError,
+        MAX_APPLICATION_TEMPORARY_BORROW_BYTES, MemoryPoolKind, MemoryPoolLimits,
+        ProcessId, ProcessMemoryClass, ProcessResourceLimits,
+    };
+    use std::error::Error;
+
+    fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
+        ProcessId::new(raw)
+            .ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
+    }
+
+    #[test]
+    fn applet_borrow_is_bounded_and_cannot_be_returned_while_in_use()
+    -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        let limits = MemoryPoolLimits::four_gib_mode();
+        kernel.set_memory_pool_limits(limits)?;
+        let borrow = kernel.borrow_temporary_memory_from_application(
+            MemoryPoolKind::Applet,
+            8 * 1024 * 1024,
+        )?;
+        assert_eq!(
+            kernel.effective_memory_pool_limit(MemoryPoolKind::Application),
+            limits.application_bytes - 8 * 1024 * 1024
+        );
+        assert_eq!(
+            kernel.effective_memory_pool_limit(MemoryPoolKind::Applet),
+            limits.applet_bytes + 8 * 1024 * 1024
+        );
+        assert!(matches!(
+            kernel.borrow_temporary_memory_from_application(
+                MemoryPoolKind::System,
+                3 * 1024 * 1024
+            ),
+            Err(KernelError::TemporaryMemoryBorrowLimitExceeded { .. })
+        ));
+
+        let id = process_id(20)?;
+        kernel.create_process_in_pool(
+            id,
+            64 * 1024 * 1024,
+            MemoryPoolKind::Applet,
+        )?;
+        kernel.set_process_resource_limits(
+            id,
+            ProcessResourceLimits {
+                static_code_bytes: 64 * 1024 * 1024,
+                stack_bytes: 64 * 1024 * 1024,
+                tls_bytes: 64 * 1024 * 1024,
+                ipc_bytes: 64 * 1024 * 1024,
+                gpu_bytes: 64 * 1024 * 1024,
+            },
+        )?;
+        kernel.reserve_process_memory(
+            id,
+            ProcessMemoryClass::Gpu,
+            45 * 1024 * 1024,
+        )?;
+        assert!(matches!(
+            kernel.release_temporary_memory_borrow(borrow),
+            Err(KernelError::TemporaryMemoryBorrowInUse {
+                pool: MemoryPoolKind::Applet,
+                ..
+            })
+        ));
+
+        kernel.release_process_memory(
+            id,
+            ProcessMemoryClass::Gpu,
+            6 * 1024 * 1024,
+        )?;
+        kernel.release_temporary_memory_borrow(borrow)?;
+        assert_eq!(
+            kernel.effective_memory_pool_limit(MemoryPoolKind::Applet),
+            limits.applet_bytes
+        );
+        assert_eq!(
+            kernel.effective_memory_pool_limit(MemoryPoolKind::Application),
+            limits.application_bytes
+        );
+        assert_eq!(
+            kernel.memory_pool_usage().applet_bytes,
+            39 * 1024 * 1024
+        );
+        assert_eq!(
+            kernel.memory_pool_usage().application_bytes,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn system_resource_heap_can_temporarily_borrow_and_return_capacity()
+    -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        let id = process_id(21)?;
+        kernel.create_process(id, 64 * 1024 * 1024)?;
+        let borrow = kernel.borrow_temporary_memory_from_application(
+            MemoryPoolKind::System,
+            1024 * 1024,
+        )?;
+        kernel.reserve_process_system_resources(id, 33 * 1024 * 1024)?;
+        assert!(matches!(
+            kernel.release_temporary_memory_borrow(borrow),
+            Err(KernelError::TemporaryMemoryBorrowInUse {
+                pool: MemoryPoolKind::System,
+                ..
+            })
+        ));
+        kernel.release_process_system_resources(id, 1024 * 1024)?;
+        kernel.release_temporary_memory_borrow(borrow)?;
+        assert_eq!(
+            kernel.effective_memory_pool_limit(MemoryPoolKind::System),
+            DEFAULT_SYSTEM_POOL_BYTES
+        );
+        assert_eq!(
+            kernel.memory_pool_usage().system_bytes,
+            super::DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES + 32 * 1024 * 1024
+        );
+        assert_eq!(
+            kernel.effective_memory_pool_limit(MemoryPoolKind::Application)
+                + DEFAULT_SYSTEM_POOL_BYTES
+                + super::DEFAULT_APPLET_POOL_BYTES,
+            DEFAULT_PROCESS_MEMORY_LIMIT
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn application_cannot_be_a_borrow_target_and_zero_size_borrows_are_rejected() {
+        let mut kernel = Kernel::new(0);
+        assert!(matches!(
+            kernel.borrow_temporary_memory_from_application(
+                MemoryPoolKind::Application,
+                1
+            ),
+            Err(KernelError::InvalidTemporaryMemoryBorrowTarget { .. })
+        ));
+        assert!(matches!(
+            kernel.borrow_temporary_memory_from_application(
+                MemoryPoolKind::Applet,
+                0
+            ),
+            Err(KernelError::InvalidTemporaryMemoryBorrowTarget { .. })
+        ));
+        assert!(
+            MAX_APPLICATION_TEMPORARY_BORROW_BYTES
+                == 10 * 1024 * 1024
+        );
     }
 }
