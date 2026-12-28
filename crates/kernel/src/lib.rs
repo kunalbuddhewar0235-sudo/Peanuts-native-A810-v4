@@ -1558,10 +1558,16 @@ impl fmt::Display for KernelError {
                 )
             }
             Self::InvalidIpcUserBufferAddress { address } => {
-                write!(f, "IPC user buffer address {address:#x} is not 4 KiB aligned")
+                write!(
+                    f,
+                    "IPC user buffer address {address:#x} is not 4 KiB aligned"
+                )
             }
             Self::InvalidIpcUserBufferSize { size } => {
-                write!(f, "IPC user buffer size {size:#x} is invalid or not 4 KiB aligned")
+                write!(
+                    f,
+                    "IPC user buffer size {size:#x} is invalid or not 4 KiB aligned"
+                )
             }
             Self::IpcPointerReceiveListExhausted { size } => write!(
                 f,
@@ -3698,9 +3704,8 @@ impl Kernel {
         if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
             return Err(KernelError::InvalidIpcUserBufferSize { size });
         }
-        let size_usize = usize::try_from(size).map_err(|_| KernelError::InvalidIpcUserBufferSize {
-            size,
-        })?;
+        let size_usize =
+            usize::try_from(size).map_err(|_| KernelError::InvalidIpcUserBufferSize { size })?;
         Self::validate_ipc_pointer_range(
             memory,
             address,
@@ -4491,9 +4496,13 @@ impl Kernel {
         let event = self
             .events
             .get(&handle)
-            .ok_or(KernelError::InvalidEventHandle { handle: handle.raw() })?;
+            .ok_or(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            })?;
         if event.owner_process_id != self.current_process_id || !event.waiters.is_empty() {
-            return Err(KernelError::InvalidEventHandle { handle: handle.raw() });
+            return Err(KernelError::InvalidEventHandle {
+                handle: handle.raw(),
+            });
         }
         let owner = event.owner_process_id;
         self.adjust_process_resource_limit(owner, LimitableResource::EventCountMax, -1)?;
@@ -4521,7 +4530,9 @@ impl Kernel {
                 .get(&event)
                 .is_some_and(|entry| entry.owner_process_id == self.current_process_id)
             {
-                return Err(KernelError::InvalidEventHandle { handle: event.raw() });
+                return Err(KernelError::InvalidEventHandle {
+                    handle: event.raw(),
+                });
             }
         }
         let mut message = Self::read_ipc_message(memory, client_buffer_address)?;
@@ -4832,9 +4843,11 @@ impl Kernel {
                     return Err(KernelError::SessionRemoteClosed);
                 }
             } else if let Some(event) = request.async_event_handle {
-                if !self.events.get(&event).is_some_and(|entry| {
-                    entry.owner_process_id == request.client_process_id
-                }) {
+                if !self
+                    .events
+                    .get(&event)
+                    .is_some_and(|entry| entry.owner_process_id == request.client_process_id)
+                {
                     self.sessions[session_index].active_request = Some(request);
                     return Err(KernelError::SessionRemoteClosed);
                 }
@@ -4882,12 +4895,11 @@ impl Kernel {
             }
 
             if let Some(client_thread) = client_thread {
-                let client = self
-                    .threads
-                    .get_mut(&client_thread)
-                    .ok_or(KernelError::InvalidThreadHandle {
+                let client = self.threads.get_mut(&client_thread).ok_or(
+                    KernelError::InvalidThreadHandle {
                         handle: client_thread.raw(),
-                    })?;
+                    },
+                )?;
                 client.pending_ipc_response = Some(PendingIpcResponse {
                     request_id: request.id,
                     message_address: request.client_buffer_address,
@@ -5631,13 +5643,9 @@ impl Kernel {
                 let size = cpu.register(1).unwrap_or_default();
                 let handle = cpu.register(2).unwrap_or_default() as u32;
                 match memory.as_deref_mut() {
-                    Some(memory) => match self.send_sync_request_with_user_buffer(
-                        address,
-                        size,
-                        handle,
-                        cpu,
-                        memory,
-                    ) {
+                    Some(memory) => match self
+                        .send_sync_request_with_user_buffer(address, size, handle, cpu, memory)
+                    {
                         Ok(action) => Ok(action),
                         Err(KernelError::InvalidIpcUserBufferAddress { .. }) => {
                             cpu.set_register(0, 0xCC01)?;
@@ -5671,13 +5679,9 @@ impl Kernel {
                 let size = cpu.register(2).unwrap_or_default();
                 let handle = cpu.register(3).unwrap_or_default() as u32;
                 match memory.as_deref_mut() {
-                    Some(memory) => match self.send_async_request_with_user_buffer(
-                        address,
-                        size,
-                        handle,
-                        cpu,
-                        memory,
-                    ) {
+                    Some(memory) => match self
+                        .send_async_request_with_user_buffer(address, size, handle, cpu, memory)
+                    {
                         Ok((action, event)) => {
                             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
                             cpu.set_register(1, u64::from(event.raw()))?;
@@ -6492,15 +6496,17 @@ impl Kernel {
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
-                    let event_in_use = self.pending_async_ipc_responses.iter().any(|response| {
-                        response.event_handle == EventHandle(raw_handle)
-                    }) || self.sessions.iter().any(|session| {
-                        session.active_request.as_ref().is_some_and(|request| {
-                            request.async_event_handle == Some(EventHandle(raw_handle))
-                        }) || session.pending_requests.iter().any(|request| {
-                            request.async_event_handle == Some(EventHandle(raw_handle))
-                        })
-                    });
+                    let event_in_use = self
+                        .pending_async_ipc_responses
+                        .iter()
+                        .any(|response| response.event_handle == EventHandle(raw_handle))
+                        || self.sessions.iter().any(|session| {
+                            session.active_request.as_ref().is_some_and(|request| {
+                                request.async_event_handle == Some(EventHandle(raw_handle))
+                            }) || session.pending_requests.iter().any(|request| {
+                                request.async_event_handle == Some(EventHandle(raw_handle))
+                            })
+                        });
                     if event.owner_process_id == self.current_process_id
                         && event.waiters.is_empty()
                         && !event_in_use
