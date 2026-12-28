@@ -3286,7 +3286,7 @@ impl Kernel {
                 })
                 .ok_or(KernelError::AllocationFailed)?;
             if let Some(thread) = self.threads.get_mut(&server_thread) {
-                thread.pending_ipc_incoming = Some((0, Vec::new(), wait_index as u64));
+                thread.pending_ipc_incoming = Some((0, wait_index as u64));
             }
             self.wake_thread(server_thread)?;
         }
@@ -4045,6 +4045,9 @@ impl Kernel {
                 let response_hipc = ipc::HipcMessage::parse(&response)?;
                 if !matches!(response_hipc.message_type, 1 | 6)
                     || !response_hipc.raw_data.starts_with(b"SFCO")
+                    || !response_hipc.pointer_descriptors.is_empty()
+                    || !response_hipc.map_descriptors.is_empty()
+                    || response_hipc.receive_list_count != 0
                 {
                     return Err(KernelError::InvalidCmifReply);
                 }
@@ -4055,27 +4058,32 @@ impl Kernel {
                     response_hipc.move_handle_offsets.clone(),
                 )
             };
-            let request = self.sessions[session_index]
+            let mut request = self.sessions[session_index]
                 .active_request
-                .as_ref()
-                .cloned()
+                .take()
                 .ok_or(KernelError::NoActiveSessionRequest)?;
-            let client_thread = request
-                .client_thread
-                .ok_or(KernelError::SessionRemoteClosed)?;
-            let client =
-                self.threads
-                    .get(&client_thread)
-                    .ok_or(KernelError::InvalidThreadHandle {
-                        handle: client_thread.raw(),
-                    })?;
-            if client.state != ThreadState::Waiting(WaitReason::Ipc)
-                || client.process_id != request.client_process_id
-                || client.thread_local_region != Some(request.client_tls_address)
-            {
+            let Some(client_thread) = request.client_thread else {
+                self.sessions[session_index].active_request = Some(request);
+                return Err(KernelError::SessionRemoteClosed);
+            };
+            let client_valid = self.threads.get(&client_thread).is_some_and(|client| {
+                client.state == ThreadState::Waiting(WaitReason::Ipc)
+                    && client.process_id == request.client_process_id
+                    && client.thread_local_region == Some(request.client_tls_address)
+            });
+            if !client_valid {
+                self.sessions[session_index].active_request = Some(request);
                 return Err(KernelError::SessionRemoteClosed);
             }
-            self.transfer_ipc_handles(
+
+            let buffer_writes = match Self::collect_ipc_buffer_outputs(&request, memory) {
+                Ok(writes) => writes,
+                Err(error) => {
+                    self.sessions[session_index].active_request = Some(request);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.transfer_ipc_handles(
                 self.current_process_id,
                 request.client_process_id,
                 &mut response,
@@ -4085,15 +4093,26 @@ impl Kernel {
                     move_handles: &move_handles,
                     move_offsets: &move_offsets,
                 },
-            )?;
-            let client =
-                self.threads
-                    .get_mut(&client_thread)
-                    .ok_or(KernelError::InvalidThreadHandle {
-                        handle: client_thread.raw(),
-                    })?;
-            client.pending_ipc_response = Some((request.id, response));
-            self.sessions[session_index].active_request = None;
+            ) {
+                self.sessions[session_index].active_request = Some(request);
+                return Err(error);
+            }
+            if let Err(error) = self.release_ipc_buffer_mappings(&mut request, memory) {
+                self.sessions[session_index].active_request = Some(request);
+                return Err(error);
+            }
+
+            let client = self
+                .threads
+                .get_mut(&client_thread)
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: client_thread.raw(),
+                })?;
+            client.pending_ipc_response = Some(PendingIpcResponse {
+                request_id: request.id,
+                message: response,
+                buffer_writes,
+            });
             self.wake_thread(client_thread)?;
         }
 
@@ -4104,13 +4123,26 @@ impl Kernel {
                     && session.server_open
                     && !session.pending_requests.is_empty()
             }) {
-                let request = self.sessions[session_index]
+                let mut request = self.sessions[session_index]
                     .pending_requests
                     .pop_front()
                     .ok_or(KernelError::AllocationFailed)?;
-                self.sessions[session_index].active_request = Some(request.clone());
-                memory.write(tls_address, &request.message)?;
-                memory.write_u32(index_address, index as u32)?;
+                if let Err(error) = Self::map_ipc_buffers_to_server(&mut request, memory) {
+                    self.sessions[session_index]
+                        .pending_requests
+                        .push_front(request);
+                    return Err(error);
+                }
+                if let Err(error) = memory
+                    .write(tls_address, &request.message)
+                    .and_then(|()| memory.write_u32(index_address, index as u32))
+                {
+                    self.sessions[session_index]
+                        .pending_requests
+                        .push_front(request);
+                    return Err(error.into());
+                }
+                self.sessions[session_index].active_request = Some(request);
                 cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
                 return Ok(SvcAction::Returned);
             }
