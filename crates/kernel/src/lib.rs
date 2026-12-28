@@ -53,6 +53,20 @@ pub const SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE: u16 = 0x31;
 pub const SVC_GET_RESOURCE_LIMIT_PEAK_VALUE: u16 = 0x37;
 /// Horizon SVC: create a paired server/client session (0x40).
 pub const SVC_CREATE_SESSION: u16 = 0x40;
+/// Horizon SVC: accept a queued connection on a server port (0x41).
+pub const SVC_ACCEPT_SESSION: u16 = 0x41;
+/// Horizon SVC: reply and receive on server sessions/ports (0x43).
+pub const SVC_REPLY_AND_RECEIVE: u16 = 0x43;
+/// Horizon SVC: connect to a registered named port (0x1F).
+pub const SVC_CONNECT_TO_NAMED_PORT: u16 = 0x1F;
+/// Horizon SVC: send a synchronous IPC request (0x21).
+pub const SVC_SEND_SYNC_REQUEST: u16 = 0x21;
+/// Horizon SVC: create a server/client port pair (0x70).
+pub const SVC_CREATE_PORT: u16 = 0x70;
+/// Horizon SVC: register a named server port (0x71).
+pub const SVC_MANAGE_NAMED_PORT: u16 = 0x71;
+/// Horizon SVC: connect through a client port handle (0x72).
+pub const SVC_CONNECT_TO_PORT: u16 = 0x72;
 /// Horizon SVC: create a ResourceLimit object (0x7D).
 pub const SVC_CREATE_RESOURCE_LIMIT: u16 = 0x7D;
 /// Horizon SVC: set a ResourceLimit object's configured value (0x7E).
@@ -907,6 +921,48 @@ struct KernelSessionObject {
     is_light: bool,
     name: u64,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelIpcRequest {
+    id: u64,
+    client_process_id: ProcessId,
+    client_thread: Option<ThreadHandle>,
+    client_tls_address: u64,
+    message: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingIpcWait {
+    handles: Vec<u32>,
+    tls_address: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelPortObject {
+    owner_process_id: ProcessId,
+    server_handle: u32,
+    client_handle: Option<u32>,
+    name: Option<String>,
+    max_sessions: usize,
+    is_light: bool,
+    pending_sessions: VecDeque<u64>,
+    sessions: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelSessionObject {
+    id: u64,
+    owner_process_id: ProcessId,
+    server_process_id: ProcessId,
+    client_process_id: ProcessId,
+    server_handle: u32,
+    client_handle: u32,
+    server_open: bool,
+    client_open: bool,
+    is_light: bool,
+    name: u64,
+    pending_requests: VecDeque<KernelIpcRequest>,
+    active_request: Option<KernelIpcRequest>,
+}
 
 /// A typed handle for a kernel event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -934,6 +990,10 @@ pub struct KernelThread {
     wake_deadline_ns: Option<u64>,
     pending_wait: Option<PendingWait>,
     pending_svc_result: Option<(u32, u64)>,
+    thread_local_region: Option<u64>,
+    pending_ipc_wait: Option<PendingIpcWait>,
+    pending_ipc_incoming: Option<(u64, Vec<u8>, u64)>,
+    pending_ipc_response: Option<(u64, Vec<u8>)>,
     cancel_sync_pending: bool,
 }
 
@@ -1082,7 +1142,29 @@ pub enum KernelError {
     /// A temporary borrow requested an invalid destination pool.
 
     /// A session endpoint handle is not owned by the caller or is already closed.
-    InvalidSessionHandle {
+    InvalidSessionHandle {    /// A port handle is invalid for the calling process or endpoint role.
+    InvalidPortHandle {
+        /// Rejected port handle.
+        handle: u32,
+    },
+    /// A server port has no queued connection to accept.
+    NoPendingSession,
+    /// A port has reached its configured active-session capacity.
+    PortSessionLimitReached {
+        /// Configured maximum session count.
+        limit: usize,
+    },
+    /// The HIPC/CMIF message is malformed or exceeds supported transport features.
+    IpcFormat(ipc::IpcFormatError),
+    /// The current thread has no configured ThreadLocalRegion.
+    ThreadLocalRegionUnavailable,
+    /// The session has no live remote endpoint.
+    SessionRemoteClosed,
+    /// The session has no active request to reply to.
+    NoActiveSessionRequest,
+    /// The current transport path cannot process map/pointer/receive-list descriptors.
+    UnsupportedIpcDescriptors,
+
         /// Rejected session endpoint handle.
         handle: u32,
     },
@@ -1274,7 +1356,23 @@ impl fmt::Display for KernelError {
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
 
-            Self::InvalidSessionHandle { handle } => {
+            Self::InvalidSessionHandle { handle } => {            Self::InvalidPortHandle { handle } => {
+                write!(f, "port handle {handle:#x} is invalid for the current process")
+            }
+            Self::NoPendingSession => write!(f, "server port has no pending session"),
+            Self::PortSessionLimitReached { limit } => {
+                write!(f, "port has reached its {limit}-session capacity")
+            }
+            Self::IpcFormat(error) => write!(f, "invalid HIPC/CMIF message: {error}"),
+            Self::ThreadLocalRegionUnavailable => {
+                write!(f, "current thread has no configured ThreadLocalRegion")
+            }
+            Self::SessionRemoteClosed => write!(f, "session remote endpoint is closed"),
+            Self::NoActiveSessionRequest => write!(f, "session has no active request to reply to"),
+            Self::UnsupportedIpcDescriptors => {
+                write!(f, "HIPC map, pointer, and receive-list descriptors are not supported by this transport path")
+            }
+
                 write!(f, "session endpoint handle {handle:#x} is invalid")
             }
             Self::InvalidResourceLimitHandle { handle } => {
@@ -1378,6 +1476,11 @@ impl From<MemoryError> for KernelError {
         Self::Memory(error)
     }
 }
+impl From<ipc::IpcFormatError> for KernelError {
+    fn from(error: ipc::IpcFormatError) -> Self {
+        Self::IpcFormat(error)
+    }
+}
 
 /// Effect of dispatching a single SVC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1403,6 +1506,9 @@ pub struct Kernel {
     memory_pools: MemoryPoolAccountant,
     resource_limits: Vec<KernelResourceLimit>,
     sessions: Vec<KernelSessionObject>,
+    ports: Vec<KernelPortObject>,
+    next_session_id: u64,
+    next_ipc_request_id: u64,
     temporary_memory_borrows: Vec<TemporaryMemoryBorrowRecord>,
     next_temporary_memory_borrow_id: u64,
     shared_memories: Vec<KernelSharedMemoryObject>,
@@ -1437,6 +1543,9 @@ impl Kernel {
             memory_pools: MemoryPoolAccountant::four_gib_mode(),
             resource_limits: Vec::new(),
             sessions: Vec::new(),
+            ports: Vec::new(),
+            next_session_id: 1,
+            next_ipc_request_id: 1,
             temporary_memory_borrows: Vec::new(),
             next_temporary_memory_borrow_id: 1,
             shared_memories: Vec::new(),
@@ -2472,6 +2581,10 @@ impl Kernel {
                 wake_deadline_ns: None,
                 pending_wait: None,
                 pending_svc_result: None,
+                thread_local_region: None,
+                pending_ipc_wait: None,
+                pending_ipc_incoming: None,
+                pending_ipc_response: None,
                 cancel_sync_pending: false,
             },
         );
