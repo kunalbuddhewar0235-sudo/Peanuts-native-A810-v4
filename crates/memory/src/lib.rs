@@ -434,6 +434,12 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         page_transfer_memory.resize(page_count_usize, 0);
 
+        let mut page_transfer_mapping = Vec::new();
+        page_transfer_mapping
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_transfer_mapping.resize(page_count_usize, 0);
+
         Ok(Self {
             guest_size,
             segments,
@@ -447,7 +453,7 @@ impl GuestMemory {
             page_saved_permissions,
             page_shared_memory,
             page_transfer_memory,
-            page_transfer_mapping: vec![0; page_count_usize],
+            page_transfer_mapping,
             shared_mappings: Vec::new(),
             transfer_mappings: Vec::new(),
         })
@@ -773,6 +779,8 @@ impl GuestMemory {
                 || self.page_shared_memory[destination_page] != 0
                 || self.page_transfer_memory[source_page] != 0
                 || self.page_transfer_memory[destination_page] != 0
+                || self.page_transfer_mapping[source_page] != 0
+                || self.page_transfer_mapping[destination_page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: source + (offset * PAGE_SIZE) as u64,
@@ -974,6 +982,7 @@ impl GuestMemory {
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
+                || self.page_transfer_mapping[page] != 0
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
