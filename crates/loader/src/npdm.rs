@@ -242,16 +242,19 @@ impl ProcessAddressSpaceLayout {
         validate_optional_range(regions.ipc, guest_size, "IPC")?;
         validate_optional_range(regions.gpu, guest_size, "GPU")?;
 
-        let resident = [
+        let selected_regions = [
+            ("heap", regions.heap_region),
+            ("stack window", regions.stack_region),
+            ("alias window", regions.alias_region),
             ("static code", regions.static_code),
             ("main stack", regions.main_stack),
             ("TLS", regions.tls),
             ("IPC", regions.ipc),
             ("GPU", regions.gpu),
         ];
-        for (index, (left_name, left)) in resident.iter().enumerate() {
+        for (index, (left_name, left)) in selected_regions.iter().enumerate() {
             let Some(left) = left else { continue };
-            for (right_name, right) in resident.iter().skip(index + 1) {
+            for (right_name, right) in selected_regions.iter().skip(index + 1) {
                 let Some(right) = right else { continue };
                 if ranges_overlap_u64(
                     left.base_address,
@@ -646,6 +649,43 @@ mod tests {
         assert_eq!(layout.guest_memory_layout().process_id, Some(7));
         assert_eq!(layout.memory_charges().system_resource_bytes, 0x3000);
         assert_eq!(layout.memory_charges().stack_bytes, 0x4000);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_heap_and_mapping_windows_overlapping_resident_regions() -> Result<(), Box<dyn Error>> {
+        let npdm = NpdmInfo::parse(&synthetic_npdm())?;
+        let overlapping_heap = AslrSelectedRegions {
+            heap_region: Some(MemoryRange {
+                base_address: 0x10_000,
+                size: 0x10_000,
+            }),
+            static_code: Some(MemoryRange {
+                base_address: 0x18_000,
+                size: 0x2000,
+            }),
+            ..AslrSelectedRegions::default()
+        };
+        assert!(matches!(
+            ProcessAddressSpaceLayout::build(&npdm, 1, 0x1_0000_0, overlapping_heap),
+            Err(NpdmError::OverlappingProcessRegions { .. })
+        ));
+
+        let overlapping_windows = AslrSelectedRegions {
+            stack_region: Some(MemoryRange {
+                base_address: 0x20_000,
+                size: 0x10_000,
+            }),
+            alias_region: Some(MemoryRange {
+                base_address: 0x28_000,
+                size: 0x1000,
+            }),
+            ..AslrSelectedRegions::default()
+        };
+        assert!(matches!(
+            ProcessAddressSpaceLayout::build(&npdm, 1, 0x1_0000_0, overlapping_windows),
+            Err(NpdmError::OverlappingProcessRegions { .. })
+        ));
         Ok(())
     }
 
