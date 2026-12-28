@@ -1242,7 +1242,7 @@ impl Kernel {
             SVC_SIGNAL_PROCESS_WIDE_KEY => {
                 let key_address = cpu.register(0).unwrap_or_default();
                 let count = cpu.register(1).unwrap_or_default() as u32 as i32;
-                let Some(memory) = memory.as_deref_mut() else {
+                let Some(memory) = memory else {
                     return Err(KernelError::MemoryUnavailable);
                 };
                 self.signal_process_wide_key(key_address, count, memory)?;
