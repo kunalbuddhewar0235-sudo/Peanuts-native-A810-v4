@@ -234,7 +234,7 @@ impl Aarch64Cpu {
         let lhs = self.read_gpr(source, is_64_bit, true) & mask;
         let rhs = immediate & mask;
 
-        let (raw_result, carry, overflow) = if subtract {
+        let (raw_result, carry_out, overflow) = if subtract {
             let (result, borrow) = lhs.overflowing_sub(rhs);
             let overflow = ((lhs ^ rhs) & (lhs ^ result) & sign_bit(is_64_bit)) != 0;
             (result, !borrow, overflow)
@@ -244,6 +244,11 @@ impl Aarch64Cpu {
             (result, carry, overflow)
         };
         let result = raw_result & mask;
+        let carry = if !is_64_bit && !subtract {
+            raw_result > mask
+        } else {
+            carry_out
+        };
 
         if set_flags {
             self.nzcv = Nzcv {
@@ -269,7 +274,10 @@ impl Aarch64Cpu {
         memory: &mut GuestMemory,
     ) -> Result<(), CpuError> {
         let size_encoding = (instruction >> 30) & 0x3;
-        if size_encoding < 2 || instruction & (1 << 26) != 0 {
+        if size_encoding < 2
+            || instruction & (1 << 26) != 0
+            || instruction & (1 << 23) != 0
+        {
             return Err(CpuError::UnsupportedInstruction {
                 pc: self.program_counter,
                 instruction,
@@ -392,6 +400,24 @@ mod tests {
         cpu.step(&mut memory)?;
         cpu.step(&mut memory)?;
         assert_eq!(cpu.register(2), Some(0x0123_4567_89AB_CDEF));
+        Ok(())
+    }
+
+
+    #[test]
+    fn 32_bit_add_sets_carry_and_zero_flags() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0x3100_0420)?; // ADDS W0, W1, #1
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, u64::from(u32::MAX))?;
+        cpu.step(&mut memory)?;
+
+        assert_eq!(cpu.register(0), Some(0));
+        assert!(cpu.nzcv().zero);
+        assert!(cpu.nzcv().carry);
+        assert!(!cpu.nzcv().negative);
+        assert!(!cpu.nzcv().overflow);
         Ok(())
     }
 
