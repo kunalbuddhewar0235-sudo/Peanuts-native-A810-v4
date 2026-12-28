@@ -4697,7 +4697,10 @@ mod tests {
         assert_eq!(cpu.register(0), Some(0));
         let owner_handle = MemoryHandle(cpu.register(1).unwrap_or_default() as u32);
         let receiver_handle = kernel.duplicate_memory_handle(owner, receiver, owner_handle)?;
-        assert_eq!(kernel.memory_pool_usage().application_bytes, PAGE_SIZE as u64);
+        assert_eq!(
+            kernel.memory_pool_usage().application_bytes,
+            PAGE_SIZE as u64
+        );
 
         cpu.set_register(0, u64::from(owner_handle.raw()))?;
         kernel.dispatch_svc_for_process(owner, SVC_CLOSE_HANDLE, &mut cpu)?;
@@ -4707,7 +4710,10 @@ mod tests {
             kernel.process(owner)?.memory_usage_bytes(),
             PAGE_SIZE as u64
         );
-        assert_eq!(kernel.memory_pool_usage().application_bytes, PAGE_SIZE as u64);
+        assert_eq!(
+            kernel.memory_pool_usage().application_bytes,
+            PAGE_SIZE as u64
+        );
         assert!(kernel.shared_memory(owner_handle).is_none());
 
         kernel.set_current_process(receiver)?;
