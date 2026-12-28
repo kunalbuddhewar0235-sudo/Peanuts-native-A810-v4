@@ -1318,7 +1318,7 @@ impl Kernel {
     /// its configured non-borrowed capacity.
     pub fn release_temporary_memory_borrow(
         &mut self,
-        borrow: TemporaryMemoryBorrow,
+        borrow: &TemporaryMemoryBorrow,
     ) -> Result<(), KernelError> {
         let index = self
             .temporary_memory_borrows
@@ -5666,7 +5666,7 @@ mod temporary_pool_borrow_tests {
             45 * 1024 * 1024,
         )?;
         assert!(matches!(
-            kernel.release_temporary_memory_borrow(borrow),
+            kernel.release_temporary_memory_borrow(&borrow),
             Err(KernelError::TemporaryMemoryBorrowInUse {
                 pool: MemoryPoolKind::Applet,
                 ..
