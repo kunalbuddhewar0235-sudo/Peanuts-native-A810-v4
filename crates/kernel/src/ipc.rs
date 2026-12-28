@@ -96,6 +96,8 @@ pub struct HipcMessage<'a> {
     pub message_type: u16,
     pub copy_handles: Vec<u32>,
     pub move_handles: Vec<u32>,
+    pub copy_handle_offsets: Vec<usize>,
+    pub move_handle_offsets: Vec<usize>,
     pub process_id: Option<u64>,
     pub raw_data: &'a [u8],
     pub raw_data_offset: usize,
@@ -130,6 +132,8 @@ impl<'a> HipcMessage<'a> {
         let mut process_id = None;
         let mut copy_handles = Vec::new();
         let mut move_handles = Vec::new();
+        let mut copy_handle_offsets = Vec::new();
+        let mut move_handle_offsets = Vec::new();
 
         if h1 & 0x8000_0000 != 0 {
             let special = read_u32(buffer, cursor)?;
@@ -152,7 +156,11 @@ impl<'a> HipcMessage<'a> {
             copy_handles
                 .try_reserve_exact(copy_count)
                 .map_err(|_| IpcFormatError::OffsetOverflow)?;
+            copy_handle_offsets
+                .try_reserve_exact(copy_count)
+                .map_err(|_| IpcFormatError::OffsetOverflow)?;
             for _ in 0..copy_count {
+                copy_handle_offsets.push(cursor);
                 copy_handles.push(read_u32(buffer, cursor)?);
                 cursor = cursor
                     .checked_add(4)
@@ -161,7 +169,11 @@ impl<'a> HipcMessage<'a> {
             move_handles
                 .try_reserve_exact(move_count)
                 .map_err(|_| IpcFormatError::OffsetOverflow)?;
+            move_handle_offsets
+                .try_reserve_exact(move_count)
+                .map_err(|_| IpcFormatError::OffsetOverflow)?;
             for _ in 0..move_count {
+                move_handle_offsets.push(cursor);
                 move_handles.push(read_u32(buffer, cursor)?);
                 cursor = cursor
                     .checked_add(4)
@@ -227,6 +239,8 @@ impl<'a> HipcMessage<'a> {
             message_type: (h0 & 0xFFFF) as u16,
             copy_handles,
             move_handles,
+            copy_handle_offsets,
+            move_handle_offsets,
             process_id,
             raw_data,
             raw_data_offset,
@@ -381,6 +395,8 @@ mod tests {
         let hipc = HipcMessage::parse(&data).expect("HIPC parse");
         assert_eq!(hipc.copy_handles, vec![0x1234]);
         assert_eq!(hipc.move_handles, vec![0x5678]);
+        assert_eq!(hipc.copy_handle_offsets, vec![12]);
+        assert_eq!(hipc.move_handle_offsets, vec![16]);
         assert_eq!(hipc.raw_data_offset, 32);
         assert!(CmifRequest::parse(&hipc).is_ok());
     }
