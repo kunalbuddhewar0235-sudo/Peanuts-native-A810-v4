@@ -1,8 +1,750 @@
-//! kernel subsystem for the Rust Nintendo Switch 1 emulator.
+//! Early Horizon kernel model: SVC dispatch, thread scheduling and sync objects.
+//!
+//! This is an executable foundation, not a complete Horizon OS ABI. SVC
+//! numbers and register conventions follow the documented Switch syscall table.
+//! Exact Horizon result-code translation remains a separate compatibility layer.
 
 #![forbid(unsafe_code)]
 
-/// Returns the subsystem name for diagnostics and workspace smoke tests.
-pub const fn subsystem_name() -> &'static str {
-    "kernel"
+use core::fmt;
+use std::collections::{BTreeMap, VecDeque};
+use switch1_cpu::{Aarch64Cpu, CpuError};
+
+/// Horizon SVC number: create a thread.
+pub const SVC_CREATE_THREAD: u16 = 0x08;
+/// Horizon SVC number: start a thread.
+pub const SVC_START_THREAD: u16 = 0x09;
+/// Horizon SVC number: exit the current thread.
+pub const SVC_EXIT_THREAD: u16 = 0x0A;
+/// Horizon SVC number: sleep or yield the current thread.
+pub const SVC_SLEEP_THREAD: u16 = 0x0B;
+/// Horizon SVC number: get a thread priority.
+pub const SVC_GET_THREAD_PRIORITY: u16 = 0x0C;
+/// Horizon SVC number: set a thread priority.
+pub const SVC_SET_THREAD_PRIORITY: u16 = 0x0D;
+/// Horizon SVC number: get the executing processor number.
+pub const SVC_GET_CURRENT_PROCESSOR_NUMBER: u16 = 0x10;
+/// Highest supported Horizon thread priority value.
+pub const MAX_THREAD_PRIORITY: u8 = 0x3F;
+/// Valid Switch CPU core affinity bits for cores 0-3.
+pub const VALID_CORE_AFFINITY_MASK: u64 = 0x0F;
+
+/// A typed thread handle. Zero is never issued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThreadHandle(u32);
+
+impl ThreadHandle {
+    /// Returns the raw guest-visible handle value.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Reasons why a thread is blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    /// The thread is waiting for a timer deadline.
+    Sleep,
+    /// The thread is waiting to acquire a kernel mutex.
+    Mutex(u32),
+    /// The thread is waiting for a kernel event.
+    Event(u32),
+}
+
+/// Current lifecycle state of a kernel thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadState {
+    /// Created but not yet started.
+    Created,
+    /// Eligible to be scheduled.
+    Runnable,
+    /// Currently executing on its assigned processor.
+    Running,
+    /// Blocked until an event, mutex hand-off or timer expiry.
+    Waiting(WaitReason),
+    /// Exited and no longer eligible for scheduling.
+    Terminated,
+}
+
+/// Parameters required to create a Horizon thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadCreateInfo {
+    /// Entry point address; it must be four-byte aligned.
+    pub entry_pc: u64,
+    /// Value passed to the entry point in X0.
+    pub argument: u64,
+    /// Initial stack top; it must be 16-byte aligned.
+    pub stack_top: u64,
+    /// Thread priority, where lower values have higher priority.
+    pub priority: i32,
+    /// Processor ID 0-3, or -2 to use the process default affinity.
+    pub processor_id: i32,
+}
+
+/// A kernel-managed guest thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelThread {
+    handle: ThreadHandle,
+    entry_pc: u64,
+    argument: u64,
+    stack_top: u64,
+    priority: u8,
+    affinity_mask: u64,
+    state: ThreadState,
+    ready_order: u64,
+    wake_deadline_ns: Option<u64>,
+}
+
+impl KernelThread {
+    /// Returns this thread's guest-visible handle.
+    pub const fn handle(&self) -> ThreadHandle { self.handle }
+    /// Returns its entry address.
+    pub const fn entry_pc(&self) -> u64 { self.entry_pc }
+    /// Returns its entry-point argument.
+    pub const fn argument(&self) -> u64 { self.argument }
+    /// Returns the configured stack top.
+    pub const fn stack_top(&self) -> u64 { self.stack_top }
+    /// Returns the thread priority.
+    pub const fn priority(&self) -> u8 { self.priority }
+    /// Returns the processor affinity mask.
+    pub const fn affinity_mask(&self) -> u64 { self.affinity_mask }
+    /// Returns the current lifecycle state.
+    pub const fn state(&self) -> ThreadState { self.state }
+}
+
+/// Kernel failures. These are internal typed errors, not Horizon Result codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelError {
+    /// The entry PC is not AArch64 instruction aligned.
+    MisalignedEntry { entry_pc: u64 },
+    /// The stack top is not 16-byte aligned or is zero.
+    InvalidStackTop { stack_top: u64 },
+    /// Priority is outside the supported 0-63 interval.
+    InvalidPriority { priority: i32 },
+    /// Processor ID is not 0-3 or -2.
+    InvalidProcessorId { processor_id: i32 },
+    /// Processor affinity is empty or contains unsupported bits.
+    InvalidAffinityMask { mask: u64 },
+    /// The requested handle does not exist.
+    InvalidThreadHandle { handle: u32 },
+    /// The operation is invalid for the thread lifecycle state.
+    InvalidThreadState { handle: u32, state: ThreadState },
+    /// No current thread exists for an operation that requires one.
+    NoCurrentThread,
+    /// Sleep duration is negative and not a defined yield value.
+    InvalidSleepDuration { nanoseconds: i64 },
+    /// Guest-visible thread handle space is exhausted.
+    HandleSpaceExhausted,
+    /// Scheduler ordering counter overflowed.
+    SchedulerSequenceOverflow,
+    /// Kernel clock cannot move backwards.
+    ClockMovedBackwards { current_ns: u64, requested_ns: u64 },
+    /// A guest SVC register operation failed.
+    Cpu(CpuError),
+    /// A synchronization operation was attempted by a non-owner.
+    MutexNotOwned,
+    /// Recursive acquisition of the same non-recursive mutex was attempted.
+    RecursiveMutexLock,
+    /// A synchronization queue could not grow.
+    AllocationFailed,
+}
+
+impl fmt::Display for KernelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MisalignedEntry { entry_pc } => write!(f, "thread entry {entry_pc:#x} is misaligned"),
+            Self::InvalidStackTop { stack_top } => write!(f, "thread stack top {stack_top:#x} is invalid"),
+            Self::InvalidPriority { priority } => write!(f, "thread priority {priority} is outside 0..=63"),
+            Self::InvalidProcessorId { processor_id } => write!(f, "processor ID {processor_id} is unsupported"),
+            Self::InvalidAffinityMask { mask } => write!(f, "processor affinity mask {mask:#x} is invalid"),
+            Self::InvalidThreadHandle { handle } => write!(f, "thread handle {handle:#x} does not exist"),
+            Self::InvalidThreadState { handle, state } => write!(f, "thread {handle:#x} cannot operate in {state:?}"),
+            Self::NoCurrentThread => f.write_str("there is no currently running thread"),
+            Self::InvalidSleepDuration { nanoseconds } => write!(f, "sleep duration {nanoseconds} ns is invalid"),
+            Self::HandleSpaceExhausted => f.write_str("thread handle space is exhausted"),
+            Self::SchedulerSequenceOverflow => f.write_str("scheduler ordering sequence overflowed"),
+            Self::ClockMovedBackwards { current_ns, requested_ns } => write!(f, "kernel clock cannot move backwards from {current_ns} to {requested_ns}"),
+            Self::Cpu(error) => write!(f, "CPU context error: {error}"),
+            Self::MutexNotOwned => f.write_str("mutex is not owned by the calling thread"),
+            Self::RecursiveMutexLock => f.write_str("recursive acquisition of a non-recursive mutex"),
+            Self::AllocationFailed => f.write_str("synchronization queue allocation failed"),
+        }
+    }
+}
+
+impl std::error::Error for KernelError {}
+impl From<CpuError> for KernelError {
+    fn from(error: CpuError) -> Self { Self::Cpu(error) }
+}
+
+/// Effect of dispatching a single SVC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvcAction {
+    /// The call completed and the current thread may continue.
+    Returned,
+    /// The scheduler should select another runnable thread.
+    Reschedule,
+    /// The current process requested termination.
+    ExitProcess,
+    /// The SVC number is not implemented by this kernel layer.
+    Unhandled { immediate: u16 },
+}
+
+/// Horizon thread scheduler and initial SVC dispatcher.
+pub struct Kernel {
+    threads: BTreeMap<ThreadHandle, KernelThread>,
+    next_handle: u32,
+    next_ready_order: u64,
+    current_thread: Option<ThreadHandle>,
+    current_processor: u8,
+    clock_ns: u64,
+    process_exited: bool,
+}
+
+impl Default for Kernel {
+    fn default() -> Self { Self::new(0) }
+}
+
+impl Kernel {
+    /// Creates a kernel instance attached to the specified emulated core.
+    pub fn new(current_processor: u8) -> Self {
+        Self {
+            threads: BTreeMap::new(),
+            next_handle: 1,
+            next_ready_order: 1,
+            current_thread: None,
+            current_processor: current_processor.min(3),
+            clock_ns: 0,
+            process_exited: false,
+        }
+    }
+
+    /// Creates a thread in the Created state.
+    pub fn create_thread(&mut self, info: ThreadCreateInfo) -> Result<ThreadHandle, KernelError> {
+        if info.entry_pc & 3 != 0 {
+            return Err(KernelError::MisalignedEntry { entry_pc: info.entry_pc });
+        }
+        if info.stack_top == 0 || info.stack_top & 0xF != 0 {
+            return Err(KernelError::InvalidStackTop { stack_top: info.stack_top });
+        }
+        let priority = u8::try_from(info.priority)
+            .map_err(|_| KernelError::InvalidPriority { priority: info.priority })?;
+        if priority > MAX_THREAD_PRIORITY {
+            return Err(KernelError::InvalidPriority { priority: info.priority });
+        }
+
+        let affinity_mask = match info.processor_id {
+            -2 => VALID_CORE_AFFINITY_MASK,
+            0..=3 => 1_u64 << info.processor_id,
+            _ => return Err(KernelError::InvalidProcessorId { processor_id: info.processor_id }),
+        };
+
+        let raw = self.next_handle;
+        if raw == 0 { return Err(KernelError::HandleSpaceExhausted); }
+        self.next_handle = raw.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
+        let handle = ThreadHandle(raw);
+        self.threads.insert(handle, KernelThread {
+            handle,
+            entry_pc: info.entry_pc,
+            argument: info.argument,
+            stack_top: info.stack_top,
+            priority,
+            affinity_mask,
+            state: ThreadState::Created,
+            ready_order: 0,
+            wake_deadline_ns: None,
+        });
+        Ok(handle)
+    }
+
+    /// Starts a previously created thread and makes it runnable.
+    pub fn start_thread(&mut self, handle: ThreadHandle) -> Result<(), KernelError> {
+        let state = self.thread(handle)?.state;
+        if state != ThreadState::Created {
+            return Err(KernelError::InvalidThreadState { handle: handle.raw(), state });
+        }
+        let order = self.allocate_ready_order()?;
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.state = ThreadState::Runnable;
+        thread.ready_order = order;
+        Ok(())
+    }
+
+    /// Returns a thread by handle.
+    pub fn thread(&self, handle: ThreadHandle) -> Result<&KernelThread, KernelError> {
+        self.threads.get(&handle).ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })
+    }
+
+    /// Returns the current thread handle, if one is executing.
+    pub const fn current_thread(&self) -> Option<ThreadHandle> { self.current_thread }
+    /// Returns whether the process has exited.
+    pub const fn process_exited(&self) -> bool { self.process_exited }
+    /// Returns the emulated monotonic kernel clock in nanoseconds.
+    pub const fn clock_ns(&self) -> u64 { self.clock_ns }
+
+    /// Selects the highest-priority runnable thread compatible with this core.
+    /// Equal-priority threads are selected in FIFO order.
+    pub fn schedule_next(&mut self) -> Result<Option<ThreadHandle>, KernelError> {
+        if let Some(current) = self.current_thread.take() {
+            let order = self.allocate_ready_order()?;
+            if let Some(thread) = self.threads.get_mut(&current) {
+                if thread.state == ThreadState::Running {
+                    thread.state = ThreadState::Runnable;
+                    thread.ready_order = order;
+                }
+            }
+        }
+        let selected = self.threads.values()
+            .filter(|thread| thread.state == ThreadState::Runnable
+                && thread.affinity_mask & (1_u64 << self.current_processor) != 0)
+            .min_by_key(|thread| (thread.priority, thread.ready_order, thread.handle))
+            .map(KernelThread::handle);
+
+        if let Some(handle) = selected {
+            let thread = self.threads.get_mut(&handle)
+                .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+            thread.state = ThreadState::Running;
+            self.current_thread = Some(handle);
+        }
+        Ok(selected)
+    }
+
+    /// Yields the current thread and selects the next runnable thread.
+    pub fn yield_current(&mut self) -> Result<Option<ThreadHandle>, KernelError> {
+        self.schedule_next()
+    }
+
+    /// Blocks the current thread on a synchronization reason and schedules another.
+    pub fn block_current(&mut self, reason: WaitReason) -> Result<Option<ThreadHandle>, KernelError> {
+        let handle = self.current_thread.take().ok_or(KernelError::NoCurrentThread)?;
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.state = ThreadState::Waiting(reason);
+        thread.wake_deadline_ns = None;
+        self.schedule_next()
+    }
+
+    /// Wakes a blocked thread and makes it runnable.
+    pub fn wake_thread(&mut self, handle: ThreadHandle) -> Result<(), KernelError> {
+        let state = self.thread(handle)?.state;
+        if !matches!(state, ThreadState::Waiting(_)) {
+            return Err(KernelError::InvalidThreadState { handle: handle.raw(), state });
+        }
+        let order = self.allocate_ready_order()?;
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.state = ThreadState::Runnable;
+        thread.ready_order = order;
+        thread.wake_deadline_ns = None;
+        Ok(())
+    }
+
+    /// Advances the monotonic clock and wakes all expired sleepers.
+    pub fn advance_time(&mut self, new_time_ns: u64) -> Result<Vec<ThreadHandle>, KernelError> {
+        if new_time_ns < self.clock_ns {
+            return Err(KernelError::ClockMovedBackwards {
+                current_ns: self.clock_ns, requested_ns: new_time_ns,
+            });
+        }
+        self.clock_ns = new_time_ns;
+        let expired: Vec<ThreadHandle> = self.threads.values()
+            .filter(|thread| thread.state == ThreadState::Waiting(WaitReason::Sleep)
+                && thread.wake_deadline_ns.is_some_and(|deadline| deadline <= new_time_ns))
+            .map(KernelThread::handle)
+            .collect();
+        for handle in &expired { self.wake_thread(*handle)?; }
+        Ok(expired)
+    }
+
+    /// Exits the current thread and removes it from scheduling.
+    pub fn exit_current_thread(&mut self) -> Result<(), KernelError> {
+        let handle = self.current_thread.take().ok_or(KernelError::NoCurrentThread)?;
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.state = ThreadState::Terminated;
+        thread.wake_deadline_ns = None;
+        Ok(())
+    }
+
+    /// Gets the priority for a thread handle.
+    pub fn get_thread_priority(&self, handle: ThreadHandle) -> Result<u8, KernelError> {
+        Ok(self.thread(handle)?.priority)
+    }
+
+    /// Sets priority while preserving lifecycle state.
+    pub fn set_thread_priority(&mut self, handle: ThreadHandle, priority: i32) -> Result<(), KernelError> {
+        let priority = u8::try_from(priority)
+            .map_err(|_| KernelError::InvalidPriority { priority })?;
+        if priority > MAX_THREAD_PRIORITY {
+            return Err(KernelError::InvalidPriority { priority: i32::from(priority) });
+        }
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.priority = priority;
+        Ok(())
+    }
+
+    /// Changes affinity for a thread.
+    pub fn set_thread_affinity(&mut self, handle: ThreadHandle, mask: u64) -> Result<(), KernelError> {
+        if mask == 0 || mask & !VALID_CORE_AFFINITY_MASK != 0 {
+            return Err(KernelError::InvalidAffinityMask { mask });
+        }
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.affinity_mask = mask;
+        Ok(())
+    }
+
+    /// Dispatches one decoded AArch64 SVC using the Switch AArch64 register ABI.
+    ///
+    /// Implemented calls: CreateThread, StartThread, ExitThread, SleepThread,
+    /// GetThreadPriority, SetThreadPriority and GetCurrentProcessorNumber.
+    pub fn dispatch_svc(&mut self, immediate: u16, cpu: &mut Aarch64Cpu) -> Result<SvcAction, KernelError> {
+        match immediate {
+            0x07 => {
+                self.process_exited = true;
+                Ok(SvcAction::ExitProcess)
+            }
+            SVC_CREATE_THREAD => {
+                let info = ThreadCreateInfo {
+                    entry_pc: cpu.register(1).unwrap_or_default(),
+                    argument: cpu.register(2).unwrap_or_default(),
+                    stack_top: cpu.register(3).unwrap_or_default(),
+                    priority: cpu.register(4).unwrap_or_default() as u32 as i32,
+                    processor_id: cpu.register(5).unwrap_or_default() as u32 as i32,
+                };
+                let handle = self.create_thread(info)?;
+                cpu.set_register(0, 0)?;
+                cpu.set_register(1, u64::from(handle.raw()))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_START_THREAD => {
+                let handle = ThreadHandle(cpu.register(0).unwrap_or_default() as u32);
+                self.start_thread(handle)?;
+                cpu.set_register(0, 0)?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_EXIT_THREAD => {
+                self.exit_current_thread()?;
+                Ok(SvcAction::Reschedule)
+            }
+            SVC_SLEEP_THREAD => self.sleep_current(cpu.register(0).unwrap_or_default() as i64),
+            SVC_GET_THREAD_PRIORITY => {
+                let handle = ThreadHandle(cpu.register(1).unwrap_or_default() as u32);
+                let priority = self.get_thread_priority(handle)?;
+                cpu.set_register(0, 0)?;
+                cpu.set_register(1, u64::from(priority))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_SET_THREAD_PRIORITY => {
+                let handle = ThreadHandle(cpu.register(0).unwrap_or_default() as u32);
+                let priority = cpu.register(1).unwrap_or_default() as u32 as i32;
+                self.set_thread_priority(handle, priority)?;
+                cpu.set_register(0, 0)?;
+                Ok(SvcAction::Reschedule)
+            }
+            SVC_GET_CURRENT_PROCESSOR_NUMBER => {
+                cpu.set_register(0, u64::from(self.current_processor))?;
+                Ok(SvcAction::Returned)
+            }
+            _ => Ok(SvcAction::Unhandled { immediate }),
+        }
+    }
+
+    fn sleep_current(&mut self, nanoseconds: i64) -> Result<SvcAction, KernelError> {
+        if nanoseconds == 0 || nanoseconds == -1 || nanoseconds == -2 {
+            self.yield_current()?;
+            return Ok(SvcAction::Reschedule);
+        }
+        if nanoseconds < 0 {
+            return Err(KernelError::InvalidSleepDuration { nanoseconds });
+        }
+        let deadline = self.clock_ns.checked_add(nanoseconds as u64)
+            .ok_or(KernelError::InvalidSleepDuration { nanoseconds })?;
+        let handle = self.current_thread.take().ok_or(KernelError::NoCurrentThread)?;
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.state = ThreadState::Waiting(WaitReason::Sleep);
+        thread.wake_deadline_ns = Some(deadline);
+        self.schedule_next()?;
+        Ok(SvcAction::Reschedule)
+    }
+
+    fn allocate_ready_order(&mut self) -> Result<u64, KernelError> {
+        let order = self.next_ready_order;
+        self.next_ready_order = order.checked_add(1)
+            .ok_or(KernelError::SchedulerSequenceOverflow)?;
+        Ok(order)
+    }
+}
+
+/// Result of trying to acquire a mutex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutexAcquire {
+    /// The caller acquired an unowned mutex.
+    Acquired,
+    /// The caller was added to the wait queue.
+    Queued,
+}
+
+/// A non-recursive FIFO kernel mutex with direct owner hand-off.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KernelMutex {
+    owner: Option<ThreadHandle>,
+    waiters: VecDeque<ThreadHandle>,
+}
+
+impl KernelMutex {
+    /// Returns the current owner, if any.
+    pub const fn owner(&self) -> Option<ThreadHandle> { self.owner }
+
+    /// Attempts to acquire the mutex for a thread.
+    pub fn acquire(&mut self, thread: ThreadHandle) -> Result<MutexAcquire, KernelError> {
+        match self.owner {
+            None => {
+                self.owner = Some(thread);
+                Ok(MutexAcquire::Acquired)
+            }
+            Some(owner) if owner == thread => Err(KernelError::RecursiveMutexLock),
+            Some(_) => {
+                if !self.waiters.contains(&thread) {
+                    self.waiters.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+                    self.waiters.push_back(thread);
+                }
+                Ok(MutexAcquire::Queued)
+            }
+        }
+    }
+
+    /// Releases the mutex and transfers ownership to the oldest waiter.
+    pub fn release(&mut self, thread: ThreadHandle) -> Result<Option<ThreadHandle>, KernelError> {
+        if self.owner != Some(thread) { return Err(KernelError::MutexNotOwned); }
+        self.owner = self.waiters.pop_front();
+        Ok(self.owner)
+    }
+}
+
+/// Event reset behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventResetMode {
+    /// Signal remains set until cleared; signaling wakes all waiters.
+    Manual,
+    /// Signal is consumed by one waiter; otherwise it remains pending.
+    Auto,
+}
+
+/// Result of waiting on an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventWait {
+    /// Event was already signaled; the wait completed immediately.
+    Signaled,
+    /// Caller was queued and must be blocked by the scheduler.
+    Queued,
+}
+
+/// An event primitive with explicit manual/auto reset semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelEvent {
+    mode: EventResetMode,
+    signaled: bool,
+    waiters: VecDeque<ThreadHandle>,
+}
+
+impl KernelEvent {
+    /// Creates an unsignaled event.
+    pub fn new(mode: EventResetMode) -> Self {
+        Self { mode, signaled: false, waiters: VecDeque::new() }
+    }
+
+    /// Returns whether the event is currently signaled.
+    pub const fn is_signaled(&self) -> bool { self.signaled }
+
+    /// Waits for the event or queues the caller.
+    pub fn wait(&mut self, thread: ThreadHandle) -> Result<EventWait, KernelError> {
+        if self.signaled {
+            if self.mode == EventResetMode::Auto { self.signaled = false; }
+            return Ok(EventWait::Signaled);
+        }
+        if !self.waiters.contains(&thread) {
+            self.waiters.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+            self.waiters.push_back(thread);
+        }
+        Ok(EventWait::Queued)
+    }
+
+    /// Signals the event and returns threads to wake in FIFO order.
+    pub fn signal(&mut self) -> Result<Vec<ThreadHandle>, KernelError> {
+        let wake_count = match self.mode {
+            EventResetMode::Manual => self.waiters.len(),
+            EventResetMode::Auto => usize::from(!self.waiters.is_empty()),
+        };
+        let mut waking = Vec::new();
+        waking.try_reserve_exact(wake_count).map_err(|_| KernelError::AllocationFailed)?;
+        match self.mode {
+            EventResetMode::Manual => {
+                self.signaled = true;
+                waking.extend(self.waiters.drain(..));
+            }
+            EventResetMode::Auto => {
+                if let Some(waiter) = self.waiters.pop_front() {
+                    waking.push(waiter);
+                    self.signaled = false;
+                } else {
+                    self.signaled = true;
+                }
+            }
+        }
+        Ok(waking)
+    }
+
+    /// Clears the signal state without changing queued waiters.
+    pub fn clear(&mut self) { self.signaled = false; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EventResetMode, EventWait, Kernel, KernelError, KernelEvent, KernelMutex, MutexAcquire,
+        SVC_CREATE_THREAD, SVC_EXIT_THREAD, SVC_GET_THREAD_PRIORITY, SVC_SET_THREAD_PRIORITY,
+        SVC_SLEEP_THREAD, SVC_START_THREAD, ThreadCreateInfo, ThreadHandle, ThreadState, WaitReason,
+    };
+    use std::error::Error;
+    use switch1_cpu::Aarch64Cpu;
+
+    fn thread_info(priority: i32, processor_id: i32) -> ThreadCreateInfo {
+        ThreadCreateInfo {
+            entry_pc: 0x1000,
+            argument: 0x55,
+            stack_top: 0x8000,
+            priority,
+            processor_id,
+        }
+    }
+
+    #[test]
+    fn creates_starts_and_schedules_by_priority_fifo() -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        let lower = kernel.create_thread(thread_info(20, -2))?;
+        let high = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(lower)?;
+        kernel.start_thread(high)?;
+        assert_eq!(kernel.schedule_next()?, Some(high));
+        assert_eq!(kernel.thread(high)?.state(), ThreadState::Running);
+        assert_eq!(kernel.schedule_next()?, Some(high));
+        Ok(())
+    }
+
+    #[test]
+    fn sleep_wakes_only_after_deadline() -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        let first = kernel.create_thread(thread_info(5, -2))?;
+        let second = kernel.create_thread(thread_info(10, -2))?;
+        kernel.start_thread(first)?;
+        kernel.start_thread(second)?;
+        assert_eq!(kernel.schedule_next()?, Some(first));
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(0, 100)?;
+        assert!(matches!(kernel.dispatch_svc(SVC_SLEEP_THREAD, &mut cpu)?, super::SvcAction::Reschedule));
+        assert_eq!(kernel.thread(first)?.state(), ThreadState::Waiting(WaitReason::Sleep));
+        assert_eq!(kernel.current_thread(), Some(second));
+        assert!(kernel.advance_time(99)?.is_empty());
+        assert_eq!(kernel.advance_time(100)?, vec![first]);
+        assert_eq!(kernel.thread(first)?.state(), ThreadState::Runnable);
+        Ok(())
+    }
+
+    #[test]
+    fn svc_create_start_get_and_set_priority() -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, 0x1000)?;
+        cpu.set_register(2, 0xCAFE)?;
+        cpu.set_register(3, 0x8000)?;
+        cpu.set_register(4, 12)?;
+        cpu.set_register(5, u64::MAX - 1)?; // -2: process default affinity
+        kernel.dispatch_svc(SVC_CREATE_THREAD, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        let raw_handle = cpu.register(1).unwrap_or_default() as u32;
+        let handle = ThreadHandle(raw_handle);
+        assert_eq!(kernel.thread(handle)?.argument(), 0xCAFE);
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        kernel.dispatch_svc(SVC_START_THREAD, &mut cpu)?;
+        cpu.set_register(1, u64::from(raw_handle))?;
+        kernel.dispatch_svc(SVC_GET_THREAD_PRIORITY, &mut cpu)?;
+        assert_eq!(cpu.register(1), Some(12));
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        cpu.set_register(1, 3)?;
+        kernel.dispatch_svc(SVC_SET_THREAD_PRIORITY, &mut cpu)?;
+        assert_eq!(kernel.get_thread_priority(handle)?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn exit_thread_marks_state_terminated() -> Result<(), Box<dyn Error>> {
+        let mut kernel = Kernel::new(0);
+        let handle = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(handle)?;
+        assert_eq!(kernel.schedule_next()?, Some(handle));
+        let mut cpu = Aarch64Cpu::new(0);
+        kernel.dispatch_svc(SVC_EXIT_THREAD, &mut cpu)?;
+        assert_eq!(kernel.thread(handle)?.state(), ThreadState::Terminated);
+        assert_eq!(kernel.current_thread(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_thread_parameters() {
+        let mut kernel = Kernel::default();
+        assert!(matches!(kernel.create_thread(ThreadCreateInfo {
+            entry_pc: 0x1002, argument: 0, stack_top: 0x8000,
+            priority: 1, processor_id: -2,
+        }), Err(KernelError::MisalignedEntry { .. })));
+    }
+
+    #[test]
+    fn mutex_hands_off_to_oldest_waiter() -> Result<(), Box<dyn Error>> {
+        let a = ThreadHandle(1);
+        let b = ThreadHandle(2);
+        let c = ThreadHandle(3);
+        let mut mutex = KernelMutex::default();
+        assert_eq!(mutex.acquire(a)?, MutexAcquire::Acquired);
+        assert_eq!(mutex.acquire(b)?, MutexAcquire::Queued);
+        assert_eq!(mutex.acquire(c)?, MutexAcquire::Queued);
+        assert_eq!(mutex.release(a)?, Some(b));
+        assert_eq!(mutex.owner(), Some(b));
+        assert_eq!(mutex.release(b)?, Some(c));
+        Ok(())
+    }
+
+    #[test]
+    fn auto_event_wakes_one_and_consumes_signal() -> Result<(), Box<dyn Error>> {
+        let a = ThreadHandle(1);
+        let b = ThreadHandle(2);
+        let mut event = KernelEvent::new(EventResetMode::Auto);
+        assert_eq!(event.wait(a)?, EventWait::Queued);
+        assert_eq!(event.wait(b)?, EventWait::Queued);
+        assert_eq!(event.signal()?, vec![a]);
+        assert!(!event.is_signaled());
+        assert_eq!(event.signal()?, vec![b]);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_event_wakes_all_and_stays_signaled() -> Result<(), Box<dyn Error>> {
+        let a = ThreadHandle(1);
+        let b = ThreadHandle(2);
+        let mut event = KernelEvent::new(EventResetMode::Manual);
+        event.wait(a)?;
+        event.wait(b)?;
+        assert_eq!(event.signal()?, vec![a, b]);
+        assert!(event.is_signaled());
+        assert_eq!(event.wait(a)?, EventWait::Signaled);
+        event.clear();
+        assert!(!event.is_signaled());
+        Ok(())
+    }
 }

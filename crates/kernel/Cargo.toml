@@ -8,5 +8,8 @@ rust-version.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[dependencies]
+switch1-cpu = { path = "../cpu" }
+
 [lints]
 workspace = true

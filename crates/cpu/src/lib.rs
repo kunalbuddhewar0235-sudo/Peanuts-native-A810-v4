@@ -165,7 +165,7 @@ impl Aarch64Cpu {
     /// The PC remains unchanged when fetch, decode, or a memory operation
     /// fails. Unsupported encodings are reported rather than silently treated
     /// as no-ops.
-    pub fn step(&mut self, memory: &mut GuestMemory) -> Result<(), CpuError> {
+    pub fn step(&mut self, memory: &mut GuestMemory) -> Result<StepOutcome, CpuError> {
         let current_pc = self.program_counter;
         if current_pc & 3 != 0 {
             return Err(CpuError::MisalignedProgramCounter { pc: current_pc });
