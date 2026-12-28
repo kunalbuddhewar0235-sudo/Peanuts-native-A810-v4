@@ -2146,9 +2146,9 @@ mod tests {
     }
 
     #[test]
-    fn arbitrate_lock_translates_invalid_guest_address_to_result_code(
-    ) -> Result<(), Box<dyn Error>> {
-        use super::{SVC_ARBITRATE_LOCK, RESULT_INVALID_ADDRESS};
+    fn arbitrate_lock_translates_invalid_guest_address_to_result_code() -> Result<(), Box<dyn Error>>
+    {
+        use super::{RESULT_INVALID_ADDRESS, SVC_ARBITRATE_LOCK};
 
         let mut kernel = Kernel::new(0);
         let thread = kernel.create_thread(thread_info(5, -2))?;
