@@ -250,7 +250,11 @@ impl Aarch64Cpu {
         }
 
         let shift = halfword * 16;
-        let mask = if is_64_bit { u64::MAX } else { u64::from(u32::MAX) };
+        let mask = if is_64_bit {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
         let immediate = (u64::from((instruction >> 5) & 0xFFFF) << shift) & mask;
         let destination = (instruction & 0x1F) as usize;
         if destination == 31 {
@@ -271,10 +275,7 @@ impl Aarch64Cpu {
         Ok(())
     }
 
-    fn execute_logical_shifted_register(
-        &mut self,
-        instruction: u32,
-    ) -> Result<(), CpuError> {
+    fn execute_logical_shifted_register(&mut self, instruction: u32) -> Result<(), CpuError> {
         let is_64_bit = instruction & (1 << 31) != 0;
         let operation = (instruction >> 29) & 0x3;
         let invert = instruction & (1 << 21) != 0;
@@ -287,7 +288,11 @@ impl Aarch64Cpu {
             });
         }
 
-        let width_mask = if is_64_bit { u64::MAX } else { u64::from(u32::MAX) };
+        let width_mask = if is_64_bit {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
         let rm = ((instruction >> 16) & 0x1F) as usize;
         let rn = ((instruction >> 5) & 0x1F) as usize;
         let rd = (instruction & 0x1F) as usize;
@@ -338,22 +343,22 @@ impl Aarch64Cpu {
         let c = self.nzcv.carry;
         let v = self.nzcv.overflow;
         match condition & 0xF {
-            0x0 => z,             // EQ
-            0x1 => !z,            // NE
-            0x2 => c,             // CS / HS
-            0x3 => !c,            // CC / LO
-            0x4 => n,             // MI
-            0x5 => !n,            // PL
-            0x6 => v,             // VS
-            0x7 => !v,            // VC
-            0x8 => c && !z,       // HI
-            0x9 => !c || z,       // LS
-            0xA => n == v,        // GE
-            0xB => n != v,        // LT
-            0xC => !z && n == v,  // GT
-            0xD => z || n != v,   // LE
-            0xE => true,          // AL
-            _ => false,           // NV
+            0x0 => z,            // EQ
+            0x1 => !z,           // NE
+            0x2 => c,            // CS / HS
+            0x3 => !c,           // CC / LO
+            0x4 => n,            // MI
+            0x5 => !n,           // PL
+            0x6 => v,            // VS
+            0x7 => !v,           // VC
+            0x8 => c && !z,      // HI
+            0x9 => !c || z,      // LS
+            0xA => n == v,       // GE
+            0xB => n != v,       // LT
+            0xC => !z && n == v, // GT
+            0xD => z || n != v,  // LE
+            0xE => true,         // AL
+            _ => false,          // NV
         }
     }
 
@@ -563,7 +568,6 @@ mod tests {
         assert!(!cpu.nzcv().overflow);
         Ok(())
     }
-
 
     #[test]
     fn executes_movn_movk_and_logical_shifted_register() -> Result<(), Box<dyn Error>> {

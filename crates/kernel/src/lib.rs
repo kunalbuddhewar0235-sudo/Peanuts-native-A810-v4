@@ -97,19 +97,33 @@ pub struct KernelThread {
 
 impl KernelThread {
     /// Returns this thread's guest-visible handle.
-    pub const fn handle(&self) -> ThreadHandle { self.handle }
+    pub const fn handle(&self) -> ThreadHandle {
+        self.handle
+    }
     /// Returns its entry address.
-    pub const fn entry_pc(&self) -> u64 { self.entry_pc }
+    pub const fn entry_pc(&self) -> u64 {
+        self.entry_pc
+    }
     /// Returns its entry-point argument.
-    pub const fn argument(&self) -> u64 { self.argument }
+    pub const fn argument(&self) -> u64 {
+        self.argument
+    }
     /// Returns the configured stack top.
-    pub const fn stack_top(&self) -> u64 { self.stack_top }
+    pub const fn stack_top(&self) -> u64 {
+        self.stack_top
+    }
     /// Returns the thread priority.
-    pub const fn priority(&self) -> u8 { self.priority }
+    pub const fn priority(&self) -> u8 {
+        self.priority
+    }
     /// Returns the processor affinity mask.
-    pub const fn affinity_mask(&self) -> u64 { self.affinity_mask }
+    pub const fn affinity_mask(&self) -> u64 {
+        self.affinity_mask
+    }
     /// Returns the current lifecycle state.
-    pub const fn state(&self) -> ThreadState { self.state }
+    pub const fn state(&self) -> ThreadState {
+        self.state
+    }
 }
 
 /// Kernel failures. These are internal typed errors, not Horizon Result codes.
@@ -152,21 +166,47 @@ pub enum KernelError {
 impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MisalignedEntry { entry_pc } => write!(f, "thread entry {entry_pc:#x} is misaligned"),
-            Self::InvalidStackTop { stack_top } => write!(f, "thread stack top {stack_top:#x} is invalid"),
-            Self::InvalidPriority { priority } => write!(f, "thread priority {priority} is outside 0..=63"),
-            Self::InvalidProcessorId { processor_id } => write!(f, "processor ID {processor_id} is unsupported"),
-            Self::InvalidAffinityMask { mask } => write!(f, "processor affinity mask {mask:#x} is invalid"),
-            Self::InvalidThreadHandle { handle } => write!(f, "thread handle {handle:#x} does not exist"),
-            Self::InvalidThreadState { handle, state } => write!(f, "thread {handle:#x} cannot operate in {state:?}"),
+            Self::MisalignedEntry { entry_pc } => {
+                write!(f, "thread entry {entry_pc:#x} is misaligned")
+            }
+            Self::InvalidStackTop { stack_top } => {
+                write!(f, "thread stack top {stack_top:#x} is invalid")
+            }
+            Self::InvalidPriority { priority } => {
+                write!(f, "thread priority {priority} is outside 0..=63")
+            }
+            Self::InvalidProcessorId { processor_id } => {
+                write!(f, "processor ID {processor_id} is unsupported")
+            }
+            Self::InvalidAffinityMask { mask } => {
+                write!(f, "processor affinity mask {mask:#x} is invalid")
+            }
+            Self::InvalidThreadHandle { handle } => {
+                write!(f, "thread handle {handle:#x} does not exist")
+            }
+            Self::InvalidThreadState { handle, state } => {
+                write!(f, "thread {handle:#x} cannot operate in {state:?}")
+            }
             Self::NoCurrentThread => f.write_str("there is no currently running thread"),
-            Self::InvalidSleepDuration { nanoseconds } => write!(f, "sleep duration {nanoseconds} ns is invalid"),
+            Self::InvalidSleepDuration { nanoseconds } => {
+                write!(f, "sleep duration {nanoseconds} ns is invalid")
+            }
             Self::HandleSpaceExhausted => f.write_str("thread handle space is exhausted"),
-            Self::SchedulerSequenceOverflow => f.write_str("scheduler ordering sequence overflowed"),
-            Self::ClockMovedBackwards { current_ns, requested_ns } => write!(f, "kernel clock cannot move backwards from {current_ns} to {requested_ns}"),
+            Self::SchedulerSequenceOverflow => {
+                f.write_str("scheduler ordering sequence overflowed")
+            }
+            Self::ClockMovedBackwards {
+                current_ns,
+                requested_ns,
+            } => write!(
+                f,
+                "kernel clock cannot move backwards from {current_ns} to {requested_ns}"
+            ),
             Self::Cpu(error) => write!(f, "CPU context error: {error}"),
             Self::MutexNotOwned => f.write_str("mutex is not owned by the calling thread"),
-            Self::RecursiveMutexLock => f.write_str("recursive acquisition of a non-recursive mutex"),
+            Self::RecursiveMutexLock => {
+                f.write_str("recursive acquisition of a non-recursive mutex")
+            }
             Self::AllocationFailed => f.write_str("synchronization queue allocation failed"),
         }
     }
@@ -174,7 +214,9 @@ impl fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 impl From<CpuError> for KernelError {
-    fn from(error: CpuError) -> Self { Self::Cpu(error) }
+    fn from(error: CpuError) -> Self {
+        Self::Cpu(error)
+    }
 }
 
 /// Effect of dispatching a single SVC.
@@ -202,7 +244,9 @@ pub struct Kernel {
 }
 
 impl Default for Kernel {
-    fn default() -> Self { Self::new(0) }
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl Kernel {
@@ -222,38 +266,56 @@ impl Kernel {
     /// Creates a thread in the Created state.
     pub fn create_thread(&mut self, info: ThreadCreateInfo) -> Result<ThreadHandle, KernelError> {
         if info.entry_pc & 3 != 0 {
-            return Err(KernelError::MisalignedEntry { entry_pc: info.entry_pc });
+            return Err(KernelError::MisalignedEntry {
+                entry_pc: info.entry_pc,
+            });
         }
         if info.stack_top == 0 || info.stack_top & 0xF != 0 {
-            return Err(KernelError::InvalidStackTop { stack_top: info.stack_top });
+            return Err(KernelError::InvalidStackTop {
+                stack_top: info.stack_top,
+            });
         }
-        let priority = u8::try_from(info.priority)
-            .map_err(|_| KernelError::InvalidPriority { priority: info.priority })?;
+        let priority = u8::try_from(info.priority).map_err(|_| KernelError::InvalidPriority {
+            priority: info.priority,
+        })?;
         if priority > MAX_THREAD_PRIORITY {
-            return Err(KernelError::InvalidPriority { priority: info.priority });
+            return Err(KernelError::InvalidPriority {
+                priority: info.priority,
+            });
         }
 
         let affinity_mask = match info.processor_id {
             -2 => VALID_CORE_AFFINITY_MASK,
             0..=3 => 1_u64 << info.processor_id,
-            _ => return Err(KernelError::InvalidProcessorId { processor_id: info.processor_id }),
+            _ => {
+                return Err(KernelError::InvalidProcessorId {
+                    processor_id: info.processor_id,
+                });
+            }
         };
 
         let raw = self.next_handle;
-        if raw == 0 { return Err(KernelError::HandleSpaceExhausted); }
-        self.next_handle = raw.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
+        if raw == 0 {
+            return Err(KernelError::HandleSpaceExhausted);
+        }
+        self.next_handle = raw
+            .checked_add(1)
+            .ok_or(KernelError::HandleSpaceExhausted)?;
         let handle = ThreadHandle(raw);
-        self.threads.insert(handle, KernelThread {
+        self.threads.insert(
             handle,
-            entry_pc: info.entry_pc,
-            argument: info.argument,
-            stack_top: info.stack_top,
-            priority,
-            affinity_mask,
-            state: ThreadState::Created,
-            ready_order: 0,
-            wake_deadline_ns: None,
-        });
+            KernelThread {
+                handle,
+                entry_pc: info.entry_pc,
+                argument: info.argument,
+                stack_top: info.stack_top,
+                priority,
+                affinity_mask,
+                state: ThreadState::Created,
+                ready_order: 0,
+                wake_deadline_ns: None,
+            },
+        );
         Ok(handle)
     }
 
@@ -261,11 +323,18 @@ impl Kernel {
     pub fn start_thread(&mut self, handle: ThreadHandle) -> Result<(), KernelError> {
         let state = self.thread(handle)?.state;
         if state != ThreadState::Created {
-            return Err(KernelError::InvalidThreadState { handle: handle.raw(), state });
+            return Err(KernelError::InvalidThreadState {
+                handle: handle.raw(),
+                state,
+            });
         }
         let order = self.allocate_ready_order()?;
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.state = ThreadState::Runnable;
         thread.ready_order = order;
         Ok(())
@@ -273,15 +342,25 @@ impl Kernel {
 
     /// Returns a thread by handle.
     pub fn thread(&self, handle: ThreadHandle) -> Result<&KernelThread, KernelError> {
-        self.threads.get(&handle).ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })
+        self.threads
+            .get(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })
     }
 
     /// Returns the current thread handle, if one is executing.
-    pub const fn current_thread(&self) -> Option<ThreadHandle> { self.current_thread }
+    pub const fn current_thread(&self) -> Option<ThreadHandle> {
+        self.current_thread
+    }
     /// Returns whether the process has exited.
-    pub const fn process_exited(&self) -> bool { self.process_exited }
+    pub const fn process_exited(&self) -> bool {
+        self.process_exited
+    }
     /// Returns the emulated monotonic kernel clock in nanoseconds.
-    pub const fn clock_ns(&self) -> u64 { self.clock_ns }
+    pub const fn clock_ns(&self) -> u64 {
+        self.clock_ns
+    }
 
     /// Selects the highest-priority runnable thread compatible with this core.
     /// Equal-priority threads are selected in FIFO order.
@@ -295,15 +374,23 @@ impl Kernel {
                 }
             }
         }
-        let selected = self.threads.values()
-            .filter(|thread| thread.state == ThreadState::Runnable
-                && thread.affinity_mask & (1_u64 << self.current_processor) != 0)
+        let selected = self
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.state == ThreadState::Runnable
+                    && thread.affinity_mask & (1_u64 << self.current_processor) != 0
+            })
             .min_by_key(|thread| (thread.priority, thread.ready_order, thread.handle))
             .map(KernelThread::handle);
 
         if let Some(handle) = selected {
-            let thread = self.threads.get_mut(&handle)
-                .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+            let thread = self
+                .threads
+                .get_mut(&handle)
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: handle.raw(),
+                })?;
             thread.state = ThreadState::Running;
             self.current_thread = Some(handle);
         }
@@ -316,10 +403,20 @@ impl Kernel {
     }
 
     /// Blocks the current thread on a synchronization reason and schedules another.
-    pub fn block_current(&mut self, reason: WaitReason) -> Result<Option<ThreadHandle>, KernelError> {
-        let handle = self.current_thread.take().ok_or(KernelError::NoCurrentThread)?;
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+    pub fn block_current(
+        &mut self,
+        reason: WaitReason,
+    ) -> Result<Option<ThreadHandle>, KernelError> {
+        let handle = self
+            .current_thread
+            .take()
+            .ok_or(KernelError::NoCurrentThread)?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.state = ThreadState::Waiting(reason);
         thread.wake_deadline_ns = None;
         self.schedule_next()
@@ -329,11 +426,18 @@ impl Kernel {
     pub fn wake_thread(&mut self, handle: ThreadHandle) -> Result<(), KernelError> {
         let state = self.thread(handle)?.state;
         if !matches!(state, ThreadState::Waiting(_)) {
-            return Err(KernelError::InvalidThreadState { handle: handle.raw(), state });
+            return Err(KernelError::InvalidThreadState {
+                handle: handle.raw(),
+                state,
+            });
         }
         let order = self.allocate_ready_order()?;
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.state = ThreadState::Runnable;
         thread.ready_order = order;
         thread.wake_deadline_ns = None;
@@ -344,24 +448,40 @@ impl Kernel {
     pub fn advance_time(&mut self, new_time_ns: u64) -> Result<Vec<ThreadHandle>, KernelError> {
         if new_time_ns < self.clock_ns {
             return Err(KernelError::ClockMovedBackwards {
-                current_ns: self.clock_ns, requested_ns: new_time_ns,
+                current_ns: self.clock_ns,
+                requested_ns: new_time_ns,
             });
         }
         self.clock_ns = new_time_ns;
-        let expired: Vec<ThreadHandle> = self.threads.values()
-            .filter(|thread| thread.state == ThreadState::Waiting(WaitReason::Sleep)
-                && thread.wake_deadline_ns.is_some_and(|deadline| deadline <= new_time_ns))
+        let expired: Vec<ThreadHandle> = self
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.state == ThreadState::Waiting(WaitReason::Sleep)
+                    && thread
+                        .wake_deadline_ns
+                        .is_some_and(|deadline| deadline <= new_time_ns)
+            })
             .map(KernelThread::handle)
             .collect();
-        for handle in &expired { self.wake_thread(*handle)?; }
+        for handle in &expired {
+            self.wake_thread(*handle)?;
+        }
         Ok(expired)
     }
 
     /// Exits the current thread and removes it from scheduling.
     pub fn exit_current_thread(&mut self) -> Result<(), KernelError> {
-        let handle = self.current_thread.take().ok_or(KernelError::NoCurrentThread)?;
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let handle = self
+            .current_thread
+            .take()
+            .ok_or(KernelError::NoCurrentThread)?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.state = ThreadState::Terminated;
         thread.wake_deadline_ns = None;
         Ok(())
@@ -373,25 +493,43 @@ impl Kernel {
     }
 
     /// Sets priority while preserving lifecycle state.
-    pub fn set_thread_priority(&mut self, handle: ThreadHandle, priority: i32) -> Result<(), KernelError> {
-        let priority = u8::try_from(priority)
-            .map_err(|_| KernelError::InvalidPriority { priority })?;
+    pub fn set_thread_priority(
+        &mut self,
+        handle: ThreadHandle,
+        priority: i32,
+    ) -> Result<(), KernelError> {
+        let priority =
+            u8::try_from(priority).map_err(|_| KernelError::InvalidPriority { priority })?;
         if priority > MAX_THREAD_PRIORITY {
-            return Err(KernelError::InvalidPriority { priority: i32::from(priority) });
+            return Err(KernelError::InvalidPriority {
+                priority: i32::from(priority),
+            });
         }
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.priority = priority;
         Ok(())
     }
 
     /// Changes affinity for a thread.
-    pub fn set_thread_affinity(&mut self, handle: ThreadHandle, mask: u64) -> Result<(), KernelError> {
+    pub fn set_thread_affinity(
+        &mut self,
+        handle: ThreadHandle,
+        mask: u64,
+    ) -> Result<(), KernelError> {
         if mask == 0 || mask & !VALID_CORE_AFFINITY_MASK != 0 {
             return Err(KernelError::InvalidAffinityMask { mask });
         }
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.affinity_mask = mask;
         Ok(())
     }
@@ -400,7 +538,11 @@ impl Kernel {
     ///
     /// Implemented calls: CreateThread, StartThread, ExitThread, SleepThread,
     /// GetThreadPriority, SetThreadPriority and GetCurrentProcessorNumber.
-    pub fn dispatch_svc(&mut self, immediate: u16, cpu: &mut Aarch64Cpu) -> Result<SvcAction, KernelError> {
+    pub fn dispatch_svc(
+        &mut self,
+        immediate: u16,
+        cpu: &mut Aarch64Cpu,
+    ) -> Result<SvcAction, KernelError> {
         match immediate {
             0x07 => {
                 self.process_exited = true;
@@ -460,11 +602,20 @@ impl Kernel {
         if nanoseconds < 0 {
             return Err(KernelError::InvalidSleepDuration { nanoseconds });
         }
-        let deadline = self.clock_ns.checked_add(nanoseconds as u64)
+        let deadline = self
+            .clock_ns
+            .checked_add(nanoseconds as u64)
             .ok_or(KernelError::InvalidSleepDuration { nanoseconds })?;
-        let handle = self.current_thread.take().ok_or(KernelError::NoCurrentThread)?;
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let handle = self
+            .current_thread
+            .take()
+            .ok_or(KernelError::NoCurrentThread)?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.state = ThreadState::Waiting(WaitReason::Sleep);
         thread.wake_deadline_ns = Some(deadline);
         self.schedule_next()?;
@@ -473,7 +624,8 @@ impl Kernel {
 
     fn allocate_ready_order(&mut self) -> Result<u64, KernelError> {
         let order = self.next_ready_order;
-        self.next_ready_order = order.checked_add(1)
+        self.next_ready_order = order
+            .checked_add(1)
             .ok_or(KernelError::SchedulerSequenceOverflow)?;
         Ok(order)
     }
@@ -497,7 +649,9 @@ pub struct KernelMutex {
 
 impl KernelMutex {
     /// Returns the current owner, if any.
-    pub const fn owner(&self) -> Option<ThreadHandle> { self.owner }
+    pub const fn owner(&self) -> Option<ThreadHandle> {
+        self.owner
+    }
 
     /// Attempts to acquire the mutex for a thread.
     pub fn acquire(&mut self, thread: ThreadHandle) -> Result<MutexAcquire, KernelError> {
@@ -509,7 +663,9 @@ impl KernelMutex {
             Some(owner) if owner == thread => Err(KernelError::RecursiveMutexLock),
             Some(_) => {
                 if !self.waiters.contains(&thread) {
-                    self.waiters.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+                    self.waiters
+                        .try_reserve(1)
+                        .map_err(|_| KernelError::AllocationFailed)?;
                     self.waiters.push_back(thread);
                 }
                 Ok(MutexAcquire::Queued)
@@ -519,7 +675,9 @@ impl KernelMutex {
 
     /// Releases the mutex and transfers ownership to the oldest waiter.
     pub fn release(&mut self, thread: ThreadHandle) -> Result<Option<ThreadHandle>, KernelError> {
-        if self.owner != Some(thread) { return Err(KernelError::MutexNotOwned); }
+        if self.owner != Some(thread) {
+            return Err(KernelError::MutexNotOwned);
+        }
         self.owner = self.waiters.pop_front();
         Ok(self.owner)
     }
@@ -554,20 +712,30 @@ pub struct KernelEvent {
 impl KernelEvent {
     /// Creates an unsignaled event.
     pub fn new(mode: EventResetMode) -> Self {
-        Self { mode, signaled: false, waiters: VecDeque::new() }
+        Self {
+            mode,
+            signaled: false,
+            waiters: VecDeque::new(),
+        }
     }
 
     /// Returns whether the event is currently signaled.
-    pub const fn is_signaled(&self) -> bool { self.signaled }
+    pub const fn is_signaled(&self) -> bool {
+        self.signaled
+    }
 
     /// Waits for the event or queues the caller.
     pub fn wait(&mut self, thread: ThreadHandle) -> Result<EventWait, KernelError> {
         if self.signaled {
-            if self.mode == EventResetMode::Auto { self.signaled = false; }
+            if self.mode == EventResetMode::Auto {
+                self.signaled = false;
+            }
             return Ok(EventWait::Signaled);
         }
         if !self.waiters.contains(&thread) {
-            self.waiters.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+            self.waiters
+                .try_reserve(1)
+                .map_err(|_| KernelError::AllocationFailed)?;
             self.waiters.push_back(thread);
         }
         Ok(EventWait::Queued)
@@ -580,7 +748,9 @@ impl KernelEvent {
             EventResetMode::Auto => usize::from(!self.waiters.is_empty()),
         };
         let mut waking = Vec::new();
-        waking.try_reserve_exact(wake_count).map_err(|_| KernelError::AllocationFailed)?;
+        waking
+            .try_reserve_exact(wake_count)
+            .map_err(|_| KernelError::AllocationFailed)?;
         match self.mode {
             EventResetMode::Manual => {
                 self.signaled = true;
@@ -599,7 +769,9 @@ impl KernelEvent {
     }
 
     /// Clears the signal state without changing queued waiters.
-    pub fn clear(&mut self) { self.signaled = false; }
+    pub fn clear(&mut self) {
+        self.signaled = false;
+    }
 }
 
 #[cfg(test)]
@@ -607,7 +779,8 @@ mod tests {
     use super::{
         EventResetMode, EventWait, Kernel, KernelError, KernelEvent, KernelMutex, MutexAcquire,
         SVC_CREATE_THREAD, SVC_EXIT_THREAD, SVC_GET_THREAD_PRIORITY, SVC_SET_THREAD_PRIORITY,
-        SVC_SLEEP_THREAD, SVC_START_THREAD, ThreadCreateInfo, ThreadHandle, ThreadState, WaitReason,
+        SVC_SLEEP_THREAD, SVC_START_THREAD, ThreadCreateInfo, ThreadHandle, ThreadState,
+        WaitReason,
     };
     use std::error::Error;
     use switch1_cpu::Aarch64Cpu;
@@ -646,8 +819,14 @@ mod tests {
 
         let mut cpu = Aarch64Cpu::new(0);
         cpu.set_register(0, 100)?;
-        assert!(matches!(kernel.dispatch_svc(SVC_SLEEP_THREAD, &mut cpu)?, super::SvcAction::Reschedule));
-        assert_eq!(kernel.thread(first)?.state(), ThreadState::Waiting(WaitReason::Sleep));
+        assert!(matches!(
+            kernel.dispatch_svc(SVC_SLEEP_THREAD, &mut cpu)?,
+            super::SvcAction::Reschedule
+        ));
+        assert_eq!(
+            kernel.thread(first)?.state(),
+            ThreadState::Waiting(WaitReason::Sleep)
+        );
         assert_eq!(kernel.current_thread(), Some(second));
         assert!(kernel.advance_time(99)?.is_empty());
         assert_eq!(kernel.advance_time(100)?, vec![first]);
@@ -699,10 +878,16 @@ mod tests {
     #[test]
     fn rejects_invalid_thread_parameters() {
         let mut kernel = Kernel::default();
-        assert!(matches!(kernel.create_thread(ThreadCreateInfo {
-            entry_pc: 0x1002, argument: 0, stack_top: 0x8000,
-            priority: 1, processor_id: -2,
-        }), Err(KernelError::MisalignedEntry { .. })));
+        assert!(matches!(
+            kernel.create_thread(ThreadCreateInfo {
+                entry_pc: 0x1002,
+                argument: 0,
+                stack_top: 0x8000,
+                priority: 1,
+                processor_id: -2,
+            }),
+            Err(KernelError::MisalignedEntry { .. })
+        ));
     }
 
     #[test]
