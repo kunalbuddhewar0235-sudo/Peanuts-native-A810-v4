@@ -1441,6 +1441,25 @@ impl Kernel {
         RESULT_SUCCESS
     }
 
+    fn memory_result_code(error: &MemoryError) -> u32 {
+        match error {
+            MemoryError::OutOfBounds { .. } | MemoryError::PermissionDenied { .. } => {
+                RESULT_INVALID_ADDRESS
+            }
+            MemoryError::UnalignedAddress { .. } => 0xCC01,
+            MemoryError::InvalidAlignment { .. } | MemoryError::InvalidGuestSize { .. } => {
+                RESULT_INVALID_SIZE
+            }
+            MemoryError::AllocationFailed => 0xCE01,
+            MemoryError::UnbackedPage { .. }
+            | MemoryError::MappingConflict { .. }
+            | MemoryError::OverlappingMapping { .. }
+            | MemoryError::InvalidMemoryState { .. } => RESULT_INVALID_MEMORY_STATE,
+            MemoryError::InvalidPermission { .. } => 0xD801,
+            _ => RESULT_INVALID_MEMORY_STATE,
+        }
+    }
+
     fn query_memory(
         &self,
         address: u64,
@@ -1672,7 +1691,7 @@ impl Kernel {
                                                 address,
                                                 &shared.memory,
                                                 permissions,
-                                            )
+                                            ).map_err(KernelError::from)
                                         })
                                 } else {
                                     memory
@@ -1683,7 +1702,7 @@ impl Kernel {
                                                 address,
                                                 &shared.memory,
                                                 permissions,
-                                            )
+                                            ).map_err(KernelError::from)
                                         })
                                 };
                                 match mapped {
@@ -1757,6 +1776,7 @@ impl Kernel {
                                 .ok_or(KernelError::MemoryUnavailable)
                                 .and_then(|guest| {
                                     guest.unmap_shared_memory(address, &shared.memory)
+                                        .map_err(KernelError::from)
                                 });
                             match unmap {
                                 Ok(()) => {
@@ -1873,7 +1893,7 @@ impl Kernel {
                                             &transfer.memory,
                                             size,
                                             permissions,
-                                        )
+                                        ).map_err(KernelError::from)
                                     });
                                 match mapped {
                                     Ok(()) => {
@@ -1943,6 +1963,7 @@ impl Kernel {
                             .ok_or(KernelError::MemoryUnavailable)
                             .and_then(|guest| {
                                 guest.unmap_transfer_memory(address, &transfer.memory, size)
+                                    .map_err(KernelError::from)
                             });
                         match unmap {
                             Ok(()) => {
