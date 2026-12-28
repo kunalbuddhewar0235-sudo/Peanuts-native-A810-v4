@@ -1687,22 +1687,26 @@ impl Kernel {
                                         .as_deref_mut()
                                         .ok_or(KernelError::MemoryUnavailable)
                                         .and_then(|guest| {
-                                            guest.map_shared_memory(
-                                                address,
-                                                &shared.memory,
-                                                permissions,
-                                            ).map_err(KernelError::from)
+                                            guest
+                                                .map_shared_memory(
+                                                    address,
+                                                    &shared.memory,
+                                                    permissions,
+                                                )
+                                                .map_err(KernelError::from)
                                         })
                                 } else {
                                     memory
                                         .as_deref_mut()
                                         .ok_or(KernelError::MemoryUnavailable)
                                         .and_then(|guest| {
-                                            guest.map_shared_memory_as_owner(
-                                                address,
-                                                &shared.memory,
-                                                permissions,
-                                            ).map_err(KernelError::from)
+                                            guest
+                                                .map_shared_memory_as_owner(
+                                                    address,
+                                                    &shared.memory,
+                                                    permissions,
+                                                )
+                                                .map_err(KernelError::from)
                                         })
                                 };
                                 match mapped {
@@ -1775,7 +1779,8 @@ impl Kernel {
                                 .as_deref_mut()
                                 .ok_or(KernelError::MemoryUnavailable)
                                 .and_then(|guest| {
-                                    guest.unmap_shared_memory(address, &shared.memory)
+                                    guest
+                                        .unmap_shared_memory(address, &shared.memory)
                                         .map_err(KernelError::from)
                                 });
                             match unmap {
@@ -1888,12 +1893,14 @@ impl Kernel {
                                     .as_deref_mut()
                                     .ok_or(KernelError::MemoryUnavailable)
                                     .and_then(|guest| {
-                                        guest.map_transfer_memory(
-                                            address,
-                                            &transfer.memory,
-                                            size,
-                                            permissions,
-                                        ).map_err(KernelError::from)
+                                        guest
+                                            .map_transfer_memory(
+                                                address,
+                                                &transfer.memory,
+                                                size,
+                                                permissions,
+                                            )
+                                            .map_err(KernelError::from)
                                     });
                                 match mapped {
                                     Ok(()) => {
@@ -1962,7 +1969,8 @@ impl Kernel {
                             .as_deref_mut()
                             .ok_or(KernelError::MemoryUnavailable)
                             .and_then(|guest| {
-                                guest.unmap_transfer_memory(address, &transfer.memory, size)
+                                guest
+                                    .unmap_transfer_memory(address, &transfer.memory, size)
                                     .map_err(KernelError::from)
                             });
                         match unmap {
