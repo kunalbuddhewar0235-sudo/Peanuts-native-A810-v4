@@ -991,6 +991,7 @@ struct PendingIpcResponse {
     message_address: u64,
     message: Vec<u8>,
     buffer_writes: Vec<PendingIpcBufferWrite>,
+    svc_result: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4991,6 +4992,7 @@ impl Kernel {
                         message_address: request.client_buffer_address,
                         message: response,
                         buffer_writes,
+                        svc_result: RESULT_SUCCESS,
                     });
                     self.wake_thread(client_thread)?;
                 } else {
@@ -5243,7 +5245,69 @@ impl Kernel {
             .map(|session| (session.is_light, session.name))
     }
 
-    fn close_session_handle(&mut self, raw_handle: u32) -> Result<(), KernelError> {
+    fn encode_ipc_failure_message(result_code: u32) -> Result<Vec<u8>, KernelError> {
+        let mut message = Vec::new();
+        message
+            .try_reserve_exact(ipc::HIPC_MESSAGE_BUFFER_SIZE)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        message.resize(ipc::HIPC_MESSAGE_BUFFER_SIZE, 0);
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        message[16..20].copy_from_slice(b"SFCO");
+        message[20..22].copy_from_slice(&1_u16.to_le_bytes());
+        message[24..28].copy_from_slice(&result_code.to_le_bytes());
+        Ok(message)
+    }
+
+    fn queue_ipc_failure_response(
+        &mut self,
+        request: &KernelIpcRequest,
+        result_code: u32,
+    ) -> Result<(), KernelError> {
+        let message = Self::encode_ipc_failure_message(result_code)?;
+        if let Some(client_thread) = request.client_thread {
+            let waiting = self.threads.get(&client_thread).is_some_and(|thread| {
+                thread.state == ThreadState::Waiting(WaitReason::Ipc)
+                    && thread.process_id == request.client_process_id
+            });
+            if waiting {
+                let thread = self
+                    .threads
+                    .get_mut(&client_thread)
+                    .ok_or(KernelError::InvalidThreadHandle {
+                        handle: client_thread.raw(),
+                    })?;
+                thread.pending_ipc_response = Some(PendingIpcResponse {
+                    request_id: request.id,
+                    message_address: request.client_buffer_address,
+                    message,
+                    buffer_writes: Vec::new(),
+                    svc_result: result_code,
+                });
+                self.wake_thread(client_thread)?;
+            }
+        } else if let Some(event_handle) = request.async_event_handle {
+            self.pending_async_ipc_responses
+                .try_reserve(1)
+                .map_err(|_| KernelError::AllocationFailed)?;
+            self.pending_async_ipc_responses
+                .push(PendingAsyncIpcResponse {
+                    client_process_id: request.client_process_id,
+                    message_address: request.client_buffer_address,
+                    message,
+                    buffer_writes: Vec::new(),
+                    event_handle,
+                });
+            self.signal_event(event_handle)?;
+        }
+        Ok(())
+    }
+
+    fn close_session_handle(
+        &mut self,
+        raw_handle: u32,
+        mut memory: Option<&mut GuestMemory>,
+    ) -> Result<(), KernelError> {
         let index = self
             .sessions
             .iter()
@@ -5258,13 +5322,72 @@ impl Kernel {
             .ok_or(KernelError::InvalidSessionHandle { handle: raw_handle })?;
         let is_server = self.sessions[index].server_process_id == self.current_process_id
             && self.sessions[index].server_handle == raw_handle;
+
+        // Closing the server endpoint must release any server-side temporary
+        // mappings before it can remove the active request from the session.
+        if is_server
+            && memory.is_none()
+            && self.sessions[index]
+                .active_request
+                .as_ref()
+                .is_some_and(|request| {
+                    request
+                        .map_buffers
+                        .iter()
+                        .any(|buffer| buffer.server_base.is_some())
+                })
+        {
+            return Err(KernelError::MemoryUnavailable);
+        }
+
         let session_id = self.sessions[index].id;
         if is_server {
             self.sessions[index].server_open = false;
         } else {
             self.sessions[index].client_open = false;
         }
-        if !self.sessions[index].server_open && !self.sessions[index].client_open {
+
+        let pending = std::mem::take(&mut self.sessions[index].pending_requests);
+        for mut request in pending {
+            if request.ipc_charge_bytes != 0 {
+                self.release_process_memory(
+                    request.server_process_id,
+                    ProcessMemoryClass::Ipc,
+                    request.ipc_charge_bytes,
+                )?;
+                request.ipc_charge_bytes = 0;
+            }
+            self.queue_ipc_failure_response(&request, RESULT_INVALID_STATE)?;
+        }
+
+        if is_server {
+            if let Some(mut request) = self.sessions[index].active_request.take() {
+                if let Some(server_memory) = memory.as_deref_mut() {
+                    self.release_ipc_buffer_mappings(&mut request, server_memory)?;
+                } else if request.ipc_charge_bytes != 0 {
+                    self.release_process_memory(
+                        request.server_process_id,
+                        ProcessMemoryClass::Ipc,
+                        request.ipc_charge_bytes,
+                    )?;
+                    request.ipc_charge_bytes = 0;
+                }
+                if !request.client_cancelled {
+                    self.queue_ipc_failure_response(&request, RESULT_INVALID_STATE)?;
+                }
+            }
+        } else if let Some(request) = self.sessions[index].active_request.as_mut()
+            && !request.client_cancelled
+        {
+            request.client_cancelled = true;
+            self.queue_ipc_failure_response(request, RESULT_INVALID_STATE)?;
+        }
+
+        if !self.sessions[index].server_open
+            && !self.sessions[index].client_open
+            && self.sessions[index].pending_requests.is_empty()
+            && self.sessions[index].active_request.is_none()
+        {
             let owner = self.sessions[index].owner_process_id;
             self.adjust_process_resource_limit(owner, LimitableResource::SessionCountMax, -1)?;
             if let Some(port_id) = self.sessions[index].port_id
@@ -5354,7 +5477,7 @@ impl Kernel {
                 return Err(error);
             }
             let _completed_request_id = response.request_id;
-            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+            cpu.set_register(0, u64::from(response.svc_result))?;
         }
 
         self.flush_async_ipc_responses_for_process(process_id, memory)?;
@@ -6630,8 +6753,9 @@ impl Kernel {
                             && session.client_handle == raw_handle
                             && session.client_open)
                 }) {
-                    match self.close_session_handle(raw_handle) {
+                    match self.close_session_handle(raw_handle, memory.as_deref_mut()) {
                         Ok(()) => RESULT_SUCCESS,
+                        Err(KernelError::MemoryUnavailable) => RESULT_INVALID_STATE,
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if self.ports.iter().any(|port| {
@@ -10238,6 +10362,80 @@ mod hipc_transport_tests {
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
         kernel.destroy_process(client_process)?;
+        Ok(())
+    }
+
+    #[test]
+    fn closing_client_session_cancels_queued_ipc_and_releases_server_quota()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+        let server_port = kernel.manage_named_port("test:close-queued", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:close-queued")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut client_memory = GuestMemory::try_new(0x20000)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        client_memory.reserve_memory_state(0x5000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        client_memory.write(0x5000, b"queued!!")?;
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let request = cmif_message_with_map_buffers(
+            b"SFCI",
+            0x61,
+            &[(0x5000, 8, 0)],
+            &[],
+            &[],
+        );
+        client_memory.write(0x2000, &request)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(
+            kernel.process(server_process)?.ipc_bytes,
+            PAGE_SIZE as u64
+        );
+
+        client_cpu.set_register(0, u64::from(client_session))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(kernel.process(server_process)?.ipc_bytes, 0);
+        assert_eq!(kernel.current_thread, None);
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        assert_eq!(
+            client_cpu.register(0),
+            Some(u64::from(super::RESULT_INVALID_STATE))
+        );
+        let mut failure = vec![0_u8; 0x100];
+        client_memory.read(0x2000, &mut failure)?;
+        let parsed = super::ipc::HipcMessage::parse(&failure)?;
+        assert!(parsed.raw_data.starts_with(b"SFCO"));
+        assert_eq!(
+            u32::from_le_bytes(parsed.raw_data[8..12].try_into()?),
+            super::RESULT_INVALID_STATE
+        );
+
+        kernel.set_current_process(server_process)?;
+        client_cpu.set_register(0, u64::from(server_session))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert!(kernel.sessions.is_empty());
         Ok(())
     }
 
