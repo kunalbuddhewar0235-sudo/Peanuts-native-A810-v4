@@ -5659,11 +5659,7 @@ mod temporary_pool_borrow_tests {
                 gpu_bytes: 64 * 1024 * 1024,
             },
         )?;
-        kernel.reserve_process_memory(
-            id,
-            ProcessMemoryClass::Gpu,
-            45 * 1024 * 1024,
-        )?;
+        kernel.reserve_process_memory(id, ProcessMemoryClass::Gpu, 45 * 1024 * 1024)?;
         assert!(matches!(
             kernel.release_temporary_memory_borrow(&borrow),
             Err(KernelError::TemporaryMemoryBorrowInUse {
