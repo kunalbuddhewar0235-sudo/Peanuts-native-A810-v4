@@ -124,13 +124,13 @@ impl NpdmInfo {
             return Err(NpdmError::OverlappingSections);
         }
 
-        let aci0 = data
-            .get(aci0_section.offset..aci0_section.end())
-            .ok_or(NpdmError::InvalidSectionRange {
+        let aci0 = data.get(aci0_section.offset..aci0_section.end()).ok_or(
+            NpdmError::InvalidSectionRange {
                 section: "ACI0",
                 offset: u32::try_from(aci0_section.offset).unwrap_or(u32::MAX),
                 size: u32::try_from(aci0_section.size).unwrap_or(u32::MAX),
-            })?;
+            },
+        )?;
         if aci0.get(0..4) != Some(&b"ACI0"[..]) {
             return Err(NpdmError::InvalidMagic { section: "ACI0" });
         }
@@ -324,17 +324,29 @@ pub enum NpdmError {
     /// META is shorter than its fixed header.
     TruncatedMeta { actual: usize, required: usize },
     /// A required descriptor is absent, truncated, or outside the file.
-    InvalidSectionRange { section: &'static str, offset: u32, size: u32 },
+    InvalidSectionRange {
+        section: &'static str,
+        offset: u32,
+        size: u32,
+    },
     /// An offset or length field is unavailable.
     TruncatedField { offset: usize, size: usize },
     /// A descriptor magic is invalid.
     InvalidMagic { section: &'static str },
     /// A descriptor offset violates its required alignment.
-    MisalignedSection { section: &'static str, offset: usize, alignment: usize },
+    MisalignedSection {
+        section: &'static str,
+        offset: usize,
+        alignment: usize,
+    },
     /// ACID and ACI0 overlap in the NPDM file.
     OverlappingSections,
     /// An ACI0 child subsection lies outside the parent descriptor.
-    InvalidSubsectionRange { section: &'static str, offset: u32, size: u32 },
+    InvalidSubsectionRange {
+        section: &'static str,
+        offset: u32,
+        size: u32,
+    },
     /// Process ID zero is reserved.
     InvalidProcessId,
     /// Guest size is unsupported by this 4 GiB memory backend.
@@ -342,7 +354,10 @@ pub enum NpdmError {
     /// A selected region is empty, unaligned, overflowing, or outside guest memory.
     InvalidProcessRegion { region: &'static str },
     /// Two resident resource regions overlap.
-    OverlappingProcessRegions { left: &'static str, right: &'static str },
+    OverlappingProcessRegions {
+        left: &'static str,
+        right: &'static str,
+    },
     /// The selected main stack is smaller than the NPDM requirement.
     MainStackTooSmall { requested: u64, selected: u64 },
 }
@@ -353,23 +368,41 @@ impl fmt::Display for NpdmError {
             Self::TruncatedMeta { actual, required } => {
                 write!(f, "NPDM META header is {actual} bytes; {required} required")
             }
-            Self::InvalidSectionRange { section, offset, size } => {
+            Self::InvalidSectionRange {
+                section,
+                offset,
+                size,
+            } => {
                 write!(f, "NPDM {section} range {offset:#x}+{size:#x} is invalid")
             }
             Self::TruncatedField { offset, size } => {
                 write!(f, "NPDM field {offset:#x}+{size:#x} is truncated")
             }
             Self::InvalidMagic { section } => write!(f, "NPDM {section} magic is invalid"),
-            Self::MisalignedSection { section, offset, alignment } => {
-                write!(f, "NPDM {section} offset {offset:#x} is not aligned to {alignment:#x}")
+            Self::MisalignedSection {
+                section,
+                offset,
+                alignment,
+            } => {
+                write!(
+                    f,
+                    "NPDM {section} offset {offset:#x} is not aligned to {alignment:#x}"
+                )
             }
             Self::OverlappingSections => f.write_str("NPDM ACID and ACI0 sections overlap"),
-            Self::InvalidSubsectionRange { section, offset, size } => {
+            Self::InvalidSubsectionRange {
+                section,
+                offset,
+                size,
+            } => {
                 write!(f, "{section} subsection {offset:#x}+{size:#x} is invalid")
             }
             Self::InvalidProcessId => f.write_str("process ID zero is reserved"),
             Self::InvalidGuestSize { guest_size } => {
-                write!(f, "guest size {guest_size:#x} exceeds the supported 4 GiB range")
+                write!(
+                    f,
+                    "guest size {guest_size:#x} exceeds the supported 4 GiB range"
+                )
             }
             Self::InvalidProcessRegion { region } => {
                 write!(f, "selected {region} region is invalid")
@@ -377,8 +410,14 @@ impl fmt::Display for NpdmError {
             Self::OverlappingProcessRegions { left, right } => {
                 write!(f, "selected {left} and {right} regions overlap")
             }
-            Self::MainStackTooSmall { requested, selected } => {
-                write!(f, "main stack {selected:#x} is smaller than NPDM requirement {requested:#x}")
+            Self::MainStackTooSmall {
+                requested,
+                selected,
+            } => {
+                write!(
+                    f,
+                    "main stack {selected:#x} is smaller than NPDM requirement {requested:#x}"
+                )
             }
         }
     }
@@ -387,16 +426,28 @@ impl fmt::Display for NpdmError {
 impl std::error::Error for NpdmError {}
 
 fn read_u32(data: &[u8], offset: usize) -> Result<u32, NpdmError> {
-    let end = offset.checked_add(4).ok_or(NpdmError::TruncatedField { offset, size: 4 })?;
-    let bytes = data.get(offset..end).ok_or(NpdmError::TruncatedField { offset, size: 4 })?;
-    let array: [u8; 4] = bytes.try_into().map_err(|_| NpdmError::TruncatedField { offset, size: 4 })?;
+    let end = offset
+        .checked_add(4)
+        .ok_or(NpdmError::TruncatedField { offset, size: 4 })?;
+    let bytes = data
+        .get(offset..end)
+        .ok_or(NpdmError::TruncatedField { offset, size: 4 })?;
+    let array: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| NpdmError::TruncatedField { offset, size: 4 })?;
     Ok(u32::from_le_bytes(array))
 }
 
 fn read_u64(data: &[u8], offset: usize) -> Result<u64, NpdmError> {
-    let end = offset.checked_add(8).ok_or(NpdmError::TruncatedField { offset, size: 8 })?;
-    let bytes = data.get(offset..end).ok_or(NpdmError::TruncatedField { offset, size: 8 })?;
-    let array: [u8; 8] = bytes.try_into().map_err(|_| NpdmError::TruncatedField { offset, size: 8 })?;
+    let end = offset
+        .checked_add(8)
+        .ok_or(NpdmError::TruncatedField { offset, size: 8 })?;
+    let bytes = data
+        .get(offset..end)
+        .ok_or(NpdmError::TruncatedField { offset, size: 8 })?;
+    let array: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| NpdmError::TruncatedField { offset, size: 8 })?;
     Ok(u64::from_le_bytes(array))
 }
 
@@ -408,17 +459,27 @@ fn checked_file_section(
     minimum_size: usize,
 ) -> Result<NpdmSection, NpdmError> {
     let offset = usize::try_from(raw_offset).map_err(|_| NpdmError::InvalidSectionRange {
-        section: name, offset: raw_offset, size: raw_size,
+        section: name,
+        offset: raw_offset,
+        size: raw_size,
     })?;
     let size = usize::try_from(raw_size).map_err(|_| NpdmError::InvalidSectionRange {
-        section: name, offset: raw_offset, size: raw_size,
+        section: name,
+        offset: raw_offset,
+        size: raw_size,
     })?;
-    let end = offset.checked_add(size).ok_or(NpdmError::InvalidSectionRange {
-        section: name, offset: raw_offset, size: raw_size,
-    })?;
+    let end = offset
+        .checked_add(size)
+        .ok_or(NpdmError::InvalidSectionRange {
+            section: name,
+            offset: raw_offset,
+            size: raw_size,
+        })?;
     if offset < NPDM_META_SIZE || size < minimum_size || end > data.len() {
         return Err(NpdmError::InvalidSectionRange {
-            section: name, offset: raw_offset, size: raw_size,
+            section: name,
+            offset: raw_offset,
+            size: raw_size,
         });
     }
     Ok(NpdmSection { offset, size })
@@ -435,10 +496,19 @@ fn read_aci0_subsection(
     if size == 0 {
         return Ok(Aci0Subsection { offset, size });
     }
-    let end = u64::from(offset).checked_add(u64::from(size))
-        .ok_or(NpdmError::InvalidSubsectionRange { section: name, offset, size })?;
+    let end = u64::from(offset).checked_add(u64::from(size)).ok_or(
+        NpdmError::InvalidSubsectionRange {
+            section: name,
+            offset,
+            size,
+        },
+    )?;
     if offset < NPDM_ACI0_HEADER_SIZE as u32 || end > aci0.len() as u64 {
-        return Err(NpdmError::InvalidSubsectionRange { section: name, offset, size });
+        return Err(NpdmError::InvalidSubsectionRange {
+            section: name,
+            offset,
+            size,
+        });
     }
     Ok(Aci0Subsection { offset, size })
 }
@@ -546,12 +616,30 @@ mod tests {
     fn builds_process_owned_layout_from_aslr_selection() -> Result<(), Box<dyn Error>> {
         let npdm = NpdmInfo::parse(&synthetic_npdm())?;
         let regions = AslrSelectedRegions {
-            heap_region: Some(MemoryRange { base_address: 0x20_000, size: 0x20_000 }),
-            stack_region: Some(MemoryRange { base_address: 0x80_000, size: 0x20_000 }),
-            static_code: Some(MemoryRange { base_address: 0x10_000, size: 0x10_000 }),
-            main_stack: Some(MemoryRange { base_address: 0x50_000, size: 0x4000 }),
-            tls: Some(MemoryRange { base_address: 0x60_000, size: 0x1000 }),
-            ipc: Some(MemoryRange { base_address: 0x70_000, size: 0x1000 }),
+            heap_region: Some(MemoryRange {
+                base_address: 0x20_000,
+                size: 0x20_000,
+            }),
+            stack_region: Some(MemoryRange {
+                base_address: 0x80_000,
+                size: 0x20_000,
+            }),
+            static_code: Some(MemoryRange {
+                base_address: 0x10_000,
+                size: 0x10_000,
+            }),
+            main_stack: Some(MemoryRange {
+                base_address: 0x50_000,
+                size: 0x4000,
+            }),
+            tls: Some(MemoryRange {
+                base_address: 0x60_000,
+                size: 0x1000,
+            }),
+            ipc: Some(MemoryRange {
+                base_address: 0x70_000,
+                size: 0x1000,
+            }),
             ..AslrSelectedRegions::default()
         };
         let layout = ProcessAddressSpaceLayout::build(&npdm, 7, 0x1_0000_0, regions)?;
@@ -565,8 +653,14 @@ mod tests {
     fn rejects_overlapping_resident_regions_and_short_main_stack() -> Result<(), Box<dyn Error>> {
         let npdm = NpdmInfo::parse(&synthetic_npdm())?;
         let overlapping = AslrSelectedRegions {
-            main_stack: Some(MemoryRange { base_address: 0x10_000, size: 0x4000 }),
-            static_code: Some(MemoryRange { base_address: 0x12_000, size: 0x4000 }),
+            main_stack: Some(MemoryRange {
+                base_address: 0x10_000,
+                size: 0x4000,
+            }),
+            static_code: Some(MemoryRange {
+                base_address: 0x12_000,
+                size: 0x4000,
+            }),
             ..AslrSelectedRegions::default()
         };
         assert!(matches!(
@@ -575,7 +669,10 @@ mod tests {
         ));
 
         let short_stack = AslrSelectedRegions {
-            main_stack: Some(MemoryRange { base_address: 0x10_000, size: 0x1000 }),
+            main_stack: Some(MemoryRange {
+                base_address: 0x10_000,
+                size: 0x1000,
+            }),
             ..AslrSelectedRegions::default()
         };
         assert!(matches!(
