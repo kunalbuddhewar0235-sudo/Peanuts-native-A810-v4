@@ -710,30 +710,28 @@ impl<'a> CmifDomainResponse<'a> {
         if raw.len() < 32 {
             return Err(IpcFormatError::TruncatedCmifHeader);
         }
-        let object_count = usize::try_from(read_u32(raw, 0)?)
-            .map_err(|_| IpcFormatError::OffsetOverflow)?;
+        let object_count =
+            usize::try_from(read_u32(raw, 0)?).map_err(|_| IpcFormatError::OffsetOverflow)?;
         if raw[4..16].iter().any(|byte| *byte != 0) {
             return Err(IpcFormatError::InvalidCmifReservedField { value: 1 });
         }
         let object_bytes = object_count
             .checked_mul(4)
             .ok_or(IpcFormatError::OffsetOverflow)?;
-        let object_start = raw
-            .len()
-            .checked_sub(object_bytes)
-            .ok_or(IpcFormatError::InvalidDomainRawSize {
-                declared: object_bytes,
-                available: raw.len(),
-            })?;
+        let object_start =
+            raw.len()
+                .checked_sub(object_bytes)
+                .ok_or(IpcFormatError::InvalidDomainRawSize {
+                    declared: object_bytes,
+                    available: raw.len(),
+                })?;
         if object_start < 32 {
             return Err(IpcFormatError::InvalidDomainRawSize {
                 declared: object_bytes,
                 available: raw.len().saturating_sub(32),
             });
         }
-        let cmif = raw
-            .get(16..32)
-            .ok_or(IpcFormatError::TruncatedCmifHeader)?;
+        let cmif = raw.get(16..32).ok_or(IpcFormatError::TruncatedCmifHeader)?;
         if &cmif[0..4] != b"SFCO" {
             return Err(IpcFormatError::InvalidCmifSignature {
                 actual: u32::from_le_bytes([cmif[0], cmif[1], cmif[2], cmif[3]]),
@@ -762,12 +760,12 @@ impl<'a> CmifDomainResponse<'a> {
         Ok(Self {
             result_code,
             interface_id,
-            output_parameters: raw
-                .get(32..object_start)
-                .ok_or(IpcFormatError::InvalidDomainRawSize {
+            output_parameters: raw.get(32..object_start).ok_or(
+                IpcFormatError::InvalidDomainRawSize {
                     declared: object_bytes,
                     available: raw.len().saturating_sub(32),
-                })?,
+                },
+            )?,
             output_objects,
         })
     }

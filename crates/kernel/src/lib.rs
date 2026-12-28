@@ -4608,13 +4608,7 @@ impl Kernel {
                 .active_request
                 .as_ref()
                 .and_then(|request| request.domain.clone());
-            let (
-                copy_handles,
-                copy_offsets,
-                move_handles,
-                move_offsets,
-                returned_domain_objects,
-            ) = {
+            let (copy_handles, copy_offsets, move_handles, move_offsets, returned_domain_objects) = {
                 let response_hipc = ipc::HipcMessage::parse(&response)?;
                 if !matches!(response_hipc.message_type, 1 | 6)
                     || !response_hipc.map_descriptors.is_empty()
@@ -10219,8 +10213,7 @@ mod hipc_transport_tests {
         let mut returned = vec![0_u8; 0x100];
         client_memory.read(0x2000, &mut returned)?;
         let returned_hipc = super::ipc::HipcMessage::parse(&returned)?;
-        let domain_reply =
-            super::ipc::CmifDomainResponse::parse(returned_hipc.raw_data)?;
+        let domain_reply = super::ipc::CmifDomainResponse::parse(returned_hipc.raw_data)?;
         assert_eq!(domain_reply.result_code, 0);
         assert_eq!(domain_reply.output_objects, vec![child_object]);
         assert!(kernel.domain_object_exists(server_session, child_object));
