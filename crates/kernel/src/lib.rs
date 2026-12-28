@@ -3308,18 +3308,31 @@ impl Kernel {
         if copy_handles.len() != copy_offsets.len() || move_handles.len() != move_offsets.len() {
             return Err(KernelError::UnsupportedIpcHandles);
         }
-        let destination_exists = self.processes.iter().any(|process| process.id == destination_process);
-        let source_index = self.processes.iter().position(|process| process.id == source_process)
-            .ok_or(KernelError::InvalidProcessId { id: source_process.raw() })?;
+        let destination_exists = self
+            .processes
+            .iter()
+            .any(|process| process.id == destination_process);
+        let source_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == source_process)
+            .ok_or(KernelError::InvalidProcessId {
+                id: source_process.raw(),
+            })?;
         if !destination_exists {
-            return Err(KernelError::InvalidProcessId { id: destination_process.raw() });
+            return Err(KernelError::InvalidProcessId {
+                id: destination_process.raw(),
+            });
         }
 
         let mut moving_seen = Vec::new();
-        moving_seen.try_reserve_exact(move_handles.len())
+        moving_seen
+            .try_reserve_exact(move_handles.len())
             .map_err(|_| KernelError::AllocationFailed)?;
         for raw in copy_handles.iter().chain(move_handles.iter()).copied() {
-            let entry = self.processes[source_index].handles.iter()
+            let entry = self.processes[source_index]
+                .handles
+                .iter()
                 .find(|entry| entry.handle.raw() == raw)
                 .copied()
                 .ok_or(KernelError::UnsupportedIpcHandles)?;
@@ -3332,7 +3345,9 @@ impl Kernel {
                 return Err(KernelError::UnsupportedIpcHandles);
             }
             moving_seen.push(raw);
-            let entry = self.processes[source_index].handles.iter()
+            let entry = self.processes[source_index]
+                .handles
+                .iter()
                 .find(|entry| entry.handle.raw() == raw)
                 .copied()
                 .ok_or(KernelError::UnsupportedIpcHandles)?;
@@ -3341,15 +3356,23 @@ impl Kernel {
             }
             match entry.object {
                 ProcessMemoryObject::Shared(id) => {
-                    if self.process_has_object_mapping(source_process, ProcessMemoryObject::Shared(id)) {
+                    if self
+                        .process_has_object_mapping(source_process, ProcessMemoryObject::Shared(id))
+                    {
                         return Err(KernelError::MemoryObjectBusy { handle: raw });
                     }
                 }
                 ProcessMemoryObject::Transfer(id) => {
-                    let object = self.transfer_memories.iter().find(|object| object.id == id)
+                    let object = self
+                        .transfer_memories
+                        .iter()
+                        .find(|object| object.id == id)
                         .ok_or(KernelError::UnsupportedIpcHandles)?;
                     if object.owner == source_process
-                        || self.process_has_object_mapping(source_process, ProcessMemoryObject::Transfer(id))
+                        || self.process_has_object_mapping(
+                            source_process,
+                            ProcessMemoryObject::Transfer(id),
+                        )
                     {
                         return Err(KernelError::MemoryObjectBusy { handle: raw });
                     }
@@ -3358,7 +3381,9 @@ impl Kernel {
         }
         if source_process == destination_process
             && copy_handles.iter().chain(move_handles.iter()).any(|raw| {
-                self.processes[source_index].handles.iter()
+                self.processes[source_index]
+                    .handles
+                    .iter()
                     .find(|entry| entry.handle.raw() == *raw)
                     .is_some_and(|entry| matches!(entry.object, ProcessMemoryObject::Transfer(_)))
             })
@@ -3366,10 +3391,14 @@ impl Kernel {
             return Err(KernelError::UnsupportedIpcHandles);
         }
 
-        let total = copy_handles.len().checked_add(move_handles.len())
+        let total = copy_handles
+            .len()
+            .checked_add(move_handles.len())
             .ok_or(KernelError::AllocationFailed)?;
         let mut translated = Vec::new();
-        translated.try_reserve_exact(total).map_err(|_| KernelError::AllocationFailed)?;
+        translated
+            .try_reserve_exact(total)
+            .map_err(|_| KernelError::AllocationFailed)?;
         for raw in copy_handles.iter().chain(move_handles.iter()).copied() {
             match self.duplicate_memory_handle(
                 source_process,
@@ -3391,11 +3420,9 @@ impl Kernel {
         }
 
         for raw in move_handles.iter().copied() {
-            if let Err(error) = self.close_process_memory_handle(
-                source_process,
-                MemoryHandle(raw),
-                None,
-            ) {
+            if let Err(error) =
+                self.close_process_memory_handle(source_process, MemoryHandle(raw), None)
+            {
                 for created in translated.iter().copied() {
                     let _ = self.close_process_memory_handle(
                         destination_process,
@@ -3409,13 +3436,21 @@ impl Kernel {
 
         for (offset, raw) in copy_offsets.iter().copied().zip(translated.iter().copied()) {
             let end = offset.checked_add(4).ok_or(KernelError::AllocationFailed)?;
-            let field = message.get_mut(offset..end).ok_or(KernelError::UnsupportedIpcHandles)?;
+            let field = message
+                .get_mut(offset..end)
+                .ok_or(KernelError::UnsupportedIpcHandles)?;
             field.copy_from_slice(&raw.to_le_bytes());
         }
         let move_start = copy_handles.len();
-        for (offset, raw) in move_offsets.iter().copied().zip(translated[move_start..].iter().copied()) {
+        for (offset, raw) in move_offsets
+            .iter()
+            .copied()
+            .zip(translated[move_start..].iter().copied())
+        {
             let end = offset.checked_add(4).ok_or(KernelError::AllocationFailed)?;
-            let field = message.get_mut(offset..end).ok_or(KernelError::UnsupportedIpcHandles)?;
+            let field = message
+                .get_mut(offset..end)
+                .ok_or(KernelError::UnsupportedIpcHandles)?;
             field.copy_from_slice(&raw.to_le_bytes());
         }
         Ok(())
@@ -3601,8 +3636,12 @@ impl Kernel {
             let client_thread = request
                 .client_thread
                 .ok_or(KernelError::SessionRemoteClosed)?;
-            let client = self.threads.get(&client_thread)
-                .ok_or(KernelError::InvalidThreadHandle { handle: client_thread.raw() })?;
+            let client =
+                self.threads
+                    .get(&client_thread)
+                    .ok_or(KernelError::InvalidThreadHandle {
+                        handle: client_thread.raw(),
+                    })?;
             if client.state != ThreadState::Waiting(WaitReason::Ipc)
                 || client.process_id != request.client_process_id
                 || client.thread_local_region != Some(request.client_tls_address)
@@ -3618,8 +3657,12 @@ impl Kernel {
                 &move_handles,
                 &move_offsets,
             )?;
-            let client = self.threads.get_mut(&client_thread)
-                .ok_or(KernelError::InvalidThreadHandle { handle: client_thread.raw() })?;
+            let client =
+                self.threads
+                    .get_mut(&client_thread)
+                    .ok_or(KernelError::InvalidThreadHandle {
+                        handle: client_thread.raw(),
+                    })?;
             client.pending_ipc_response = Some((request.id, response));
             self.sessions[session_index].active_request = None;
             self.wake_thread(client_thread)?;
