@@ -2416,6 +2416,67 @@ mod tests {
     }
 
     #[test]
+    fn releasing_or_shrinking_heap_state_reclaims_backing_pages() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 16) as u64)?;
+        let base = (PAGE_SIZE * 4) as u64;
+        memory.reserve_memory_state(base, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
+        memory.write_u32(base, 0x1122_3344)?;
+        memory.write_u32(base + PAGE_SIZE as u64, 0xAABB_CCDD)?;
+        assert_eq!(memory.resident_pages(), 2);
+
+        memory.resize_memory_state(base, PAGE_SIZE * 2, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.resident_pages(), 1);
+        assert_eq!(memory.read_u32(base + PAGE_SIZE as u64)?, 0);
+        assert_eq!(
+            memory.query_region(base + PAGE_SIZE as u64)?.memory_state,
+            MEMORY_STATE_FREE
+        );
+
+        memory.release_memory_state(base, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.resident_pages(), 0);
+        assert_eq!(memory.read_u32(base)?, 0);
+        assert_eq!(memory.query_region(base)?.permissions, MemoryPermissions::ALL);
+        assert_eq!(memory.query_region(base)?.attributes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reservation_rejects_stale_backing_in_a_free_region() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x2000;
+        memory.write_u32(address, 0xDEAD_BEEF)?;
+        assert!(matches!(
+            memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP),
+            Err(MemoryError::MappingConflict { .. })
+        ));
+        assert_eq!(memory.query_region(address)?.memory_state, MEMORY_STATE_FREE);
+        assert_eq!(memory.read_u32(address)?, 0xDEAD_BEEF);
+        Ok(())
+    }
+
+    #[test]
+    fn set_memory_permission_honours_allowed_modes_and_locked_attributes()
+    -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x2000;
+        memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert!(matches!(
+            memory.set_permissions_horizon(address, PAGE_SIZE, MemoryPermissions::WRITE),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        assert!(matches!(
+            memory.set_permissions_horizon(address, PAGE_SIZE, MemoryPermissions::ALL),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        memory.set_attributes(address, PAGE_SIZE, 0x18, 0x18)?;
+        assert!(matches!(
+            memory.set_permissions_horizon(address, PAGE_SIZE, MemoryPermissions::READ),
+            Err(MemoryError::InvalidMemoryState { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_guest_memory_above_four_gib() {
         assert!(matches!(
             GuestMemory::try_new(MAX_GUEST_ADDRESS_SPACE + 1),
