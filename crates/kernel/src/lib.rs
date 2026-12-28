@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
 use switch1_memory::{
     GuestMemory, MemoryError, MemoryPermissions, SharedMemory, TransferMemory,
-    MAX_GUEST_ADDRESS_SPACE,
+    MEMORY_STATE_HEAP, MAX_GUEST_ADDRESS_SPACE,
 };
 
 /// Horizon SVC number: create a thread.
@@ -259,6 +259,8 @@ pub struct KernelProcess {
     memory_limit_bytes: u64,
     owned_memory_bytes: u64,
     mapped_memory_bytes: u64,
+    heap_base: u64,
+    heap_size: u64,
 }
 
 impl KernelProcess {
@@ -269,6 +271,8 @@ impl KernelProcess {
             memory_limit_bytes,
             owned_memory_bytes: 0,
             mapped_memory_bytes: 0,
+            heap_base: DEFAULT_HEAP_BASE,
+            heap_size: 0,
         }
     }
 
@@ -280,7 +284,9 @@ impl KernelProcess {
 
     /// Returns logical memory owned by this process, plus remote mappings.
     pub const fn memory_usage_bytes(&self) -> u64 {
-        self.owned_memory_bytes.saturating_add(self.mapped_memory_bytes)
+        self.owned_memory_bytes
+            .saturating_add(self.mapped_memory_bytes)
+            .saturating_add(self.heap_size)
     }
 
     /// Returns the number of process-local memory-object handles.
@@ -586,8 +592,6 @@ pub struct Kernel {
     current_processor: u8,
     clock_ns: u64,
     process_exited: bool,
-    heap_base: u64,
-    heap_size: u64,
 }
 
 impl Default for Kernel {
@@ -614,8 +618,6 @@ impl Kernel {
             current_processor: current_processor.min(3),
             clock_ns: 0,
             process_exited: false,
-            heap_base: DEFAULT_HEAP_BASE,
-            heap_size: 0,
         }
     }
 
@@ -1155,23 +1157,76 @@ impl Kernel {
     }
 
     /// Returns the current process heap base and size.
-    pub const fn heap(&self) -> (u64, u64) {
-        (self.heap_base, self.heap_size)
+    pub fn heap(&self) -> (u64, u64) {
+        self.process(self.current_process_id)
+            .map(|process| (process.heap_base, process.heap_size))
+            .unwrap_or((DEFAULT_HEAP_BASE, 0))
     }
 
-    fn set_heap_size(&mut self, memory: &GuestMemory, requested: u64) -> u32 {
+    fn set_heap_size(&mut self, memory: &mut GuestMemory, requested: u64) -> u32 {
         if requested > MAX_HEAP_SIZE || !requested.is_multiple_of(HEAP_ALIGNMENT) {
             return RESULT_INVALID_SIZE;
         }
-        let end = match self.heap_base.checked_add(requested) {
-            Some(end) => end,
-            None => return RESULT_INVALID_SIZE,
+        let process_id = self.current_process_id;
+        let Some(process_index) = self.processes.iter().position(|process| process.id == process_id) else {
+            return RESULT_INVALID_MEMORY_STATE;
         };
-        if end > memory.guest_size() {
+        let heap_base = memory.layout().heap_region
+            .map(|range| range.base_address)
+            .unwrap_or(DEFAULT_HEAP_BASE);
+        let old_size = self.processes[process_index].heap_size;
+        let Some(end) = heap_base.checked_add(requested) else {
+            return RESULT_INVALID_SIZE;
+        };
+        if end > memory.guest_size()
+            || memory.layout().heap_region.is_some_and(|range| !range.contains(heap_base, requested))
+        {
             return RESULT_INVALID_MEMORY_STATE;
         }
-        self.heap_size = requested;
+        let process = &self.processes[process_index];
+        let requested_usage = process.owned_memory_bytes
+            .saturating_add(process.mapped_memory_bytes)
+            .saturating_add(requested);
+        if requested_usage > process.memory_limit_bytes {
+            return RESULT_INVALID_MEMORY_STATE;
+        }
+        let old_length = match usize::try_from(old_size) {
+            Ok(value) => value,
+            Err(_) => return RESULT_INVALID_MEMORY_STATE,
+        };
+        let new_length = match usize::try_from(requested) {
+            Ok(value) => value,
+            Err(_) => return RESULT_INVALID_SIZE,
+        };
+        if let Err(error) = memory.resize_memory_state(
+            heap_base,
+            old_length,
+            new_length,
+            MEMORY_STATE_HEAP,
+        ) {
+            return Self::memory_result_code(&error);
+        }
+        let process = &mut self.processes[process_index];
+        process.heap_base = heap_base;
+        process.heap_size = requested;
         RESULT_SUCCESS
+    }
+
+    fn query_memory(
+        &self,
+        address: u64,
+        memory: &GuestMemory,
+    ) -> Result<[u8; 0x28], MemoryError> {
+        let region = memory.query_region(address)?;
+        let mut bytes = [0_u8; 0x28];
+        bytes[0..8].copy_from_slice(&region.base_address.to_le_bytes());
+        bytes[8..16].copy_from_slice(&region.size.to_le_bytes());
+        bytes[16..20].copy_from_slice(&region.memory_state.to_le_bytes());
+        bytes[20..24].copy_from_slice(&region.attributes.to_le_bytes());
+        bytes[24..28].copy_from_slice(&u32::from(region.permissions.bits()).to_le_bytes());
+        // IPC reference count, device reference count, and padding are zero until
+        // those subsystems publish reference accounting.
+        Ok(bytes)
     }
 
     fn memory_result_code(error: &MemoryError) -> u32 {
