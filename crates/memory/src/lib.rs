@@ -31,7 +31,7 @@ static NEXT_MEMORY_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn allocate_memory_object_id() -> Result<u64, MemoryError> {
     NEXT_MEMORY_OBJECT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .map_err(|_| MemoryError::AllocationFailed)
@@ -264,14 +264,14 @@ pub struct GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         for mapping in &self.shared_mappings {
-            let _ = mapping.shared.active_mappings.fetch_update(
+            let _ = mapping.shared.active_mappings.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |count| count.checked_sub(1),
             );
         }
         for mapping in &self.transfer_mappings {
-            let _ = mapping.transfer.active_mappings.fetch_update(
+            let _ = mapping.transfer.active_mappings.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |count| count.checked_sub(1),
@@ -1047,8 +1047,14 @@ impl GuestMemory {
         pending_segments
             .try_reserve_exact(last_segment - first_segment + 1)
             .map_err(|_| MemoryError::AllocationFailed)?;
-        for index in first_segment..=last_segment {
-            if self.segments[index].is_none() {
+        for (index, slot) in self
+            .segments
+            .iter()
+            .enumerate()
+            .take(last_segment + 1)
+            .skip(first_segment)
+        {
+            if slot.is_none() {
                 let mut segment = Vec::new();
                 segment
                     .try_reserve_exact(PAGES_PER_SEGMENT)
@@ -1070,7 +1076,7 @@ impl GuestMemory {
             .ok_or(MemoryError::AllocationFailed)?;
         shared
             .active_mappings
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .map_err(|_| MemoryError::AllocationFailed)?;
@@ -1151,14 +1157,13 @@ impl GuestMemory {
             .ok_or(MemoryError::BackingStoreInvariant)?;
         shared
             .active_mappings
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_sub(1)
             })
             .map_err(|_| MemoryError::BackingStoreInvariant)?;
         self.shared_mappings.remove(mapping_index);
-        for offset in 0..page_count {
+        for (offset, frame) in frames.into_iter().enumerate() {
             let page = first_page + offset;
-            let frame = frames[offset];
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
             self.segments[segment_index]
@@ -1226,8 +1231,14 @@ impl GuestMemory {
         pending_segments
             .try_reserve_exact(last_segment - first_segment + 1)
             .map_err(|_| MemoryError::AllocationFailed)?;
-        for index in first_segment..=last_segment {
-            if self.segments[index].is_none() {
+        for (index, slot) in self
+            .segments
+            .iter()
+            .enumerate()
+            .take(last_segment + 1)
+            .skip(first_segment)
+        {
+            if slot.is_none() {
                 let mut segment = Vec::new();
                 segment
                     .try_reserve_exact(PAGES_PER_SEGMENT)
@@ -1249,7 +1260,7 @@ impl GuestMemory {
             .ok_or(MemoryError::AllocationFailed)?;
         transfer
             .active_mappings
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             })
             .map_err(|_| MemoryError::AllocationFailed)?;
@@ -1336,14 +1347,13 @@ impl GuestMemory {
             .ok_or(MemoryError::BackingStoreInvariant)?;
         transfer
             .active_mappings
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_sub(1)
             })
             .map_err(|_| MemoryError::BackingStoreInvariant)?;
         self.transfer_mappings.remove(mapping_index);
-        for offset in 0..page_count {
+        for (offset, frame) in frames.into_iter().enumerate() {
             let page = first_page + offset;
-            let frame = frames[offset];
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
             self.segments[segment_index]
@@ -1466,9 +1476,14 @@ impl GuestMemory {
             }
         }
 
-        for offset in 0..page_count {
+        for (offset, original_permission) in transfer
+            .original_permissions
+            .iter()
+            .copied()
+            .enumerate()
+        {
             let page = first_page + offset;
-            self.page_permissions[page] = transfer.original_permissions[offset];
+            self.page_permissions[page] = original_permission;
             self.page_attributes[page] &= !0x01;
             self.page_transfer_memory[page] = 0;
         }
