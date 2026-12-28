@@ -269,6 +269,7 @@ pub struct KernelProcess {
     mapped_memory_bytes: u64,
     heap_base: u64,
     heap_size: u64,
+    exited: bool,
 }
 
 impl KernelProcess {
@@ -282,6 +283,7 @@ impl KernelProcess {
             mapped_memory_bytes: 0,
             heap_base: DEFAULT_HEAP_BASE,
             heap_size: 0,
+            exited: false,
         }
     }
 
@@ -465,6 +467,8 @@ pub enum KernelError {
     MemoryHandleRightsViolation { handle: u32 },
     /// A memory object cannot be released while mappings or handles remain.
     MemoryObjectBusy { handle: u32 },
+    /// A process cannot be destroyed while it is current or owns live resources.
+    ProcessBusy { id: u64 },
     /// The requested event handle does not exist.
     InvalidEventHandle {
         /// Rejected guest-visible event handle.
@@ -545,6 +549,7 @@ impl fmt::Display for KernelError {
             Self::MemoryObjectBusy { handle } => {
                 write!(f, "memory object handle {handle:#x} is still in use")
             }
+            Self::ProcessBusy { id } => write!(f, "process {id} still owns live resources"),
             Self::InvalidEventHandle { handle } => {
                 write!(f, "event handle {handle:#x} does not exist")
             }
@@ -603,7 +608,6 @@ pub struct Kernel {
     current_process_id: ProcessId,
     current_processor: u8,
     clock_ns: u64,
-    process_exited: bool,
 }
 
 impl Default for Kernel {
@@ -629,7 +633,6 @@ impl Kernel {
             current_process_id: ProcessId(1),
             current_processor: current_processor.min(3),
             clock_ns: 0,
-            process_exited: false,
         }
     }
 
@@ -661,6 +664,29 @@ impl Kernel {
         }
         self.processes.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
         self.processes.push(KernelProcess::new(id, memory_limit_bytes));
+        Ok(())
+    }
+
+    /// Destroys a process only after its handles, mappings, heap and threads are gone.
+    pub fn destroy_process(&mut self, id: ProcessId) -> Result<(), KernelError> {
+        if id == self.current_process_id {
+            return Err(KernelError::ProcessBusy { id: id.raw() });
+        }
+        let index = self.processes.iter().position(|process| process.id == id)
+            .ok_or(KernelError::InvalidProcessId { id: id.raw() })?;
+        let process = &self.processes[index];
+        let has_live_thread = self.threads.values().any(|thread| {
+            thread.process_id == id && thread.state != ThreadState::Terminated
+        });
+        if !process.handles.is_empty()
+            || !process.mappings.is_empty()
+            || process.heap_size != 0
+            || has_live_thread
+        {
+            return Err(KernelError::ProcessBusy { id: id.raw() });
+        }
+        self.threads.retain(|_, thread| thread.process_id != id);
+        self.processes.remove(index);
         Ok(())
     }
 
@@ -879,8 +905,10 @@ impl Kernel {
         self.current_thread
     }
     /// Returns whether the process has exited.
-    pub const fn process_exited(&self) -> bool {
-        self.process_exited
+    pub fn process_exited(&self) -> bool {
+        self.processes.iter()
+            .find(|process| process.id == self.current_process_id)
+            .is_none_or(|process| process.exited)
     }
     /// Returns the emulated monotonic kernel clock in nanoseconds.
     pub const fn clock_ns(&self) -> u64 {
@@ -1779,7 +1807,12 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             0x07 => {
-                self.process_exited = true;
+                let process = self.processes.iter_mut()
+                    .find(|process| process.id == self.current_process_id)
+                    .ok_or(KernelError::InvalidProcessId {
+                        id: self.current_process_id.raw(),
+                    })?;
+                process.exited = true;
                 Ok(SvcAction::ExitProcess)
             }
             SVC_CREATE_THREAD => {
