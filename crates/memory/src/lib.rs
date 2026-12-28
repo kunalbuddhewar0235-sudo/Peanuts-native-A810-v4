@@ -1476,11 +1476,8 @@ impl GuestMemory {
             }
         }
 
-        for (offset, original_permission) in transfer
-            .original_permissions
-            .iter()
-            .copied()
-            .enumerate()
+        for (offset, original_permission) in
+            transfer.original_permissions.iter().copied().enumerate()
         {
             let page = first_page + offset;
             self.page_permissions[page] = original_permission;
