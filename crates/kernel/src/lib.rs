@@ -1282,7 +1282,10 @@ impl fmt::Display for KernelError {
                 "{resource:?} reservation {requested} exceeds its ResourceLimit {limit}"
             ),
             Self::ProcessResourceLimitAlreadyAttached { process_id } => {
-                write!(f, "process {process_id} already has a ResourceLimit attached")
+                write!(
+                    f,
+                    "process {process_id} already has a ResourceLimit attached"
+                )
             }
             Self::ResourceLimitOwnerMismatch {
                 owner_process_id,
@@ -1592,9 +1595,7 @@ impl Kernel {
     ) -> Result<(), KernelError> {
         let index = self.resource_limit_index(handle, true)?;
         if limit_value < 0 {
-            return Err(KernelError::InvalidResourceLimitValue {
-                value: limit_value,
-            });
+            return Err(KernelError::InvalidResourceLimitValue { value: limit_value });
         }
         let current = self.resource_limits[index].value(resource).current;
         if limit_value < current {
@@ -1651,7 +1652,9 @@ impl Kernel {
             .processes
             .iter()
             .position(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
         if self.processes[process_index].resource_limit.is_some() {
             return Err(KernelError::ProcessResourceLimitAlreadyAttached {
                 process_id: process_id.raw(),
@@ -1661,7 +1664,9 @@ impl Kernel {
         let thread_count = self
             .threads
             .values()
-            .filter(|thread| thread.process_id == process_id && thread.state != ThreadState::Terminated)
+            .filter(|thread| {
+                thread.process_id == process_id && thread.state != ThreadState::Terminated
+            })
             .count();
         let event_count = self
             .events
@@ -1731,7 +1736,9 @@ impl Kernel {
             .processes
             .iter()
             .find(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?
             .resource_limit
         else {
             return Ok(());
@@ -1740,7 +1747,9 @@ impl Kernel {
             .resource_limits
             .iter()
             .position(|entry| entry.handle == handle)
-            .ok_or(KernelError::InvalidResourceLimitHandle { handle: handle.raw() })?;
+            .ok_or(KernelError::InvalidResourceLimitHandle {
+                handle: handle.raw(),
+            })?;
         let value = self.resource_limits[index].value_mut(resource);
         let requested = value
             .current
@@ -2553,11 +2562,7 @@ impl Kernel {
             .ok_or(KernelError::InvalidThreadHandle {
                 handle: handle.raw(),
             })?;
-        self.adjust_process_resource_limit(
-            process_id,
-            LimitableResource::ThreadCountMax,
-            -1,
-        )?;
+        self.adjust_process_resource_limit(process_id, LimitableResource::ThreadCountMax, -1)?;
         let thread = self
             .threads
             .get_mut(&handle)
@@ -2667,10 +2672,8 @@ impl Kernel {
         let raw = self.allocate_handle()?;
         self.adjust_process_resource_limit(owner_process_id, LimitableResource::EventCountMax, 1)?;
         let handle = EventHandle(raw);
-        self.events.insert(
-            handle,
-            KernelEvent::new_for_process(mode, owner_process_id),
-        );
+        self.events
+            .insert(handle, KernelEvent::new_for_process(mode, owner_process_id));
         Ok(handle)
     }
 
@@ -2973,17 +2976,22 @@ impl Kernel {
             }
             SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE => {
                 let handle = ResourceLimitHandle(cpu.register(0).unwrap_or_default() as u32);
-                let resource = LimitableResource::try_from(
-                    cpu.register(1).unwrap_or_default() as u32,
-                );
+                let resource =
+                    LimitableResource::try_from(cpu.register(1).unwrap_or_default() as u32);
                 let limit = cpu.register(2).unwrap_or_default() as i64;
                 let result = match resource {
-                    Ok(resource) => match self.set_resource_limit_limit_value(handle, resource, limit) {
-                        Ok(()) => RESULT_SUCCESS,
-                        Err(KernelError::InvalidResourceLimitHandle { .. }) => RESULT_INVALID_HANDLE,
-                        Err(KernelError::ResourceLimitOwnerMismatch { .. }) => RESULT_INVALID_HANDLE,
-                        Err(_) => RESULT_INVALID_STATE,
-                    },
+                    Ok(resource) => {
+                        match self.set_resource_limit_limit_value(handle, resource, limit) {
+                            Ok(()) => RESULT_SUCCESS,
+                            Err(KernelError::InvalidResourceLimitHandle { .. }) => {
+                                RESULT_INVALID_HANDLE
+                            }
+                            Err(KernelError::ResourceLimitOwnerMismatch { .. }) => {
+                                RESULT_INVALID_HANDLE
+                            }
+                            Err(_) => RESULT_INVALID_STATE,
+                        }
+                    }
                     Err(_) => 0xD801,
                 };
                 cpu.set_register(0, u64::from(result))?;
@@ -2993,9 +3001,8 @@ impl Kernel {
             | SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE
             | SVC_GET_RESOURCE_LIMIT_PEAK_VALUE => {
                 let handle = ResourceLimitHandle(cpu.register(1).unwrap_or_default() as u32);
-                let resource = LimitableResource::try_from(
-                    cpu.register(2).unwrap_or_default() as u32,
-                );
+                let resource =
+                    LimitableResource::try_from(cpu.register(2).unwrap_or_default() as u32);
                 let value = match resource {
                     Ok(resource) => match immediate {
                         SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE => {
@@ -3583,7 +3590,8 @@ impl Kernel {
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
-                    if event.owner_process_id == self.current_process_id && event.waiters.is_empty() {
+                    if event.owner_process_id == self.current_process_id && event.waiters.is_empty()
+                    {
                         let owner = event.owner_process_id;
                         match self.adjust_process_resource_limit(
                             owner,
