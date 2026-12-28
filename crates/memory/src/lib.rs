@@ -699,8 +699,16 @@ impl GuestMemory {
                 length: new_length,
             });
         }
-        self.validate_page_range(address, old_length)?;
-        self.validate_page_range(address, new_length)?;
+        if old_length == 0 {
+            self.checked_end(address, 0)?;
+        } else {
+            self.validate_page_range(address, old_length)?;
+        }
+        if new_length == 0 {
+            self.checked_end(address, 0)?;
+        } else {
+            self.validate_page_range(address, new_length)?;
+        }
         let first_page = usize::try_from(address / PAGE_SIZE as u64)
             .map_err(|_| MemoryError::AddressOverflow)?;
         let old_pages = old_length / PAGE_SIZE;
