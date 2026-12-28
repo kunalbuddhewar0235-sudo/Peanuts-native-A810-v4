@@ -920,6 +920,16 @@ struct KernelTransferMemoryObject {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct IpcRequestSubmission {
+    session_handle: u32,
+    client_thread: Option<ThreadHandle>,
+    client_buffer_address: u64,
+    client_buffer_size: usize,
+    client_tls_address: u64,
+    async_event_handle: Option<EventHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct KernelIpcRequest {
     id: u64,
     client_process_id: ProcessId,
@@ -4428,12 +4438,14 @@ impl Kernel {
     ) -> Result<SvcAction, KernelError> {
         let (client_thread, tls_address) = self.current_thread_tls()?;
         self.send_ipc_request_from_buffer(
-            session_handle,
-            Some(client_thread),
-            tls_address,
-            ipc::HIPC_MESSAGE_BUFFER_SIZE,
-            tls_address,
-            None,
+            IpcRequestSubmission {
+                session_handle,
+                client_thread: Some(client_thread),
+                client_buffer_address: tls_address,
+                client_buffer_size: ipc::HIPC_MESSAGE_BUFFER_SIZE,
+                client_tls_address: tls_address,
+                async_event_handle: None,
+            },
             cpu,
             memory,
         )
@@ -4451,12 +4463,14 @@ impl Kernel {
         let (client_thread, tls_address) = self.current_thread_tls()?;
         let size = Self::validate_ipc_user_buffer(memory, address, size)?;
         self.send_ipc_request_from_buffer(
-            session_handle,
-            Some(client_thread),
-            address,
-            size,
-            tls_address,
-            None,
+            IpcRequestSubmission {
+                session_handle,
+                client_thread: Some(client_thread),
+                client_buffer_address: address,
+                client_buffer_size: size,
+                client_tls_address: tls_address,
+                async_event_handle: None,
+            },
             cpu,
             memory,
         )
@@ -4475,12 +4489,14 @@ impl Kernel {
         let size = Self::validate_ipc_user_buffer(memory, address, size)?;
         let event = self.create_event(EventResetMode::Auto)?;
         match self.send_ipc_request_from_buffer(
-            session_handle,
-            None,
-            address,
-            size,
-            tls_address,
-            Some(event),
+            IpcRequestSubmission {
+                session_handle,
+                client_thread: None,
+                client_buffer_address: address,
+                client_buffer_size: size,
+                client_tls_address: tls_address,
+                async_event_handle: Some(event),
+            },
             cpu,
             memory,
         ) {
@@ -4512,28 +4528,30 @@ impl Kernel {
 
     fn send_ipc_request_from_buffer(
         &mut self,
-        session_handle: u32,
-        client_thread: Option<ThreadHandle>,
-        client_buffer_address: u64,
-        client_buffer_size: usize,
-        client_tls_address: u64,
-        async_event_handle: Option<EventHandle>,
+        submission: IpcRequestSubmission,
         cpu: &mut Aarch64Cpu,
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
+        let IpcRequestSubmission {
+            session_handle,
+            client_thread,
+            client_buffer_address,
+            client_buffer_size,
+            client_tls_address,
+            async_event_handle,
+        } = submission;
         if client_thread.is_none() && async_event_handle.is_none() {
             return Err(KernelError::AllocationFailed);
         }
-        if let Some(event) = async_event_handle {
-            if !self
+        if let Some(event) = async_event_handle
+            && !self
                 .events
                 .get(&event)
                 .is_some_and(|entry| entry.owner_process_id == self.current_process_id)
-            {
-                return Err(KernelError::InvalidEventHandle {
-                    handle: event.raw(),
-                });
-            }
+        {
+            return Err(KernelError::InvalidEventHandle {
+                handle: event.raw(),
+            });
         }
         let mut message = Self::read_ipc_message(memory, client_buffer_address)?;
         let (
