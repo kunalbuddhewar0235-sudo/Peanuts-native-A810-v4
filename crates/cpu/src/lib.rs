@@ -29,15 +29,26 @@ pub struct Nzcv {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CpuError {
     /// The instruction fetch address is not four-byte aligned.
-    MisalignedProgramCounter { pc: u64 },
+    MisalignedProgramCounter {
+        /// Address of the misaligned instruction fetch.
+        pc: u64,
+    },
     /// A guest-memory read or write failed.
     Memory(MemoryError),
     /// An arithmetic address calculation overflowed.
     AddressOverflow,
     /// A requested general-purpose register index is outside x0-x30.
-    InvalidRegister { index: usize },
+    InvalidRegister {
+        /// Requested general-purpose register index.
+        index: usize,
+    },
     /// The interpreter does not implement this instruction encoding.
-    UnsupportedInstruction { pc: u64, instruction: u32 },
+    UnsupportedInstruction {
+        /// Address of the unsupported instruction.
+        pc: u64,
+        /// Raw 32-bit AArch64 instruction encoding.
+        instruction: u32,
+    },
 }
 
 impl fmt::Display for CpuError {
