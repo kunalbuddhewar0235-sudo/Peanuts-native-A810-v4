@@ -3859,7 +3859,7 @@ impl Kernel {
     ) -> Result<SvcAction, KernelError> {
         let (client_thread, tls_address) = self.current_thread_tls()?;
         let mut message = Self::read_ipc_message(memory, tls_address)?;
-        let (copy_handles, copy_offsets, move_handles, move_offsets) = {
+        let (copy_handles, copy_offsets, move_handles, move_offsets, map_descriptors) = {
             let hipc = ipc::HipcMessage::parse(&message)?;
             if !matches!(hipc.message_type, 1 | 6) {
                 return Err(KernelError::IpcFormat(
@@ -3868,12 +3868,16 @@ impl Kernel {
                     },
                 ));
             }
+            if !hipc.pointer_descriptors.is_empty() || hipc.receive_list_count != 0 {
+                return Err(KernelError::UnsupportedIpcDescriptors);
+            }
             let _cmif = ipc::CmifRequest::parse(&hipc)?;
             (
                 hipc.copy_handles.clone(),
                 hipc.copy_handle_offsets.clone(),
                 hipc.move_handles.clone(),
                 hipc.move_handle_offsets.clone(),
+                hipc.map_descriptors.clone(),
             )
         };
         let session_index = self
@@ -3895,7 +3899,26 @@ impl Kernel {
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
         let server_process = self.sessions[session_index].server_process_id;
-        self.transfer_ipc_handles(
+        let request_id = self.next_ipc_request_id;
+        let next_request_id = request_id
+            .checked_add(1)
+            .ok_or(KernelError::AllocationFailed)?;
+        let (mut map_buffers, ipc_charge_bytes) =
+            Self::prepare_ipc_map_buffers(memory, &map_descriptors)?;
+        if ipc_charge_bytes != 0 {
+            self.reserve_process_memory(server_process, ProcessMemoryClass::Ipc, ipc_charge_bytes)?;
+        }
+        if let Err(error) = Self::snapshot_ipc_map_inputs(memory, &mut map_buffers) {
+            if ipc_charge_bytes != 0 {
+                self.release_process_memory(
+                    server_process,
+                    ProcessMemoryClass::Ipc,
+                    ipc_charge_bytes,
+                )?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.transfer_ipc_handles(
             self.current_process_id,
             server_process,
             &mut message,
@@ -3905,21 +3928,29 @@ impl Kernel {
                 move_handles: &move_handles,
                 move_offsets: &move_offsets,
             },
-        )?;
-        let request_id = self.next_ipc_request_id;
-        let next_request_id = request_id
-            .checked_add(1)
-            .ok_or(KernelError::AllocationFailed)?;
+        ) {
+            if ipc_charge_bytes != 0 {
+                self.release_process_memory(
+                    server_process,
+                    ProcessMemoryClass::Ipc,
+                    ipc_charge_bytes,
+                )?;
+            }
+            return Err(error);
+        }
         let request = KernelIpcRequest {
             id: request_id,
             client_process_id: self.current_process_id,
+            server_process_id: server_process,
             client_thread: Some(client_thread),
             client_tls_address: tls_address,
             message,
+            map_buffers,
+            ipc_charge_bytes,
         };
         self.sessions[session_index]
             .pending_requests
-            .push_back(request.clone());
+            .push_back(request);
         self.next_ipc_request_id = next_request_id;
 
         let server_handle = self.sessions[session_index].server_handle;
@@ -3951,9 +3982,10 @@ impl Kernel {
                 .pending_requests
                 .pop_front()
                 .ok_or(KernelError::AllocationFailed)?;
-            self.sessions[session_index].active_request = Some(pending.clone());
+            let pending_id = pending.id;
+            self.sessions[session_index].active_request = Some(pending);
             if let Some(thread) = self.threads.get_mut(&server_thread) {
-                thread.pending_ipc_incoming = Some((pending.id, pending.message, index as u64));
+                thread.pending_ipc_incoming = Some((pending_id, index as u64));
             }
             self.wake_thread(server_thread)?;
         }
