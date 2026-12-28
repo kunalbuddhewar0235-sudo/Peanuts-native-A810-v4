@@ -17,6 +17,7 @@ The workspace has executable guest-memory, AArch64 interpreter, and early Horizo
 - Checked guest range arithmetic and all-or-nothing allocation of missing pages before a write is applied.
 - Per-page read, write, and execute permissions; instruction fetch checks execute permission.
 - Modeled Uncached and PermissionLocked attributes, and a contiguous region query over matching page metadata.
+- Shared physical-frame backing: MapMemory/UnmapMemory creates coherent virtual aliases without copying page contents; partial unmapping is supported.
 - Little-endian byte, halfword, word, and doubleword access.
 
 ### AArch64 interpreter
@@ -26,24 +27,28 @@ The workspace has executable guest-memory, AArch64 interpreter, and early Horizo
 
 ### Horizon kernel foundation
 Implemented SVC dispatch currently includes:
-- Process/memory: ExitProcess (0x07), SetHeapSize (0x01), SetMemoryPermission (0x02), SetMemoryAttribute (0x03), QueryMemory (0x06).
+- Process/memory: SetHeapSize (0x01), SetMemoryPermission (0x02), SetMemoryAttribute (0x03), MapMemory (0x04), UnmapMemory (0x05), QueryMemory (0x06), ExitProcess (0x07).
 - Threads: CreateThread (0x08), StartThread (0x09), ExitThread (0x0A), SleepThread (0x0B), GetThreadPriority (0x0C), SetThreadPriority (0x0D), GetThreadCoreMask (0x0E), SetThreadCoreMask (0x0F), GetCurrentProcessorNumber (0x10).
-- Events/synchronization: SignalEvent (0x11), ClearEvent (0x12), ResetSignal (0x17), WaitSynchronization (0x18), CancelSynchronization (0x19).
-- Priority/FIFO runnable-thread scheduling with core-affinity filtering, monotonic sleep deadlines, thread lifecycle states, manual/auto-reset events, FIFO mutex hand-off, synchronization wait completion, timeout, and cancellation.
+- Events/synchronization: SignalEvent (0x11), ClearEvent (0x12), ResetSignal (0x17), WaitSynchronization (0x18), CancelSynchronization (0x19), ArbitrateLock (0x1A), ArbitrateUnlock (0x1B), WaitProcessWideKeyAtomic (0x1C), SignalProcessWideKey (0x1D).
+- Priority/FIFO runnable-thread scheduling with core-affinity filtering, monotonic sleep deadlines, thread lifecycle states, manual/auto-reset events, FIFO/priority mutex hand-off, address-arbitration wait queues, process-wide condition-key wait queues, mutex reacquisition on signal/timeout, and event cancellation.
 
 ## Known limitations
 
-- This is not a complete Horizon ABI. HIPC/CMIF, service-manager sessions, the process/handle table, full context switching, arbitration SVCs (0x1A-0x1D), multi-core preemption, and many other kernel calls are not implemented.
-- MapMemory/UnmapMemory shared-page aliasing is not implemented. The guest memory model currently stores per-address-space page backing rather than shared physical page objects.
+- This is not a complete Horizon ABI. HIPC/CMIF, service-manager sessions, the process/handle table, full context switching, multi-core preemption, and many other kernel calls are not implemented.
+- MapMemory/UnmapMemory currently model page-aligned shared-frame aliases with matching source/destination pairs and partial unmapping. The source is made inaccessible while borrowed and its original permissions are restored on unmap. This is not yet a complete Horizon address-space manager: the 2.0.0+ stack-region address bounds and region-state transitions are not enforced, and older firmware-specific Alias Region behavior is not modeled.
+- MapSharedMemory/UnmapSharedMemory (0x13/0x14), CreateTransferMemory (0x15), shared-memory object handles, cross-process mapping, and transfer-memory ownership/rights are not implemented.
+- ArbitrateLock/ArbitrateUnlock use the W0 wait-tag, X1 tag-location, W2 self-tag convention. WaitProcessWideKeyAtomic uses X0 key address, X1 mutex/tag address, W2 self-tag, and X3 timeout. The model queues by key address and reacquires the mutex before returning after a signal or timeout.
 - SetHeapSize currently tracks a bounded synthetic heap at a fixed base. It does not yet reproduce Horizon's ASLR-selected heap region, physical allocation, resource-limit accounting, or full memory-state transitions.
 - SetMemoryPermission and SetMemoryAttribute validate a restricted subset of flags. Memory-block state such as CanReprotect, Locked, and Uncached interaction is not fully represented.
 - QueryMemory returns a 0x28-byte MemoryInfo-compatible layout, but page-state output, IPC/device reference counts, and the complete Horizon memory map are not modeled. Some non-heap regions are represented as free in this early model.
 - Thread scheduling is a deterministic single-core model. It does not yet save/restore full guest CPU contexts across real multi-core execution or implement Horizon's preemption model.
+- Process-wide-key timeouts must be advanced through `Kernel::advance_time_with_memory` so the guest mutex can be reacquired; the plain timer API cannot complete those waits.
+- CancelSynchronization currently covers WaitSynchronization waits; it does not yet cancel mutex-arbitration or process-wide-key waits.
 
 ## Architecture
 - **CPU:** ARMv8-A/AArch64 interpreter first; a host JIT is a later milestone.
 - **Kernel:** SVC dispatch, thread scheduling, synchronization, and future HIPC/CMIF and HLE service registry.
-- **Memory:** bounded sparse guest address spaces, page permissions and attributes; shared/transfer memory is future work.
+- **Memory:** bounded sparse guest address spaces, page permissions and attributes, and same-process shared-frame aliases; shared-memory handles and transfer memory are future work.
 - **GPU:** Tegra X1 / Maxwell GPFIFO, DMA, engine registers, and shader decoding through typed SSA IR to SPIR-V for Vulkan.
 - **Loading and crypto:** NRO, NSO, NCA, NSP, and XCI parsing; AES-128 CTR/XTS using keys supplied by the user from their own console.
 - **Frontend/audio:** Rust UI and input, Vulkan presentation, audio backend and Opus decoding.

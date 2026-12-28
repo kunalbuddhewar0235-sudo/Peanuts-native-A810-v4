@@ -29,8 +29,10 @@
 - A fallibly allocated two-level backing directory avoids allocating a flat 4 GiB buffer.
 - Guest ranges are checked for overflow and bounds before access. Missing pages read as zero.
 - A write validates its full range and allocates all missing data pages before modifying guest bytes.
-- Per-page R/W/X permission bits are enforced on reads, writes, and instruction fetch. Attributes currently model Uncached (0x08) and PermissionLocked (0x10).
-- `query_region` coalesces contiguous page metadata when permissions and attributes match; it is not a full Horizon memory-block map.
+- Physical page data is stored separately from guest page-table entries; each virtual page maps to a physical-frame index.
+- Per-page R/W/X permission bits are enforced on reads, writes, and instruction fetch. Attributes model Uncached (0x08), PermissionLocked (0x10), and the MapMemory borrowed-source marker (0x01).
+- MapMemory creates destination entries that reference the same physical frames as the source. It protects source pages with no access permissions and marks them borrowed. UnmapMemory validates the exact source/destination pair, removes destination entries, restores source permissions, and supports partial unmapping.
+- `query_region` coalesces contiguous page metadata when permissions, attributes, and mapping role match; it is not a full Horizon memory-block map.
 
 ### AArch64 interpreter subset
 - Architectural state includes x0-x30, SP, PC, and NZCV.
@@ -45,27 +47,30 @@
 - `Kernel::step_guest` routes SVC traps into the dispatcher. Completed synchronization results are written into the resumed thread's X0/X1 registers.
 
 ### Implemented syscall subset
-- Memory/process: 0x01 SetHeapSize, 0x02 SetMemoryPermission, 0x03 SetMemoryAttribute, 0x06 QueryMemory, 0x07 ExitProcess.
+- Memory/process: 0x01 SetHeapSize, 0x02 SetMemoryPermission, 0x03 SetMemoryAttribute, 0x04 MapMemory, 0x05 UnmapMemory, 0x06 QueryMemory, 0x07 ExitProcess.
 - Thread: 0x08 CreateThread, 0x09 StartThread, 0x0A ExitThread, 0x0B SleepThread, 0x0C GetThreadPriority, 0x0D SetThreadPriority, 0x0E GetThreadCoreMask, 0x0F SetThreadCoreMask, 0x10 GetCurrentProcessorNumber.
-- Event/synchronization: 0x11 SignalEvent, 0x12 ClearEvent, 0x17 ResetSignal, 0x18 WaitSynchronization, 0x19 CancelSynchronization.
+- Event/synchronization: 0x11 SignalEvent, 0x12 ClearEvent, 0x17 ResetSignal, 0x18 WaitSynchronization, 0x19 CancelSynchronization, 0x1A ArbitrateLock, 0x1B ArbitrateUnlock, 0x1C WaitProcessWideKeyAtomic, 0x1D SignalProcessWideKey.
 
 ### Thread and synchronization model
 - Thread states include Created, Runnable, Running, Waiting, and Terminated.
 - Scheduling uses lower-number-is-higher priority with FIFO order among ties and core-affinity filtering.
 - Sleep and synchronization timeouts use a monotonic nanosecond clock.
 - Mutexes provide FIFO wait queues and direct owner hand-off.
-- Manual-reset and auto-reset events are supported.
+- ArbitrateLock waits on the matching W0 wait-tag plus WAITERS bit at the X1 address and queues the W2 self-tag. ArbitrateUnlock hands off to the highest-priority waiter at that address.
+- WaitProcessWideKeyAtomic uses X0 as the process-wide condition-key address, X1 as the mutex/tag address, W2 as the self-tag, and X3 as the timeout. It queues the waiter by key address and releases the mutex. SignalProcessWideKey wakes the requested number of waiters, with non-positive counts waking all. Signaled and timed-out waiters reacquire the mutex before they resume.
 - WaitSynchronization validates the supplied handle array, waits on supported event/thread objects, returns the first signaled index, and supports timeout and cancellation.
-- CancelSynchronization interrupts a blocked wait or marks the target thread so its next synchronization call returns an interrupted result. Event wait queues are cleaned up on completion, timeout, and cancellation.
+- CancelSynchronization interrupts a WaitSynchronization wait or marks the target thread so its next WaitSynchronization call returns an interrupted result. Event wait queues are cleaned up on completion, timeout, and cancellation.
+- Process-wide-key timeout completion uses `advance_time_with_memory`, which has the guest address space available to reacquire the mutex. The plain `advance_time` method does not finish process-wide-key timeouts.
 
 ## Explicit compatibility gaps
 
-- **MapMemory/UnmapMemory:** not implemented. Correct support needs shared physical-page backing, alias tracking, and consistent source/destination permission and attribute transitions; copying bytes is not equivalent.
+- **MapMemory/UnmapMemory:** shared-frame aliasing, source protection, exact-pair validation, and partial unmapping are implemented. However, destination region constraints/state transitions are incomplete: modern firmware maps into the stack region (MemoryType 0x0B), but the current mapper does not enforce the stack-region address bounds or complete region-state rules. Legacy Alias Region behavior is also not modeled.
 - **SetHeapSize:** currently tracks a bounded synthetic heap at a fixed base. It does not reproduce Horizon's ASLR-selected heap region, physical-page allocation, process resource-limit accounting, or memory-block state transitions.
 - **SetMemoryPermission/SetMemoryAttribute:** the current model validates a restricted subset of permission/attribute values. Horizon memory-block flags such as CanReprotect, Locked, and Uncached interaction are not fully represented.
 - **QueryMemory:** writes a 0x28-byte MemoryInfo-compatible layout, but PageInfo is currently returned as zero and IPC/device reference counts are not modeled. The complete Horizon memory-region map and exact region splitting/coalescing rules remain unfinished.
-- **Synchronization SVCs:** arbitration and process-wide-key syscalls (0x1A-0x1D) are not implemented. The existing mutex primitive is not yet wired to those syscall ABIs.
-- **Kernel ABI:** the full Horizon Result-code mapping, handle ownership/rights table, wait-all semantics, timeout edge cases, complete thread context switching, and multi-core preemption remain unfinished.
+- **Shared/transfer memory:** MapSharedMemory/UnmapSharedMemory (0x13/0x14), CreateTransferMemory (0x15), shared-memory object handles, cross-process memory mapping, and transfer-memory ownership/rights are not implemented.
+- **Synchronization SVCs:** the 0x1A-0x1D subset is implemented as a deterministic single-core model. Full tag validation, contention/race behavior under multi-core scheduling, cancellation of arbitration/CV waits, exact timeout edge cases, and process-wide-key reference counting are not yet modeled.
+- **Kernel ABI:** the full Horizon Result-code mapping, handle ownership/rights table, wait-all semantics, complete thread context switching, and multi-core preemption remain unfinished.
 - **Horizon HLE services:** HIPC/CMIF and services such as sm, fssrv, nvdrv, nvnflinger, hid, audren, and hwopus are architecture targets, not implemented services yet.
 
 ## Execution order
