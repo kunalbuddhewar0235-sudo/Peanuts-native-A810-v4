@@ -10135,8 +10135,7 @@ mod hipc_transport_tests {
     }
 
     #[test]
-    fn named_port_access_list_restricts_clients_and_can_be_cleared()
-    -> Result<(), Box<dyn Error>> {
+    fn named_port_access_list_restricts_clients_and_can_be_cleared() -> Result<(), Box<dyn Error>> {
         let server_process = process_id(1)?;
         let allowed_process = process_id(2)?;
         let denied_process = process_id(3)?;
