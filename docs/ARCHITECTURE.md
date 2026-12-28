@@ -22,6 +22,19 @@
 - Never log key material or persist decrypted content unintentionally.
 - Keep host allocations bounded and make allocation failure explicit.
 
+## Implemented baseline
+
+### Guest memory
+- The guest address space is limited to 4 GiB and is sparse: 4 KiB pages are allocated only when written.
+- A fallibly allocated two-level page directory avoids allocating a flat 4 GiB backing buffer.
+- Guest ranges are checked for overflow and bounds before access. Missing pages read as zero.
+- A write validates its full range and allocates all missing data pages before modifying guest bytes.
+
+### AArch64 interpreter subset
+- Architectural state includes x0-x30, SP, PC, and NZCV.
+- Implemented instructions: NOP, MOVZ, ADD/SUB immediate (with flags), B/BL, CBZ/CBNZ, BR/BLR/RET, and unsigned-offset 32-/64-bit LDR/STR.
+- Unsupported encodings return explicit errors. This subset is a bring-up foundation, not complete ARMv8-A coverage.
+
 ## Execution order
 
 Build the CPU interpreter and guest memory model before adding JIT. Build command decoding and shader IR tests before Vulkan execution. Keep every subsystem independently testable.
