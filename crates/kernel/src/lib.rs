@@ -2925,6 +2925,8 @@ impl Kernel {
         self.sessions
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
+        let id = self.next_session_id;
+        let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
         let server_handle = self.allocate_handle()?;
         let client_handle = self.allocate_handle()?;
         let owner_process_id = self.current_process_id;
@@ -2934,15 +2936,186 @@ impl Kernel {
             1,
         )?;
         self.sessions.push(KernelSessionObject {
+            id,
             owner_process_id,
+            server_process_id: owner_process_id,
+            client_process_id: owner_process_id,
             server_handle,
             client_handle,
             server_open: true,
             client_open: true,
             is_light,
             name,
+            port_id: None,
+            pending_requests: VecDeque::new(),
+            active_request: None,
         });
+        self.next_session_id = next_id;
         Ok((server_handle, client_handle))
+    }
+
+    /// Creates a server/client port pair for local or named connections.
+    pub fn create_port(
+        &mut self,
+        max_sessions: usize,
+        is_light: bool,
+        name: Option<&str>,
+    ) -> Result<(u32, u32), KernelError> {
+        self.create_port_object(max_sessions, is_light, name.map(str::to_owned), true)
+    }
+
+    /// Registers a named server port and returns its server handle.
+    pub fn manage_named_port(
+        &mut self,
+        name: &str,
+        max_sessions: usize,
+    ) -> Result<u32, KernelError> {
+        let (server, _) = self.create_port_object(max_sessions, false, Some(name.to_owned()), false)?;
+        Ok(server)
+    }
+
+    fn create_port_object(
+        &mut self,
+        max_sessions: usize,
+        is_light: bool,
+        name: Option<String>,
+        create_client_handle: bool,
+    ) -> Result<(u32, u32), KernelError> {
+        if max_sessions == 0 || max_sessions > 0x40 {
+            return Err(KernelError::InvalidWaitCount { count: max_sessions as u32 });
+        }
+        if let Some(name) = name.as_deref() {
+            if name.is_empty() || name.len() > 0x80 || name.as_bytes().contains(&0) {
+                return Err(KernelError::InvalidPortName);
+            }
+            if self.ports.iter().any(|port| port.name.as_deref() == Some(name)) {
+                return Err(KernelError::PortNameAlreadyRegistered);
+            }
+        }
+        self.ports.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        let id = self.next_port_id;
+        let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
+        let server_handle = self.allocate_handle()?;
+        let client_handle = if create_client_handle {
+            Some(self.allocate_handle()?)
+        } else {
+            None
+        };
+        self.ports.push(KernelPortObject {
+            id,
+            owner_process_id: self.current_process_id,
+            server_handle,
+            client_handle,
+            name,
+            max_sessions,
+            is_light,
+            pending_sessions: VecDeque::new(),
+            sessions: Vec::new(),
+        });
+        self.next_port_id = next_id;
+        Ok((server_handle, client_handle.unwrap_or(0)))
+    }
+
+    /// Creates a client session by connecting through a registered named port.
+    pub fn connect_to_named_port(&mut self, name: &str) -> Result<u32, KernelError> {
+        let index = self.ports
+            .iter()
+            .position(|port| port.name.as_deref() == Some(name))
+            .ok_or(KernelError::InvalidPortName)?;
+        self.connect_to_port_index(index)
+    }
+
+    /// Creates a client session through a process-local client-port handle.
+    pub fn connect_to_port(&mut self, client_port_handle: u32) -> Result<u32, KernelError> {
+        let index = self.ports
+            .iter()
+            .position(|port| {
+                port.owner_process_id == self.current_process_id
+                    && port.client_handle == Some(client_port_handle)
+            })
+            .ok_or(KernelError::InvalidPortHandle { handle: client_port_handle })?;
+        self.connect_to_port_index(index)
+    }
+
+    fn connect_to_port_index(&mut self, port_index: usize) -> Result<u32, KernelError> {
+        let port = &self.ports[port_index];
+        if port.sessions.len() >= port.max_sessions {
+            return Err(KernelError::PortSessionLimitReached { limit: port.max_sessions });
+        }
+        let id = self.next_session_id;
+        let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
+        let client_process_id = self.current_process_id;
+        let server_process_id = port.owner_process_id;
+        let port_id = port.id;
+        let is_light = port.is_light;
+        self.sessions.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        self.ports[port_index].sessions.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        self.ports[port_index].pending_sessions.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        let client_handle = self.allocate_handle()?;
+        self.adjust_process_resource_limit(
+            client_process_id,
+            LimitableResource::SessionCountMax,
+            1,
+        )?;
+        self.sessions.push(KernelSessionObject {
+            id,
+            owner_process_id: client_process_id,
+            server_process_id,
+            client_process_id,
+            server_handle: 0,
+            client_handle,
+            server_open: false,
+            client_open: true,
+            is_light,
+            name: 0,
+            port_id: Some(port_id),
+            pending_requests: VecDeque::new(),
+            active_request: None,
+        });
+        self.ports[port_index].sessions.push(id);
+        self.ports[port_index].pending_sessions.push_back(id);
+        self.next_session_id = next_id;
+        Ok(client_handle)
+    }
+
+    /// Accepts the oldest pending connection on a server port.
+    pub fn accept_session(&mut self, server_port_handle: u32) -> Result<u32, KernelError> {
+        let port_index = self.ports
+            .iter()
+            .position(|port| port.owner_process_id == self.current_process_id
+                && port.server_handle == server_port_handle)
+            .ok_or(KernelError::InvalidPortHandle { handle: server_port_handle })?;
+        let session_id = *self.ports[port_index].pending_sessions
+            .front().ok_or(KernelError::NoPendingSession)?;
+        let session_index = self.sessions.iter()
+            .position(|session| session.id == session_id)
+            .ok_or(KernelError::InvalidSessionHandle { handle: session_id as u32 })?;
+        let server_handle = self.allocate_handle()?;
+        let removed = self.ports[port_index].pending_sessions.pop_front();
+        if removed != Some(session_id) {
+            return Err(KernelError::AllocationFailed);
+        }
+        self.sessions[session_index].server_handle = server_handle;
+        self.sessions[session_index].server_process_id = self.current_process_id;
+        self.sessions[session_index].server_open = true;
+        Ok(server_handle)
+    }
+
+    /// Sets the ThreadLocalRegion base for a guest thread.
+    ///
+    /// The first 0x100 bytes at this address contain the HIPC MessageBuffer.
+    pub fn set_thread_local_region(
+        &mut self,
+        handle: ThreadHandle,
+        address: u64,
+    ) -> Result<(), KernelError> {
+        if address & 0x1FF != 0 {
+            return Err(KernelError::InvalidThreadLocalRegion { address });
+        }
+        let thread = self.threads.get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        thread.thread_local_region = Some(address);
+        Ok(())
     }
 
     /// Returns the light-session flag and name for a session endpoint in the current process.
@@ -2950,41 +3123,39 @@ impl Kernel {
         self.sessions
             .iter()
             .find(|session| {
-                session.owner_process_id == self.current_process_id
-                    && ((session.server_handle == raw_handle && session.server_open)
-                        || (session.client_handle == raw_handle && session.client_open))
+                (session.server_process_id == self.current_process_id
+                    && session.server_handle == raw_handle && session.server_open)
+                    || (session.client_process_id == self.current_process_id
+                        && session.client_handle == raw_handle && session.client_open)
             })
             .map(|session| (session.is_light, session.name))
     }
 
     fn close_session_handle(&mut self, raw_handle: u32) -> Result<(), KernelError> {
-        let index = self
-            .sessions
-            .iter()
-            .position(|session| {
-                session.owner_process_id == self.current_process_id
-                    && ((session.server_handle == raw_handle && session.server_open)
-                        || (session.client_handle == raw_handle && session.client_open))
-            })
-            .ok_or(KernelError::InvalidSessionHandle { handle: raw_handle })?;
-        let session = self.sessions[index];
-        let closes_server = session.server_handle == raw_handle;
-        let other_endpoint_open = if closes_server {
-            session.client_open
-        } else {
-            session.server_open
-        };
-        if !other_endpoint_open {
-            self.adjust_process_resource_limit(
-                session.owner_process_id,
-                LimitableResource::SessionCountMax,
-                -1,
-            )?;
-            self.sessions.remove(index);
-        } else if closes_server {
+        let index = self.sessions.iter().position(|session| {
+            (session.server_process_id == self.current_process_id
+                && session.server_handle == raw_handle && session.server_open)
+                || (session.client_process_id == self.current_process_id
+                    && session.client_handle == raw_handle && session.client_open)
+        }).ok_or(KernelError::InvalidSessionHandle { handle: raw_handle })?;
+        let is_server = self.sessions[index].server_process_id == self.current_process_id
+            && self.sessions[index].server_handle == raw_handle;
+        let session_id = self.sessions[index].id;
+        if is_server {
             self.sessions[index].server_open = false;
         } else {
             self.sessions[index].client_open = false;
+        }
+        if !self.sessions[index].server_open && !self.sessions[index].client_open {
+            let owner = self.sessions[index].owner_process_id;
+            self.adjust_process_resource_limit(owner, LimitableResource::SessionCountMax, -1)?;
+            if let Some(port_id) = self.sessions[index].port_id
+                && let Some(port) = self.ports.iter_mut().find(|port| port.id == port_id)
+            {
+                port.sessions.retain(|id| *id != session_id);
+                port.pending_sessions.retain(|id| *id != session_id);
+            }
+            self.sessions.remove(index);
         }
         Ok(())
     }
