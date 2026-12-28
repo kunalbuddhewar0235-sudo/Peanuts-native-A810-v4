@@ -1351,9 +1351,8 @@ impl GuestMemory {
             if !matches!(
                 self.page_memory_state[destination_page],
                 MEMORY_STATE_STACK | MEMORY_STATE_ALIAS
-            )
-                || self.page_mapping_source[destination_page]
-                    != u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?
+            ) || self.page_mapping_source[destination_page]
+                != u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?
                 || self.page_mapping_destination[source_page]
                     != u32::try_from(destination_page).map_err(|_| MemoryError::AddressOverflow)?
             {
@@ -2153,10 +2152,9 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestMemory, GuestMemoryLayout, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_FREE,
-        MEMORY_STATE_ALIAS, MEMORY_STATE_HEAP, MEMORY_STATE_SHARED, MEMORY_STATE_STACK,
-        MemoryError, MemoryPermissions,
-        MemoryRange, PAGE_SIZE, SharedMemory,
+        GuestMemory, GuestMemoryLayout, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_ALIAS,
+        MEMORY_STATE_FREE, MEMORY_STATE_HEAP, MEMORY_STATE_SHARED, MEMORY_STATE_STACK, MemoryError,
+        MemoryPermissions, MemoryRange, PAGE_SIZE, SharedMemory,
     };
     use std::error::Error;
 
@@ -2449,7 +2447,10 @@ mod tests {
         memory.release_memory_state(base, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         assert_eq!(memory.resident_pages(), 0);
         assert_eq!(memory.read_u32(base)?, 0);
-        assert_eq!(memory.query_region(base)?.permissions, MemoryPermissions::ALL);
+        assert_eq!(
+            memory.query_region(base)?.permissions,
+            MemoryPermissions::ALL
+        );
         assert_eq!(memory.query_region(base)?.attributes, 0);
         Ok(())
     }
@@ -2463,7 +2464,10 @@ mod tests {
             memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP),
             Err(MemoryError::MappingConflict { .. })
         ));
-        assert_eq!(memory.query_region(address)?.memory_state, MEMORY_STATE_FREE);
+        assert_eq!(
+            memory.query_region(address)?.memory_state,
+            MEMORY_STATE_FREE
+        );
         assert_eq!(memory.read_u32(address)?, 0xDEAD_BEEF);
         Ok(())
     }
