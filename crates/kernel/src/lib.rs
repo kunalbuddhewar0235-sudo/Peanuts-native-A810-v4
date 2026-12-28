@@ -445,6 +445,8 @@ pub enum KernelError {
     InvalidMemoryHandle { handle: u32 },
     /// A process-local memory-object handle does not grant the requested right.
     MemoryHandleRightsViolation { handle: u32 },
+    /// A memory object cannot be released while mappings or handles remain.
+    MemoryObjectBusy { handle: u32 },
     /// The requested event handle does not exist.
     InvalidEventHandle {
         /// Rejected guest-visible event handle.
@@ -521,6 +523,9 @@ impl fmt::Display for KernelError {
             }
             Self::MemoryHandleRightsViolation { handle } => {
                 write!(f, "memory handle {handle:#x} does not grant the requested right")
+            }
+            Self::MemoryObjectBusy { handle } => {
+                write!(f, "memory object handle {handle:#x} is still in use")
             }
             Self::InvalidEventHandle { handle } => {
                 write!(f, "event handle {handle:#x} does not exist")
@@ -1101,14 +1106,26 @@ impl Kernel {
         Ok(handle)
     }
 
-    /// Returns a shared-memory object by guest handle.
+    /// Returns a shared-memory object through the current process's handle table.
     pub fn shared_memory(&self, handle: MemoryHandle) -> Option<&SharedMemory> {
-        self.shared_memories.get(&handle)
+        let object = self.process_handle_entry(
+            self.current_process_id,
+            handle,
+            MemoryHandleRights::MAP,
+        ).ok()?;
+        let ProcessMemoryObject::Shared(id) = object else { return None; };
+        self.shared_memories.iter().find(|entry| entry.id == id).map(|entry| &entry.memory)
     }
 
-    /// Returns a transfer-memory object by guest handle.
+    /// Returns a transfer-memory object through the current process's handle table.
     pub fn transfer_memory(&self, handle: MemoryHandle) -> Option<&TransferMemory> {
-        self.transfer_memories.get(&handle)
+        let object = self.process_handle_entry(
+            self.current_process_id,
+            handle,
+            MemoryHandleRights::MAP,
+        ).ok()?;
+        let ProcessMemoryObject::Transfer(id) = object else { return None; };
+        self.transfer_memories.iter().find(|entry| entry.id == id).map(|entry| &entry.memory)
     }
 
     /// Signals an event and wakes its eligible synchronization waiters.
@@ -1263,6 +1280,37 @@ impl Kernel {
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
         self.dispatch_svc_inner(immediate, cpu, Some(memory))
+    }
+
+    /// Dispatches an SVC in an explicit process context and restores the prior context afterwards.
+    pub fn dispatch_svc_for_process(
+        &mut self,
+        process_id: ProcessId,
+        immediate: u16,
+        cpu: &mut Aarch64Cpu,
+    ) -> Result<SvcAction, KernelError> {
+        self.process(process_id)?;
+        let previous = self.current_process_id;
+        self.current_process_id = process_id;
+        let result = self.dispatch_svc_inner(immediate, cpu, None);
+        self.current_process_id = previous;
+        result
+    }
+
+    /// Dispatches a memory SVC in an explicit process/address-space context.
+    pub fn dispatch_svc_with_memory_for_process(
+        &mut self,
+        process_id: ProcessId,
+        immediate: u16,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        self.process(process_id)?;
+        let previous = self.current_process_id;
+        self.current_process_id = process_id;
+        let result = self.dispatch_svc_inner(immediate, cpu, Some(memory));
+        self.current_process_id = previous;
+        result
     }
 
     fn dispatch_svc_inner(
@@ -2419,10 +2467,7 @@ impl Kernel {
                     .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
                 let object = &self.shared_memories[object_index];
                 if object.handle_count == 1 && object.memory.mapping_count() != 0 {
-                    return Err(KernelError::InvalidThreadState {
-                        handle: handle.raw(),
-                        state: ThreadState::Waiting(WaitReason::Synchronization),
-                    });
+                    return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
                 }
                 self.processes[process_index].handles.remove(handle_index);
                 self.shared_memories[object_index].handle_count -= 1;
@@ -2447,7 +2492,7 @@ impl Kernel {
                 } else {
                     let object = self.transfer_memories[object_index].clone();
                     if object.owner != process_id || object.memory.mapping_count() != 0 {
-                        return Err(KernelError::InvalidMemoryHandle { handle: handle.raw() });
+                        return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
                     }
                     let memory = memory.ok_or(KernelError::MemoryUnavailable)?;
                     memory.release_transfer_memory(&object.memory)?;
