@@ -5271,12 +5271,11 @@ impl Kernel {
                     && thread.process_id == request.client_process_id
             });
             if waiting {
-                let thread = self
-                    .threads
-                    .get_mut(&client_thread)
-                    .ok_or(KernelError::InvalidThreadHandle {
+                let thread = self.threads.get_mut(&client_thread).ok_or(
+                    KernelError::InvalidThreadHandle {
                         handle: client_thread.raw(),
-                    })?;
+                    },
+                )?;
                 thread.pending_ipc_response = Some(PendingIpcResponse {
                     request_id: request.id,
                     message_address: request.client_buffer_address,
@@ -10119,11 +10118,11 @@ mod session_resource_limit_tests {
 #[cfg(test)]
 mod hipc_transport_tests {
     use super::{
-        Aarch64Cpu, Kernel, KernelError, MemoryHandle, ProcessId, RESULT_INTERRUPTED, RESULT_SUCCESS,
-        RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT,
-        SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER,
-        SVC_SEND_SYNC_REQUEST, SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION,
-        ThreadCreateInfo,
+        Aarch64Cpu, Kernel, KernelError, MemoryHandle, ProcessId, RESULT_INTERRUPTED,
+        RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE,
+        SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE,
+        SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER, SVC_SEND_SYNC_REQUEST,
+        SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
     };
     use std::error::Error;
     use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
@@ -10389,13 +10388,7 @@ mod hipc_transport_tests {
         kernel.start_thread(client_thread)?;
         assert_eq!(kernel.schedule_next()?, Some(client_thread));
 
-        let request = cmif_message_with_map_buffers(
-            b"SFCI",
-            0x61,
-            &[(0x5000, 8, 0)],
-            &[],
-            &[],
-        );
+        let request = cmif_message_with_map_buffers(b"SFCI", 0x61, &[(0x5000, 8, 0)], &[], &[]);
         client_memory.write(0x2000, &request)?;
         client_cpu.set_register(0, u64::from(client_session))?;
         assert_eq!(
@@ -10406,10 +10399,7 @@ mod hipc_transport_tests {
             )?,
             super::SvcAction::Reschedule
         );
-        assert_eq!(
-            kernel.process(server_process)?.ipc_bytes,
-            PAGE_SIZE as u64
-        );
+        assert_eq!(kernel.process(server_process)?.ipc_bytes, PAGE_SIZE as u64);
 
         client_cpu.set_register(0, u64::from(client_session))?;
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
