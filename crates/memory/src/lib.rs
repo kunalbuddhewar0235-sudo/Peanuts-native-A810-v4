@@ -16,7 +16,8 @@ pub const PAGE_SIZE: usize = 4096;
 pub const PAGES_PER_SEGMENT: usize = 1024;
 
 type Page = Vec<u8>;
-type Segment = Vec<Option<Page>>;
+type Segment = Vec<Option<usize>>;
+const NO_MAPPING: u32 = u32::MAX;
 
 /// Guest page access permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,10 @@ pub struct MemoryRegionInfo {
     pub permissions: MemoryPermissions,
     /// Horizon memory-attribute bits modeled by this memory implementation.
     pub attributes: u32,
+    /// True when this region is a MapMemory alias destination.
+    pub is_mapped_alias: bool,
+    /// True when this region is the protected source of a MapMemory alias.
+    pub is_protected_source: bool,
 }
 
 /// Errors returned by guest-memory operations.
@@ -111,6 +116,25 @@ pub enum MemoryError {
         /// Combined permission or attribute bits that were rejected.
         bits: u32,
     },
+    /// A MapMemory source page has no physical backing.
+    UnbackedPage {
+        /// Address of the page without backing.
+        address: u64,
+    },
+    /// A mapping would replace an existing mapping or alias relationship.
+    MappingConflict {
+        /// Address at which the mapping conflict was detected.
+        address: u64,
+    },
+    /// Source and destination mapping ranges overlap.
+    OverlappingMapping {
+        /// Requested destination address.
+        destination: u64,
+        /// Requested source address.
+        source: u64,
+        /// Requested mapping length.
+        length: usize,
+    },
 }
 
 impl fmt::Display for MemoryError {
@@ -157,6 +181,15 @@ impl fmt::Display for MemoryError {
                     "guest permission or attribute bits {bits:#x} are unsupported"
                 )
             }
+            Self::UnbackedPage { address } => {
+                write!(formatter, "MapMemory source page {address:#x} has no backing")
+            }
+            Self::MappingConflict { address } => {
+                write!(formatter, "guest mapping conflict at {address:#x}")
+            }
+            Self::OverlappingMapping { destination, source, length } => {
+                write!(formatter, "MapMemory ranges {destination:#x} and {source:#x} overlap for {length:#x} bytes")
+            }
         }
     }
 }
@@ -171,8 +204,12 @@ impl std::error::Error for MemoryError {}
 pub struct GuestMemory {
     guest_size: u64,
     segments: Vec<Option<Segment>>,
+    physical_pages: Vec<Page>,
     page_permissions: Vec<u8>,
     page_attributes: Vec<u8>,
+    page_mapping_source: Vec<u32>,
+    page_mapping_destination: Vec<u32>,
+    page_saved_permissions: Vec<u8>,
 }
 
 impl GuestMemory {
@@ -212,11 +249,33 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         page_attributes.resize(page_count_usize, 0);
 
+        let mut page_mapping_source = Vec::new();
+        page_mapping_source
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_mapping_source.resize(page_count_usize, NO_MAPPING);
+
+        let mut page_mapping_destination = Vec::new();
+        page_mapping_destination
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_mapping_destination.resize(page_count_usize, NO_MAPPING);
+
+        let mut page_saved_permissions = Vec::new();
+        page_saved_permissions
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_saved_permissions.resize(page_count_usize, 0);
+
         Ok(Self {
             guest_size,
             segments,
+            physical_pages: Vec::new(),
             page_permissions,
             page_attributes,
+            page_mapping_source,
+            page_mapping_destination,
+            page_saved_permissions,
         })
     }
 
@@ -227,11 +286,15 @@ impl GuestMemory {
 
     /// Returns the number of physically backed 4 KiB pages.
     pub fn resident_pages(&self) -> usize {
-        self.segments
+        self.physical_pages.len()
+    }
+
+    /// Returns the number of guest virtual pages that alias an existing frame.
+    pub fn mapped_alias_pages(&self) -> usize {
+        self.page_mapping_source
             .iter()
-            .filter_map(Option::as_ref)
-            .map(|segment| segment.iter().filter(|page| page.is_some()).count())
-            .sum()
+            .filter(|source| **source != NO_MAPPING)
+            .count()
     }
 
     /// Reads bytes from guest memory. Uncommitted pages read as zeroes.
@@ -270,7 +333,8 @@ impl GuestMemory {
                 .get(segment_index)
                 .and_then(Option::as_ref)
                 .and_then(|segment| segment.get(page_index))
-                .and_then(Option::as_ref);
+                .and_then(|frame| *frame)
+                .and_then(|frame| self.physical_pages.get(frame));
 
             if let Some(page) = backing {
                 output[output_offset..output_offset + count]
@@ -344,11 +408,17 @@ impl GuestMemory {
             }
         }
 
+        self.physical_pages
+            .try_reserve_exact(pending_pages.len())
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
         for (segment_index, page_index, page) in pending_pages {
+            let frame_index = self.physical_pages.len();
+            self.physical_pages.push(page);
             let Some(segment) = self.segments[segment_index].as_mut() else {
                 return Err(MemoryError::BackingStoreInvariant);
             };
-            segment[page_index] = Some(page);
+            segment[page_index] = Some(frame_index);
         }
 
         let mut current = address;
@@ -361,12 +431,14 @@ impl GuestMemory {
             let segment_index = page_number / PAGES_PER_SEGMENT;
             let page_index = page_number % PAGES_PER_SEGMENT;
 
-            let Some(page) = self.segments[segment_index]
-                .as_mut()
-                .and_then(|segment| segment[page_index].as_mut())
-            else {
-                return Err(MemoryError::BackingStoreInvariant);
-            };
+            let frame_index = self.segments[segment_index]
+                .as_ref()
+                .and_then(|segment| segment[page_index])
+                .ok_or(MemoryError::BackingStoreInvariant)?;
+            let page = self
+                .physical_pages
+                .get_mut(frame_index)
+                .ok_or(MemoryError::BackingStoreInvariant)?;
 
             page[page_offset..page_offset + count]
                 .copy_from_slice(&input[input_offset..input_offset + count]);
@@ -426,6 +498,208 @@ impl GuestMemory {
         self.write(address, &value.to_le_bytes())
     }
 
+    /// Maps a page-aligned source range at a destination using shared physical frames.
+    ///
+    /// Source pages remain mapped but are protected with no access permissions.
+    /// Destination pages reference the same frames, so writes through either
+    /// mapping are coherent. The operation validates the entire range and
+    /// allocates all missing destination page-table segments before mutation.
+    pub fn map_memory(
+        &mut self,
+        destination: u64,
+        source: u64,
+        length: usize,
+    ) -> Result<(), MemoryError> {
+        self.validate_page_range(destination, length)?;
+        self.validate_page_range(source, length)?;
+        let destination_end = self.checked_end(destination, length)?;
+        let source_end = self.checked_end(source, length)?;
+        if destination < source_end && source < destination_end {
+            return Err(MemoryError::OverlappingMapping {
+                destination,
+                source,
+                length,
+            });
+        }
+
+        let page_count = length / PAGE_SIZE;
+        let source_first = usize::try_from(source / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let destination_first = usize::try_from(destination / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+
+        // Validate all source and destination pages before committing any alias.
+        for offset in 0..page_count {
+            let source_page = source_first + offset;
+            let destination_page = destination_first + offset;
+            let source_segment = source_page / PAGES_PER_SEGMENT;
+            let source_index = source_page % PAGES_PER_SEGMENT;
+            let destination_segment = destination_page / PAGES_PER_SEGMENT;
+            let destination_index = destination_page % PAGES_PER_SEGMENT;
+
+            let frame = self.segments[source_segment]
+                .as_ref()
+                .and_then(|segment| segment[source_index])
+                .ok_or(MemoryError::UnbackedPage {
+                    address: source + (offset * PAGE_SIZE) as u64,
+                })?;
+            if frame >= self.physical_pages.len() {
+                return Err(MemoryError::BackingStoreInvariant);
+            }
+            if self.page_mapping_source[source_page] != NO_MAPPING
+                || self.page_mapping_destination[source_page] != NO_MAPPING
+                || self.page_mapping_source[destination_page] != NO_MAPPING
+                || self.page_mapping_destination[destination_page] != NO_MAPPING
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: source + (offset * PAGE_SIZE) as u64,
+                });
+            }
+            let destination_frame = self.segments[destination_segment]
+                .as_ref()
+                .and_then(|segment| segment[destination_index]);
+            if destination_frame.is_some() {
+                return Err(MemoryError::MappingConflict {
+                    address: destination + (offset * PAGE_SIZE) as u64,
+                });
+            }
+        }
+
+        let first_destination_segment = destination_first / PAGES_PER_SEGMENT;
+        let last_destination_segment =
+            (destination_first + page_count - 1) / PAGES_PER_SEGMENT;
+        let mut pending_segments: Vec<(usize, Segment)> = Vec::new();
+        pending_segments
+            .try_reserve_exact(last_destination_segment - first_destination_segment + 1)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for segment_index in first_destination_segment..=last_destination_segment {
+            if self.segments[segment_index].is_none() {
+                let mut segment = Vec::new();
+                segment
+                    .try_reserve_exact(PAGES_PER_SEGMENT)
+                    .map_err(|_| MemoryError::AllocationFailed)?;
+                segment.resize_with(PAGES_PER_SEGMENT, || None);
+                pending_segments.push((segment_index, segment));
+            }
+        }
+
+        // Commit newly allocated page-table segments. No fallible work remains.
+        for (segment_index, segment) in pending_segments {
+            self.segments[segment_index] = Some(segment);
+        }
+
+        for offset in 0..page_count {
+            let source_page = source_first + offset;
+            let destination_page = destination_first + offset;
+            let source_segment = source_page / PAGES_PER_SEGMENT;
+            let source_index = source_page % PAGES_PER_SEGMENT;
+            let destination_segment = destination_page / PAGES_PER_SEGMENT;
+            let destination_index = destination_page % PAGES_PER_SEGMENT;
+            let frame = self.segments[source_segment]
+                .as_ref()
+                .and_then(|segment| segment[source_index])
+                .ok_or(MemoryError::BackingStoreInvariant)?;
+
+            let source_permissions = self.page_permissions[source_page];
+            let source_attributes = self.page_attributes[source_page];
+
+            self.segments[destination_segment]
+                .as_mut()
+                .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = Some(frame);
+            self.page_permissions[destination_page] = source_permissions;
+            self.page_attributes[destination_page] = source_attributes;
+            self.page_mapping_source[destination_page] =
+                u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?;
+            self.page_mapping_destination[source_page] =
+                u32::try_from(destination_page).map_err(|_| MemoryError::AddressOverflow)?;
+            self.page_saved_permissions[source_page] = source_permissions;
+            self.page_permissions[source_page] = 0;
+            self.page_attributes[source_page] |= 0x01;
+        }
+
+        Ok(())
+    }
+
+    /// Unmaps a full or partial destination range created by map_memory.
+    ///
+    /// Every destination page must still reference the corresponding source
+    /// page from the original mapping. Source permissions are restored and the
+    /// destination page-table entries are removed.
+    pub fn unmap_memory(
+        &mut self,
+        destination: u64,
+        source: u64,
+        length: usize,
+    ) -> Result<(), MemoryError> {
+        self.validate_page_range(destination, length)?;
+        self.validate_page_range(source, length)?;
+        let destination_end = self.checked_end(destination, length)?;
+        let source_end = self.checked_end(source, length)?;
+        if destination < source_end && source < destination_end {
+            return Err(MemoryError::OverlappingMapping {
+                destination,
+                source,
+                length,
+            });
+        }
+
+        let page_count = length / PAGE_SIZE;
+        let source_first = usize::try_from(source / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let destination_first = usize::try_from(destination / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+
+        for offset in 0..page_count {
+            let source_page = source_first + offset;
+            let destination_page = destination_first + offset;
+            if self.page_mapping_source[destination_page]
+                != u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?
+                || self.page_mapping_destination[source_page]
+                    != u32::try_from(destination_page).map_err(|_| MemoryError::AddressOverflow)?
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: destination + (offset * PAGE_SIZE) as u64,
+                });
+            }
+
+            let source_segment = source_page / PAGES_PER_SEGMENT;
+            let source_index = source_page % PAGES_PER_SEGMENT;
+            let destination_segment = destination_page / PAGES_PER_SEGMENT;
+            let destination_index = destination_page % PAGES_PER_SEGMENT;
+            let source_frame = self.segments[source_segment]
+                .as_ref()
+                .and_then(|segment| segment[source_index]);
+            let destination_frame = self.segments[destination_segment]
+                .as_ref()
+                .and_then(|segment| segment[destination_index]);
+            if source_frame.is_none() || source_frame != destination_frame {
+                return Err(MemoryError::BackingStoreInvariant);
+            }
+        }
+
+        for offset in 0..page_count {
+            let source_page = source_first + offset;
+            let destination_page = destination_first + offset;
+            let destination_segment = destination_page / PAGES_PER_SEGMENT;
+            let destination_index = destination_page % PAGES_PER_SEGMENT;
+
+            self.segments[destination_segment]
+                .as_mut()
+                .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = None;
+            self.page_permissions[destination_page] = MemoryPermissions::ALL.bits();
+            self.page_attributes[destination_page] = 0;
+            self.page_mapping_source[destination_page] = NO_MAPPING;
+
+            self.page_permissions[source_page] = self.page_saved_permissions[source_page];
+            self.page_saved_permissions[source_page] = 0;
+            self.page_attributes[source_page] &= !0x01;
+            self.page_mapping_destination[source_page] = NO_MAPPING;
+        }
+
+        Ok(())
+    }
+
     /// Applies R/W/X permissions to a page-aligned range.
     pub fn set_permissions(
         &mut self,
@@ -470,11 +744,15 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let permissions = self.page_permissions[page];
         let attributes = self.page_attributes[page];
+        let is_mapped_alias = self.page_mapping_source[page] != NO_MAPPING;
+        let is_protected_source = self.page_mapping_destination[page] != NO_MAPPING;
 
         let mut first = page;
         while first > 0
             && self.page_permissions[first - 1] == permissions
             && self.page_attributes[first - 1] == attributes
+            && (self.page_mapping_source[first - 1] != NO_MAPPING) == is_mapped_alias
+            && (self.page_mapping_destination[first - 1] != NO_MAPPING) == is_protected_source
         {
             first -= 1;
         }
@@ -483,6 +761,8 @@ impl GuestMemory {
         while end_page < self.page_permissions.len()
             && self.page_permissions[end_page] == permissions
             && self.page_attributes[end_page] == attributes
+            && (self.page_mapping_source[end_page] != NO_MAPPING) == is_mapped_alias
+            && (self.page_mapping_destination[end_page] != NO_MAPPING) == is_protected_source
         {
             end_page += 1;
         }
@@ -497,6 +777,8 @@ impl GuestMemory {
             size: end_address - base_address,
             permissions: page_permissions,
             attributes: u32::from(attributes),
+            is_mapped_alias,
+            is_protected_source,
         })
     }
 
@@ -610,6 +892,78 @@ mod tests {
             memory.fetch_u32(0),
             Err(MemoryError::PermissionDenied { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn map_memory_aliases_physical_frames_and_unmap_restores_source_permissions(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 4) as u64)?;
+        let source = PAGE_SIZE as u64;
+        let destination = (PAGE_SIZE * 3) as u64;
+        memory.write_u32(source, 0x1234_5678)?;
+        assert_eq!(memory.resident_pages(), 1);
+
+        memory.map_memory(destination, source, PAGE_SIZE)?;
+        assert_eq!(memory.resident_pages(), 1);
+        assert_eq!(memory.mapped_alias_pages(), 1);
+        assert!(matches!(
+            memory.read_u32(source),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
+        assert_eq!(memory.read_u32(destination)?, 0x1234_5678);
+        let alias_info = memory.query_region(destination)?;
+        assert!(alias_info.is_mapped_alias);
+        let source_info = memory.query_region(source)?;
+        assert!(source_info.is_protected_source);
+        assert_eq!(source_info.attributes & 1, 1);
+
+        memory.write_u32(destination, 0xCAFE_BABE)?;
+        memory.unmap_memory(destination, source, PAGE_SIZE)?;
+        assert_eq!(memory.mapped_alias_pages(), 0);
+        assert_eq!(memory.read_u32(source)?, 0xCAFE_BABE);
+        assert_eq!(memory.read_u32(destination)?, 0);
+        assert_eq!(memory.resident_pages(), 1);
+        assert!(!memory.query_region(source)?.is_protected_source);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_unmap_preserves_other_alias_pages() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 6) as u64)?;
+        let source = PAGE_SIZE as u64;
+        let destination = (PAGE_SIZE * 4) as u64;
+        memory.write_u32(source, 0x1111_1111)?;
+        memory.write_u32(source + PAGE_SIZE as u64, 0x2222_2222)?;
+        memory.map_memory(destination, source, PAGE_SIZE * 2)?;
+
+        memory.unmap_memory(
+            destination + PAGE_SIZE as u64,
+            source + PAGE_SIZE as u64,
+            PAGE_SIZE,
+        )?;
+        assert_eq!(memory.mapped_alias_pages(), 1);
+        assert_eq!(memory.read_u32(destination)?, 0x1111_1111);
+        assert_eq!(memory.read_u32(source)?, 0x1111_1111);
+        assert_eq!(memory.read_u32(source + PAGE_SIZE as u64)?, 0x2222_2222);
+        assert_eq!(memory.read_u32(destination + PAGE_SIZE as u64)?, 0);
+        assert!(!memory.query_region(source + PAGE_SIZE as u64)?.is_protected_source);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_map_memory_does_not_protect_any_source_page(
+    ) -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 4) as u64)?;
+        let source = PAGE_SIZE as u64;
+        let destination = (PAGE_SIZE * 3) as u64;
+        memory.write_u32(source, 0xAABB_CCDD)?;
+
+        let result = memory.map_memory(destination, source, PAGE_SIZE * 2);
+        assert!(matches!(result, Err(MemoryError::UnbackedPage { .. })));
+        assert_eq!(memory.read_u32(source)?, 0xAABB_CCDD);
+        assert_eq!(memory.mapped_alias_pages(), 0);
+        assert_eq!(memory.resident_pages(), 1);
         Ok(())
     }
 
