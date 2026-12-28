@@ -3602,10 +3602,66 @@ impl Kernel {
         Ok(())
     }
 
+    fn complete_pending_ipc(
+        &mut self,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<(), KernelError> {
+        let Some(handle) = self.current_thread else {
+            return Ok(());
+        };
+        let (incoming, response, tls, wait, pending_result) = {
+            let thread = self
+                .threads
+                .get_mut(&handle)
+                .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+            (
+                thread.pending_ipc_incoming.take(),
+                thread.pending_ipc_response.take(),
+                thread.thread_local_region,
+                thread.pending_ipc_wait.take(),
+                thread.pending_svc_result.take(),
+            )
+        };
+        if let Some((_request_id, message, index)) = incoming {
+            let wait = wait.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
+            if !message.is_empty() {
+                memory.write(wait.tls_address, &message)?;
+            }
+            memory.write_u32(wait.index_address, index as u32)?;
+            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+        } else if let Some((_request_id, response)) = response {
+            let tls = tls.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
+            memory.write(tls, &response)?;
+            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+        }
+        if let Some((result, index)) = pending_result {
+            cpu.set_register(0, u64::from(result))?;
+            if result == RESULT_SUCCESS {
+                cpu.set_register(1, index)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Executes one guest instruction and dispatches it when it is an SVC trap.
     ///
-    /// This is the direct CPU-to-kernel execution path. Ordinary instructions
-    /// return Returned; a decoded SVC is passed to dispatch_svc.
+    /// Pending HIPC requests and replies are copied into the resumed thread's
+    /// ThreadLocalRegion before the guest instruction is executed.
+    pub fn step_guest(
+        &mut self,
+        cpu: &mut Aarch64Cpu,
+        memory: &mut GuestMemory,
+    ) -> Result<SvcAction, KernelError> {
+        self.complete_pending_ipc(cpu, memory)?;
+        match cpu.step(memory)? {
+            StepOutcome::Executed => Ok(SvcAction::Returned),
+            StepOutcome::SupervisorCall { immediate, .. } => {
+                self.dispatch_svc_with_memory(immediate, cpu, memory)
+            }
+        }
+    }
+
     /// Creates an event object and returns its guest-visible handle.
     pub fn create_event(&mut self, mode: EventResetMode) -> Result<EventHandle, KernelError> {
         let owner_process_id = self.current_process_id;
