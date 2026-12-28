@@ -1926,6 +1926,14 @@ impl Kernel {
         }
         let pool = process.memory_pool;
         self.memory_pools.reserve(pool, bytes)?;
+        if let Err(error) = self.adjust_process_resource_limit(
+            id,
+            LimitableResource::PhysicalMemoryMax,
+            i64::try_from(bytes).map_err(|_| KernelError::AllocationFailed)?,
+        ) {
+            self.memory_pools.release(pool, bytes)?;
+            return Err(error);
+        }
         self.processes[index].set_resource_usage(class, requested_class);
         Ok(())
     }
@@ -1949,6 +1957,11 @@ impl Kernel {
             .ok_or(KernelError::AllocationFailed)?;
         let pool = process.memory_pool;
         self.memory_pools.release(pool, bytes)?;
+        self.adjust_process_resource_limit(
+            id,
+            LimitableResource::PhysicalMemoryMax,
+            -i64::try_from(bytes).map_err(|_| KernelError::AllocationFailed)?,
+        )?;
         self.processes[index].set_resource_usage(class, remaining);
         Ok(())
     }
@@ -1984,6 +1997,14 @@ impl Kernel {
             });
         }
         self.memory_pools.reserve(MemoryPoolKind::System, bytes)?;
+        if let Err(error) = self.adjust_process_resource_limit(
+            id,
+            LimitableResource::PhysicalMemoryMax,
+            i64::try_from(bytes).map_err(|_| KernelError::AllocationFailed)?,
+        ) {
+            self.memory_pools.release(MemoryPoolKind::System, bytes)?;
+            return Err(error);
+        }
         self.processes[index].system_resource_bytes = requested;
         Ok(())
     }
@@ -2004,6 +2025,11 @@ impl Kernel {
             .checked_sub(bytes)
             .ok_or(KernelError::AllocationFailed)?;
         self.memory_pools.release(MemoryPoolKind::System, bytes)?;
+        self.adjust_process_resource_limit(
+            id,
+            LimitableResource::PhysicalMemoryMax,
+            -i64::try_from(bytes).map_err(|_| KernelError::AllocationFailed)?,
+        )?;
         self.processes[index].system_resource_bytes = remaining;
         Ok(())
     }
@@ -4239,6 +4265,14 @@ impl Kernel {
         let object_id = object.object_id();
         let handle = MemoryHandle(self.allocate_handle()?);
         self.memory_pools.reserve(pool, size_u64)?;
+        if let Err(error) = self.adjust_process_resource_limit(
+            process_id,
+            LimitableResource::PhysicalMemoryMax,
+            i64::try_from(size_u64).map_err(|_| KernelError::AllocationFailed)?,
+        ) {
+            self.memory_pools.release(pool, size_u64)?;
+            return Err(error);
+        }
         self.processes[process_index]
             .handles
             .push(ProcessMemoryHandle {
@@ -4329,6 +4363,14 @@ impl Kernel {
             .ok_or(KernelError::AllocationFailed)?;
         let pool = process.memory_pool;
         self.memory_pools.reserve(pool, size)?;
+        if let Err(error) = self.adjust_process_resource_limit(
+            process_id,
+            LimitableResource::PhysicalMemoryMax,
+            i64::try_from(size).map_err(|_| KernelError::AllocationFailed)?,
+        ) {
+            self.memory_pools.release(pool, size)?;
+            return Err(error);
+        }
         self.processes[index].mapped_memory_bytes = mapped;
         Ok(())
     }
@@ -4352,6 +4394,11 @@ impl Kernel {
             .ok_or(KernelError::AllocationFailed)?;
         let pool = process.memory_pool;
         self.memory_pools.release(pool, size)?;
+        self.adjust_process_resource_limit(
+            process_id,
+            LimitableResource::PhysicalMemoryMax,
+            -i64::try_from(size).map_err(|_| KernelError::AllocationFailed)?,
+        )?;
         self.processes[index].mapped_memory_bytes = remaining;
         Ok(())
     }
@@ -4418,6 +4465,11 @@ impl Kernel {
                         .ok_or(KernelError::AllocationFailed)?;
                     let owner_pool = owner_process.memory_pool;
                     self.memory_pools.release(owner_pool, size)?;
+                    self.adjust_process_resource_limit(
+                        owner,
+                        LimitableResource::PhysicalMemoryMax,
+                        -i64::try_from(size).map_err(|_| KernelError::AllocationFailed)?,
+                    )?;
                     self.processes[owner_index].owned_memory_bytes = owned_remaining;
                     self.shared_memories.remove(object_index);
                 } else {
