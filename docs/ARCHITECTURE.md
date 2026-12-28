@@ -31,6 +31,8 @@
 - A write validates its full range and allocates all missing data pages before modifying guest bytes.
 - Physical page data is stored separately from guest page-table entries; each virtual page maps to a physical-frame index.
 - Per-page R/W/X permission bits are enforced on reads, writes, and instruction fetch. Attributes model Uncached (0x08), PermissionLocked (0x10), and the MapMemory borrowed-source marker (0x01).
+- Shared-memory objects retain shared page references across guest address spaces. Object data is sparse: mapped pages read as zero until the first write commits their 4 KiB contents. Mapping permissions are checked against the object's remote permission mask.
+- TransferMemory captures retained references to an existing fully backed guest range and validates requested rights against source-page permissions. The source mapping remains present in this stage of the model.
 - MapMemory creates destination entries that reference the same physical frames as the source. It protects source pages with no access permissions and marks them borrowed. UnmapMemory validates the exact source/destination pair, removes destination entries, restores source permissions, and supports partial unmapping.
 - `query_region` coalesces contiguous page metadata when permissions, attributes, and mapping role match; it is not a full Horizon memory-block map.
 
@@ -50,6 +52,7 @@
 - Memory/process: 0x01 SetHeapSize, 0x02 SetMemoryPermission, 0x03 SetMemoryAttribute, 0x04 MapMemory, 0x05 UnmapMemory, 0x06 QueryMemory, 0x07 ExitProcess.
 - Thread: 0x08 CreateThread, 0x09 StartThread, 0x0A ExitThread, 0x0B SleepThread, 0x0C GetThreadPriority, 0x0D SetThreadPriority, 0x0E GetThreadCoreMask, 0x0F SetThreadCoreMask, 0x10 GetCurrentProcessorNumber.
 - Event/synchronization: 0x11 SignalEvent, 0x12 ClearEvent, 0x17 ResetSignal, 0x18 WaitSynchronization, 0x19 CancelSynchronization, 0x1A ArbitrateLock, 0x1B ArbitrateUnlock, 0x1C WaitProcessWideKeyAtomic, 0x1D SignalProcessWideKey.
+- Memory objects: 0x13 MapSharedMemory, 0x14 UnmapSharedMemory, 0x15 CreateTransferMemory, 0x50 CreateSharedMemory.
 
 ### Thread and synchronization model
 - Thread states include Created, Runnable, Running, Waiting, and Terminated.
@@ -68,7 +71,8 @@
 - **SetHeapSize:** currently tracks a bounded synthetic heap at a fixed base. It does not reproduce Horizon's ASLR-selected heap region, physical-page allocation, process resource-limit accounting, or memory-block state transitions.
 - **SetMemoryPermission/SetMemoryAttribute:** the current model validates a restricted subset of permission/attribute values. Horizon memory-block flags such as CanReprotect, Locked, and Uncached interaction are not fully represented.
 - **QueryMemory:** writes a 0x28-byte MemoryInfo-compatible layout, but PageInfo is currently returned as zero and IPC/device reference counts are not modeled. The complete Horizon memory-region map and exact region splitting/coalescing rules remain unfinished.
-- **Shared/transfer memory:** MapSharedMemory/UnmapSharedMemory (0x13/0x14), CreateTransferMemory (0x15), shared-memory object handles, cross-process memory mapping, and transfer-memory ownership/rights are not implemented.
+- **Shared/transfer memory:** CreateSharedMemory and its handle table, MapSharedMemory/UnmapSharedMemory, remote-rights validation, and coherent backing across separate `GuestMemory` instances are implemented. CreateTransferMemory retains existing physical frames and validates rights without unmapping the source range. MapTransferMemory/UnmapTransferMemory (0x51/0x52), transfer-memory ownership/state transitions, process-specific handle tables, and cross-process handle delivery remain unimplemented.
+- **Shared-memory accounting:** object page-reference arrays are allocated up front but page contents are committed lazily. Process resource limits, a shared-page quota, and complete Horizon allocation-state accounting are not implemented yet.
 - **Synchronization SVCs:** the 0x1A-0x1D subset is implemented as a deterministic single-core model. Full tag validation, contention/race behavior under multi-core scheduling, cancellation of arbitration/CV waits, exact timeout edge cases, and process-wide-key reference counting are not yet modeled.
 - **Kernel ABI:** the full Horizon Result-code mapping, handle ownership/rights table, wait-all semantics, complete thread context switching, and multi-core preemption remain unfinished.
 - **Horizon HLE services:** HIPC/CMIF and services such as sm, fssrv, nvdrv, nvnflinger, hid, audren, and hwopus are architecture targets, not implemented services yet.
