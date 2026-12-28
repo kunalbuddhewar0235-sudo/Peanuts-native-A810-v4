@@ -8079,3 +8079,201 @@ mod session_resource_limit_tests {
         Ok(())
     }
 }
+
+
+#[cfg(test)]
+mod hipc_transport_tests {
+    use super::{
+        Aarch64Cpu, Kernel, ProcessId, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT,
+        SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE, SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
+        RESULT_SUCCESS, RESULT_TIMEOUT,
+    };
+    use std::error::Error;
+    use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, PAGE_SIZE};
+
+    fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
+        ProcessId::new(raw)
+            .ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
+    }
+
+    fn cmif_message(signature: &[u8; 4], method_id: u32) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        message[16..20].copy_from_slice(signature);
+        message[20..22].copy_from_slice(&1_u16.to_le_bytes());
+        message[24..28].copy_from_slice(&method_id.to_le_bytes());
+        message[28..32].copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
+        message
+    }
+
+    fn thread_info(entry_pc: u64, priority: u8) -> ThreadCreateInfo {
+        ThreadCreateInfo {
+            entry_pc,
+            argument: 0,
+            stack_top: 0x8000,
+            priority,
+            processor_id: -2,
+        }
+    }
+
+    #[test]
+    fn named_port_svc_uses_pointer_outputs_and_accepts_remote_client()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+
+        let mut server_memory = GuestMemory::try_new(0x10000)?;
+        server_memory.reserve_memory_state(0x1000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        server_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        server_memory.write(0x2000, b"test:ipc\0")?;
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(0, 0x1000)?;
+        cpu.set_register(1, 0x1004)?;
+        cpu.set_register(2, 2)?;
+        cpu.set_register(3, 0)?;
+        cpu.set_register(4, 0x2000)?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_PORT, &mut cpu, &mut server_memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let server_port = server_memory.read_u32(0x1000)?;
+        let client_port = server_memory.read_u32(0x1004)?;
+        assert_ne!(server_port, 0);
+        assert_ne!(client_port, 0);
+
+        let mut client_memory = GuestMemory::try_new(0x10000)?;
+        client_memory.reserve_memory_state(0x1000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        client_memory.write(0x2000, b"test:ipc\0")?;
+        kernel.set_current_process(client_process)?;
+        cpu.set_register(0, 0x1000)?;
+        cpu.set_register(1, 0x2000)?;
+        kernel.dispatch_svc_with_memory(SVC_CONNECT_TO_NAMED_PORT, &mut cpu, &mut client_memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let client_session = client_memory.read_u32(0x1000)?;
+        assert_ne!(client_session, 0);
+
+        kernel.set_current_process(server_process)?;
+        cpu.set_register(0, 0x1000)?;
+        cpu.set_register(1, u64::from(server_port))?;
+        kernel.dispatch_svc_with_memory(SVC_ACCEPT_SESSION, &mut cpu, &mut server_memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let server_session = server_memory.read_u32(0x1000)?;
+        assert_ne!(server_session, 0);
+        assert_ne!(server_session, client_session);
+
+        kernel.set_current_process(client_process)?;
+        cpu.set_register(0, u64::from(client_session))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        kernel.set_current_process(server_process)?;
+        cpu.set_register(0, u64::from(server_session))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        cpu.set_register(0, u64::from(server_port))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        cpu.set_register(0, u64::from(client_port))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        kernel.destroy_process(client_process)?;
+        Ok(())
+    }
+
+    #[test]
+    fn synchronous_cmif_request_reaches_server_and_sfco_reply_resumes_client()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+
+        let server_port = kernel.manage_named_port("test:roundtrip", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:roundtrip")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut server_memory = GuestMemory::try_new(0x10000)?;
+        server_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        server_memory.reserve_memory_state(0x3000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        let mut client_memory = GuestMemory::try_new(0x10000)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(server_process)?;
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+
+        // Server blocks in ReplyAndReceive with no queued command yet.
+        assert_eq!(
+            kernel.reply_and_receive(
+                &[server_session],
+                0,
+                -1,
+                0x3000,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, None);
+
+        // The client becomes runnable after the server blocks.
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let request = cmif_message(b"SFCI", 0x2A);
+        client_memory.write(0x2000, &request)?;
+        assert_eq!(
+            kernel.send_sync_request(client_session, &mut client_cpu, &mut client_memory)?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        // The blocked server resumes with the full HIPC request in its TLS buffer.
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(server_memory.read_u32(0x3000)?, 0);
+        let mut received = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut received)?;
+        assert_eq!(&received[16..20], b"SFCI");
+        assert_eq!(u32::from_le_bytes(received[24..28].try_into()?), 0x2A);
+
+        // A minimal SFCO response is written by the server service handler.
+        let response = cmif_message(b"SFCO", 0);
+        server_memory.write(0x2000, &response)?;
+        assert_eq!(
+            kernel.reply_and_receive(
+                &[server_session],
+                server_session,
+                0,
+                0x3000,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_TIMEOUT)));
+
+        // The client is woken and receives the SFCO message in its own TLS buffer.
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let mut returned = vec![0_u8; 0x100];
+        client_memory.read(0x2000, &mut returned)?;
+        assert_eq!(&returned[16..20], b"SFCO");
+        assert_eq!(u32::from_le_bytes(returned[24..28].try_into()?), 0);
+
+        Ok(())
+    }
+}
