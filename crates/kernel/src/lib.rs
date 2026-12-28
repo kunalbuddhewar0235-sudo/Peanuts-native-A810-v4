@@ -926,7 +926,6 @@ mod tests {
         Ok(())
     }
 
-
     #[test]
     fn guest_svc_instruction_reaches_kernel_dispatcher() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x1000)?;
@@ -934,7 +933,10 @@ mod tests {
         let mut kernel = Kernel::new(2);
         let mut cpu = Aarch64Cpu::new(0);
 
-        assert_eq!(kernel.step_guest(&mut cpu, &mut memory)?, super::SvcAction::Returned);
+        assert_eq!(
+            kernel.step_guest(&mut cpu, &mut memory)?,
+            super::SvcAction::Returned
+        );
         assert_eq!(cpu.register(0), Some(2));
         assert_eq!(cpu.pc(), 4);
         Ok(())
