@@ -3175,6 +3175,30 @@ impl Kernel {
         });
         self.ports[port_index].sessions.push(id);
         self.ports[port_index].pending_sessions.push_back(id);
+        let server_port_handle = self.ports[port_index].server_handle;
+        let waiting_server = self
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.process_id == server_process_id
+                    && thread.state == ThreadState::Waiting(WaitReason::Ipc)
+                    && thread.pending_ipc_wait.as_ref()
+                        .is_some_and(|wait| wait.handles.contains(&server_port_handle))
+            })
+            .min_by_key(|thread| (thread.priority, thread.ready_order))
+            .map(KernelThread::handle);
+        if let Some(server_thread) = waiting_server {
+            let wait_index = self
+                .threads
+                .get(&server_thread)
+                .and_then(|thread| thread.pending_ipc_wait.as_ref())
+                .and_then(|wait| wait.handles.iter().position(|handle| *handle == server_port_handle))
+                .ok_or(KernelError::AllocationFailed)?;
+            if let Some(thread) = self.threads.get_mut(&server_thread) {
+                thread.pending_ipc_incoming = Some((0, Vec::new(), wait_index as u64));
+            }
+            self.wake_thread(server_thread)?;
+        }
         self.next_session_id = next_id;
         Ok(client_handle)
     }
