@@ -1229,8 +1229,12 @@ impl Kernel {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                self.handoff_mutex(address, memory)?;
-                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                let result = match self.handoff_mutex(address, memory) {
+                    Ok(()) => RESULT_SUCCESS,
+                    Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                    Err(error) => return Err(error),
+                };
+                cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             SVC_WAIT_PROCESS_WIDE_KEY_ATOMIC => {
@@ -1245,8 +1249,12 @@ impl Kernel {
                 let Some(memory) = memory else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                self.signal_process_wide_key(key_address, count, memory)?;
-                cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                let result = match self.signal_process_wide_key(key_address, count, memory) {
+                    Ok(_) => RESULT_SUCCESS,
+                    Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                    Err(error) => return Err(error),
+                };
+                cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             SVC_GET_CURRENT_PROCESSOR_NUMBER => {
@@ -2133,6 +2141,29 @@ mod tests {
         kernel.step_guest(&mut waiter_cpu, &mut memory)?;
         assert_eq!(waiter_cpu.register(0), Some(0));
         assert_eq!(kernel.thread(waiter)?.state(), ThreadState::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn arbitrate_lock_translates_invalid_guest_address_to_result_code(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{SVC_ARBITRATE_LOCK, RESULT_INVALID_ADDRESS};
+
+        let mut kernel = Kernel::new(0);
+        let thread = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(thread)?;
+        kernel.schedule_next()?;
+        let mut memory = GuestMemory::try_new(0x100)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(0, 0x1234)?;
+        cpu.set_register(1, 0x200)?;
+        cpu.set_register(2, 0x5678)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(SVC_ARBITRATE_LOCK, &mut cpu, &mut memory)?,
+            SvcAction::Returned
+        );
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_ADDRESS)));
+        assert_eq!(kernel.current_thread(), Some(thread));
         Ok(())
     }
 
