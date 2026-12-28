@@ -53,6 +53,10 @@ pub const MEMORY_STATE_TRANSFER_ISOLATED: u32 = 0x015C_3C0D;
 pub const MEMORY_STATE_SHARED_TRANSFERRED: u32 = 0x005C_38_0E;
 /// State flag permitting SetMemoryPermission.
 pub const MEMORY_STATE_FLAG_CAN_REPROTECT: u32 = 1 << 8;
+/// State flag permitting MapMemory to alias source pages.
+pub const MEMORY_STATE_FLAG_CAN_ALIAS: u32 = 1 << 15;
+/// State flag permitting CreateTransferMemory to borrow source pages.
+pub const MEMORY_STATE_FLAG_CAN_TRANSFER: u32 = 1 << 17;
 /// State flag permitting SetMemoryAttribute.
 pub const MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
 /// State flag permitting MapMemory source use.
@@ -1133,6 +1137,13 @@ impl GuestMemory {
             if frame >= self.physical_pages.len() {
                 return Err(MemoryError::BackingStoreInvariant);
             }
+            if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_CAN_ALIAS == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: source + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_ALIAS,
+                    actual: self.page_memory_state[source_page],
+                });
+            }
             if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_MAP_ALLOWED == 0 {
                 return Err(MemoryError::InvalidMemoryState {
                     address: source + (offset * PAGE_SIZE) as u64,
@@ -1751,6 +1762,13 @@ impl GuestMemory {
                 return Err(MemoryError::InvalidMemoryState {
                     address: address + (offset * PAGE_SIZE) as u64,
                     expected: MEMORY_STATE_FLAG_TRANSFER_ALLOWED,
+                    actual: self.page_memory_state[page],
+                });
+            }
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_TRANSFER == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_TRANSFER,
                     actual: self.page_memory_state[page],
                 });
             }
