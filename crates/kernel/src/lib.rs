@@ -770,7 +770,7 @@ impl Kernel {
     }
 
     fn set_heap_size(&mut self, memory: &GuestMemory, requested: u64) -> u32 {
-        if requested > MAX_HEAP_SIZE || requested % HEAP_ALIGNMENT != 0 {
+        if requested > MAX_HEAP_SIZE || !requested.is_multiple_of(HEAP_ALIGNMENT) {
             return RESULT_INVALID_SIZE;
         }
         let end = match self.heap_base.checked_add(requested) {
@@ -845,16 +845,15 @@ impl Kernel {
         cpu: &mut Aarch64Cpu,
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
-        if let Some(handle) = self.current_thread {
-            if let Some((result, index)) = self
+        if let Some(handle) = self.current_thread
+            && let Some((result, index)) = self
                 .threads
                 .get_mut(&handle)
                 .and_then(|thread| thread.pending_svc_result.take())
-            {
-                cpu.set_register(0, u64::from(result))?;
-                if result == RESULT_SUCCESS {
-                    cpu.set_register(1, index)?;
-                }
+        {
+            cpu.set_register(0, u64::from(result))?;
+            if result == RESULT_SUCCESS {
+                cpu.set_register(1, index)?;
             }
         }
 
@@ -1062,7 +1061,7 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_WAIT_SYNCHRONIZATION => {
-                let Some(memory) = memory.as_deref_mut() else {
+                let Some(memory) = memory.take() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
                 self.dispatch_wait_synchronization(cpu, memory)
@@ -1113,8 +1112,8 @@ impl Kernel {
                 cpu.set_register(0, u64::from(Self::memory_result_code(&error)))?;
                 return Ok(SvcAction::Returned);
             }
-            for chunk in bytes.chunks_exact(4) {
-                handles.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for chunk in bytes.as_chunks::<4>().0 {
+                handles.push(u32::from_le_bytes(*chunk));
             }
         }
 
@@ -1222,10 +1221,10 @@ impl Kernel {
 
         // The event that directly woke an auto-reset waiter has already
         // consumed its signal in KernelEvent::signal().
-        if ready_handle != signaled_handle {
-            if let Some(event) = self.events.get_mut(&EventHandle(ready_handle)) {
-                let _ = event.wait(waiter)?;
-            }
+        if ready_handle != signaled_handle
+            && let Some(event) = self.events.get_mut(&EventHandle(ready_handle))
+        {
+            let _ = event.wait(waiter)?;
         }
 
         if let Some(thread) = self.threads.get_mut(&waiter) {
@@ -1248,7 +1247,7 @@ impl Kernel {
                 thread
                     .pending_wait
                     .as_ref()
-                    .is_some_and(|pending| pending.handles.iter().any(|handle| *handle == raw))
+                    .is_some_and(|pending| pending.handles.contains(&raw))
             })
             .map(KernelThread::handle)
             .collect();
