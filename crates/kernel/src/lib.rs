@@ -2840,6 +2840,18 @@ impl Kernel {
         Ok((server_handle, client_handle))
     }
 
+    /// Returns the light-session flag and name for a session endpoint in the current process.
+    pub fn session_info(&self, raw_handle: u32) -> Option<(bool, u64)> {
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.owner_process_id == self.current_process_id
+                    && ((session.server_handle == raw_handle && session.server_open)
+                        || (session.client_handle == raw_handle && session.client_open))
+            })
+            .map(|session| (session.is_light, session.name))
+    }
+
     fn close_session_handle(&mut self, raw_handle: u32) -> Result<(), KernelError> {
         let index = self
             .sessions
@@ -7005,6 +7017,136 @@ mod resource_limit_lifecycle_tests {
         cpu.set_register(0, u64::from(handle.raw()))?;
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert!(kernel.resource_limits.is_empty());
+        Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod session_resource_limit_tests {
+    use super::{
+        Aarch64Cpu, Kernel, LimitableResource, ProcessId, ResourceLimitHandle,
+        SVC_CLOSE_HANDLE, SVC_CREATE_RESOURCE_LIMIT, SVC_CREATE_SESSION,
+        SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE, SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+        SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE, RESULT_INVALID_STATE, RESULT_SUCCESS,
+    };
+    use std::error::Error;
+
+    fn process_id(raw: u64) -> Result<ProcessId, Box<dyn Error>> {
+        ProcessId::new(raw)
+            .ok_or_else(|| std::io::Error::other("process ID zero is reserved").into())
+    }
+
+    fn set_limit(
+        kernel: &mut Kernel,
+        cpu: &mut Aarch64Cpu,
+        handle: ResourceLimitHandle,
+        limit: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        cpu.set_register(0, u64::from(handle.raw()))?;
+        cpu.set_register(1, LimitableResource::SessionCountMax as u64)?;
+        cpu.set_register(2, limit as u64)?;
+        kernel.dispatch_svc(SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE, cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(())
+    }
+
+    fn query_session_count(
+        kernel: &mut Kernel,
+        cpu: &mut Aarch64Cpu,
+        svc: u16,
+        handle: ResourceLimitHandle,
+    ) -> Result<i64, Box<dyn Error>> {
+        cpu.set_register(1, u64::from(handle.raw()))?;
+        cpu.set_register(2, LimitableResource::SessionCountMax as u64)?;
+        kernel.dispatch_svc(svc, cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        Ok(cpu.register(1).unwrap_or_default() as i64)
+    }
+
+    #[test]
+    fn create_session_svc_enforces_limit_and_releases_after_both_handles_close()
+    -> Result<(), Box<dyn Error>> {
+        let owner = process_id(1)?;
+        let client_process = process_id(4)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x4000)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        kernel.dispatch_svc(SVC_CREATE_RESOURCE_LIMIT, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let resource_limit = ResourceLimitHandle(cpu.register(1).unwrap_or_default() as u32);
+        set_limit(&mut kernel, &mut cpu, resource_limit, 1)?;
+        kernel.attach_process_resource_limit(client_process, resource_limit)?;
+        kernel.set_current_process(client_process)?;
+
+        cpu.set_register(2, 0)?;
+        cpu.set_register(3, 0x1234_5678)?;
+        kernel.dispatch_svc(SVC_CREATE_SESSION, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let server = cpu.register(1).unwrap_or_default() as u32;
+        let client = cpu.register(2).unwrap_or_default() as u32;
+        assert_ne!(server, 0);
+        assert_ne!(client, 0);
+        assert_ne!(server, client);
+        assert_eq!(kernel.session_info(server), Some((false, 0x1234_5678)));
+        assert_eq!(kernel.session_info(client), Some((false, 0x1234_5678)));
+
+        // A second session exceeds the process's one-session limit.
+        cpu.set_register(2, 1)?;
+        cpu.set_register(3, 0x8765_4321)?;
+        kernel.dispatch_svc(SVC_CREATE_SESSION, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+
+        // Closing only one side leaves the session object and its charge alive.
+        cpu.set_register(0, u64::from(server))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(kernel.session_info(server), None);
+        assert_eq!(kernel.session_info(client), Some((false, 0x1234_5678)));
+
+        kernel.set_current_process(owner)?;
+        assert_eq!(
+            query_session_count(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                resource_limit,
+            )?,
+            1
+        );
+        assert_eq!(
+            query_session_count(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_PEAK_VALUE,
+                resource_limit,
+            )?,
+            1
+        );
+
+        kernel.set_current_process(client_process)?;
+        cpu.set_register(0, u64::from(client))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        assert_eq!(kernel.session_info(client), None);
+
+        kernel.set_current_process(owner)?;
+        assert_eq!(
+            query_session_count(
+                &mut kernel,
+                &mut cpu,
+                SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE,
+                resource_limit,
+            )?,
+            0
+        );
+        cpu.set_register(0, u64::from(resource_limit.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        kernel.destroy_process(client_process)?;
+        assert!(kernel.sessions.is_empty());
         assert!(kernel.resource_limits.is_empty());
         Ok(())
     }
