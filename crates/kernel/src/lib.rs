@@ -721,6 +721,8 @@ impl Kernel {
         if !process.handles.is_empty()
             || !process.mappings.is_empty()
             || process.heap_size != 0
+            || process.owned_memory_bytes != 0
+            || process.mapped_memory_bytes != 0
             || has_live_thread
         {
             return Err(KernelError::ProcessBusy { id: id.raw() });
@@ -1380,21 +1382,15 @@ impl Kernel {
         else {
             return RESULT_INVALID_MEMORY_STATE;
         };
-        let heap_base = memory
-            .layout()
-            .heap_region
-            .map(|range| range.base_address)
-            .unwrap_or(DEFAULT_HEAP_BASE);
+        let Some(heap_region) = memory.layout().heap_region else {
+            return RESULT_INVALID_MEMORY_STATE;
+        };
+        let heap_base = heap_region.base_address;
         let old_size = self.processes[process_index].heap_size;
         let Some(end) = heap_base.checked_add(requested) else {
             return RESULT_INVALID_SIZE;
         };
-        if end > memory.guest_size()
-            || memory
-                .layout()
-                .heap_region
-                .is_some_and(|range| !range.contains(heap_base, requested))
-        {
+        if end > memory.guest_size() || !heap_region.contains(heap_base, requested) {
             return RESULT_INVALID_MEMORY_STATE;
         }
         let process = &self.processes[process_index];
@@ -1634,13 +1630,14 @@ impl Kernel {
                             .filter(|_| raw_permissions <= 7)
                     {
                         let is_remote = shared.owner != pid;
-                        let record_reserve = self.reserve_process_mapping_record(pid);
-                        let quota_reserve = if is_remote {
-                            self.reserve_process_mapping(pid, size as u64)
-                        } else {
-                            Ok(())
-                        };
-                        match record_reserve.and(quota_reserve) {
+                        let reservation = self.reserve_process_mapping_record(pid).and_then(|()| {
+                            if is_remote {
+                                self.reserve_process_mapping(pid, size as u64)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        match reservation {
                             Err(_) => RESULT_INVALID_MEMORY_STATE,
                             Ok(()) => {
                                 let mapped = if is_remote {
