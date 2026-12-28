@@ -226,6 +226,11 @@ impl fmt::Display for MemoryError {
 
 impl std::error::Error for MemoryError {}
 
+struct SharedMapping {
+    shared: SharedMemory,
+    address: u64,
+}
+
 /// Lazily backed guest address space, limited to 4 GiB.
 ///
 /// The top-level directory and second-level page segments are allocated
@@ -245,13 +250,13 @@ pub struct GuestMemory {
     page_shared_memory: Vec<u64>,
     page_transfer_memory: Vec<u64>,
     page_saved_transfer_permissions: Vec<u8>,
-    shared_mappings: Vec<SharedMemory>,
+    shared_mappings: Vec<SharedMapping>,
 }
 
 impl Drop for GuestMemory {
     fn drop(&mut self) {
-        for shared in &self.shared_mappings {
-            let _ = shared
+        for mapping in &self.shared_mappings {
+            let _ = mapping.shared
                 .active_mappings
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1));
         }
@@ -998,7 +1003,10 @@ impl GuestMemory {
         for (index, segment) in pending_segments {
             self.segments[index] = Some(segment);
         }
-        self.shared_mappings.push(shared.clone());
+        self.shared_mappings.push(SharedMapping {
+            shared: shared.clone(),
+            address,
+        });
         for offset in 0..page_count {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
@@ -1053,7 +1061,7 @@ impl GuestMemory {
 
         let mapping_index = self.shared_mappings
             .iter()
-            .position(|mapping| mapping.id == shared.id)
+            .position(|mapping| mapping.shared.id == shared.id && mapping.address == address)
             .ok_or(MemoryError::BackingStoreInvariant)?;
         self.free_physical_pages
             .try_reserve(page_count)
@@ -1068,13 +1076,14 @@ impl GuestMemory {
         self.shared_mappings.remove(mapping_index);
         for offset in 0..page_count {
             let page = first_page + offset;
+            let frame = frames[offset];
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
             self.segments[segment_index]
                 .as_mut()
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = None;
-            self.physical_pages[frames[offset]] = empty_backing_page();
-            self.free_physical_pages.push(frames[offset]);
+            self.physical_pages[frame] = empty_backing_page();
+            self.free_physical_pages.push(frame);
             self.page_permissions[page] = MemoryPermissions::ALL.bits();
             self.page_attributes[page] = 0;
             self.page_shared_memory[page] = 0;
