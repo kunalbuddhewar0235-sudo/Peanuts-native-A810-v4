@@ -2884,4 +2884,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn transfer_memory_svc_rejects_nonmatching_map_size_and_permissions() -> Result<(), Box<dyn Error>> {
+        use super::{
+            MemoryHandle, SVC_CLOSE_HANDLE, SVC_CREATE_TRANSFER_MEMORY,
+            SVC_MAP_TRANSFER_MEMORY,
+        };
+        use switch1_memory::MemoryPermissions;
+
+        let mut kernel = Kernel::new(0);
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let source = 0x2000;
+        memory.write_u32(source, 0xAABB_CCDD)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, source)?;
+        cpu.set_register(2, 0x1000)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_with_memory(SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        let raw_handle = cpu.register(1).unwrap_or_default() as u32;
+        let handle = MemoryHandle(raw_handle);
+        assert!(kernel.transfer_memory(handle).is_some());
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        cpu.set_register(1, 0x6000)?;
+        cpu.set_register(2, 0x2000)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_with_memory(SVC_MAP_TRANSFER_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(super::RESULT_INVALID_SIZE)));
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        cpu.set_register(1, 0x6000)?;
+        cpu.set_register(2, 0x1000)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::ALL.bits()))?;
+        kernel.dispatch_svc_with_memory(SVC_MAP_TRANSFER_MEMORY, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0xD801));
+        assert_eq!(kernel.transfer_memory(handle).map(|object| object.mapping_count()), Some(0));
+
+        cpu.set_register(0, u64::from(raw_handle))?;
+        kernel.dispatch_svc_with_memory(SVC_CLOSE_HANDLE, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert!(!memory.query_region(source)?.is_transfer_memory);
+        Ok(())
+    }
+
 }
