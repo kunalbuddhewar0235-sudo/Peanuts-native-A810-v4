@@ -664,11 +664,6 @@ impl GuestMemory {
         self.layout
     }
 
-    /// Returns the exact byte size of this guest address space.
-    pub const fn guest_size(&self) -> u64 {
-        self.guest_size
-    }
-
     fn release_backing_pages(
         &mut self,
         first_page: usize,
