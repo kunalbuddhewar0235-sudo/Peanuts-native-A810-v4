@@ -49,6 +49,8 @@ pub const SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE: u16 = 0x30;
 pub const SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE: u16 = 0x31;
 /// Horizon SVC: read a ResourceLimit object's peak value (0x37).
 pub const SVC_GET_RESOURCE_LIMIT_PEAK_VALUE: u16 = 0x37;
+/// Horizon SVC: create a paired server/client session (0x40).
+pub const SVC_CREATE_SESSION: u16 = 0x40;
 /// Horizon SVC: create a ResourceLimit object (0x7D).
 pub const SVC_CREATE_RESOURCE_LIMIT: u16 = 0x7D;
 /// Horizon SVC: set a ResourceLimit object's configured value (0x7E).
@@ -893,6 +895,17 @@ struct KernelTransferMemoryObject {
     handle_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KernelSessionObject {
+    owner_process_id: ProcessId,
+    server_handle: u32,
+    client_handle: u32,
+    server_open: bool,
+    client_open: bool,
+    is_light: bool,
+    name: u64,
+}
+
 /// A typed handle for a kernel event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventHandle(u32);
@@ -1066,6 +1079,11 @@ pub enum KernelError {
 
     /// A temporary borrow requested an invalid destination pool.
 
+    /// A session endpoint handle is not owned by the caller or is already closed.
+    InvalidSessionHandle {
+        /// Rejected session endpoint handle.
+        handle: u32,
+    },
     /// A ResourceLimit handle is not registered with the kernel.
     InvalidResourceLimitHandle {
         /// Rejected guest-visible ResourceLimit handle.
@@ -1254,6 +1272,9 @@ impl fmt::Display for KernelError {
                 "process {process_id} {class:?} request {requested} exceeds its {limit}-byte resource limit"
             ),
 
+            Self::InvalidSessionHandle { handle } => {
+                write!(f, "session endpoint handle {handle:#x} is invalid")
+            }
             Self::InvalidResourceLimitHandle { handle } => {
                 write!(f, "ResourceLimit handle {handle:#x} does not exist")
             }
@@ -1379,6 +1400,7 @@ pub struct Kernel {
     processes: Vec<KernelProcess>,
     memory_pools: MemoryPoolAccountant,
     resource_limits: Vec<KernelResourceLimit>,
+    sessions: Vec<KernelSessionObject>,
     temporary_memory_borrows: Vec<TemporaryMemoryBorrowRecord>,
     next_temporary_memory_borrow_id: u64,
     shared_memories: Vec<KernelSharedMemoryObject>,
@@ -1412,6 +1434,7 @@ impl Kernel {
             )],
             memory_pools: MemoryPoolAccountant::four_gib_mode(),
             resource_limits: Vec::new(),
+            sessions: Vec::new(),
             temporary_memory_borrows: Vec::new(),
             next_temporary_memory_borrow_id: 1,
             shared_memories: Vec::new(),
@@ -1695,7 +1718,16 @@ impl Kernel {
                 LimitableResource::TransferMemoryCountMax,
                 i64::try_from(transfer_count).map_err(|_| KernelError::AllocationFailed)?,
             ),
-            (LimitableResource::SessionCountMax, 0),
+            (
+                LimitableResource::SessionCountMax,
+                i64::try_from(
+                    self.sessions
+                        .iter()
+                        .filter(|session| session.owner_process_id == process_id)
+                        .count(),
+                )
+                .map_err(|_| KernelError::AllocationFailed)?,
+            ),
         ];
         let next_attached_processes = self.resource_limits[limit_index]
             .attached_processes
@@ -1828,7 +1860,16 @@ impl Kernel {
                 LimitableResource::TransferMemoryCountMax,
                 i64::try_from(transfer_count).map_err(|_| KernelError::AllocationFailed)?,
             ),
-            (LimitableResource::SessionCountMax, 0),
+            (
+                LimitableResource::SessionCountMax,
+                i64::try_from(
+                    self.sessions
+                        .iter()
+                        .filter(|session| session.owner_process_id == process_id)
+                        .count(),
+                )
+                .map_err(|_| KernelError::AllocationFailed)?,
+            ),
         ];
         let next_attached_processes = self.resource_limits[limit_index]
             .attached_processes
@@ -2149,6 +2190,10 @@ impl Kernel {
             .transfer_memories
             .iter()
             .any(|transfer| transfer.owner == id);
+        let has_owned_session = self
+            .sessions
+            .iter()
+            .any(|session| session.owner_process_id == id);
         let has_open_resource_limit = self
             .resource_limits
             .iter()
@@ -2159,6 +2204,7 @@ impl Kernel {
             || has_live_thread
             || has_owned_event
             || has_owned_transfer_memory
+            || has_owned_session
             || has_open_resource_limit
         {
             return Err(KernelError::ProcessBusy { id: id.raw() });
@@ -2762,6 +2808,70 @@ impl Kernel {
         Ok(())
     }
 
+    /// Creates a paired server/client session owned by the current process.
+    ///
+    /// This establishes endpoint handles and ResourceLimit lifetime only. It does
+    /// not implement HIPC/CMIF message transport, request queues, or IPC buffers.
+    fn create_session(
+        &mut self,
+        is_light: bool,
+        name: u64,
+    ) -> Result<(u32, u32), KernelError> {
+        self.sessions
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let server_handle = self.allocate_handle()?;
+        let client_handle = self.allocate_handle()?;
+        let owner_process_id = self.current_process_id;
+        self.adjust_process_resource_limit(
+            owner_process_id,
+            LimitableResource::SessionCountMax,
+            1,
+        )?;
+        self.sessions.push(KernelSessionObject {
+            owner_process_id,
+            server_handle,
+            client_handle,
+            server_open: true,
+            client_open: true,
+            is_light,
+            name,
+        });
+        Ok((server_handle, client_handle))
+    }
+
+    fn close_session_handle(&mut self, raw_handle: u32) -> Result<(), KernelError> {
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| {
+                session.owner_process_id == self.current_process_id
+                    && ((session.server_handle == raw_handle && session.server_open)
+                        || (session.client_handle == raw_handle && session.client_open))
+            })
+            .ok_or(KernelError::InvalidSessionHandle { handle: raw_handle })?;
+        let session = self.sessions[index];
+        let closes_server = session.server_handle == raw_handle;
+        let other_endpoint_open = if closes_server {
+            session.client_open
+        } else {
+            session.server_open
+        };
+        if !other_endpoint_open {
+            self.adjust_process_resource_limit(
+                session.owner_process_id,
+                LimitableResource::SessionCountMax,
+                -1,
+            )?;
+            self.sessions.remove(index);
+        } else if closes_server {
+            self.sessions[index].server_open = false;
+        } else {
+            self.sessions[index].client_open = false;
+        }
+        Ok(())
+    }
+
     /// Executes one guest instruction and dispatches it when it is an SVC trap.
     ///
     /// This is the direct CPU-to-kernel execution path. Ordinary instructions
@@ -3061,6 +3171,24 @@ impl Kernel {
         mut memory: Option<&mut GuestMemory>,
     ) -> Result<SvcAction, KernelError> {
         match immediate {
+            SVC_CREATE_SESSION => {
+                let raw_is_light = cpu.register(2).unwrap_or_default() as u32;
+                let name = cpu.register(3).unwrap_or_default();
+                let result = if raw_is_light > 1 {
+                    0xD801
+                } else {
+                    match self.create_session(raw_is_light != 0, name) {
+                        Ok((server_handle, client_handle)) => {
+                            cpu.set_register(1, u64::from(server_handle))?;
+                            cpu.set_register(2, u64::from(client_handle))?;
+                            RESULT_SUCCESS
+                        }
+                        Err(_) => RESULT_INVALID_STATE,
+                    }
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
             SVC_CREATE_RESOURCE_LIMIT => {
                 let result = match self.create_resource_limit() {
                     Ok(handle) => {
@@ -3711,6 +3839,15 @@ impl Kernel {
                     .any(|entry| entry.handle.raw() == raw_handle && entry.handle_open)
                 {
                     match self.close_resource_limit_handle(ResourceLimitHandle(raw_handle)) {
+                        Ok(()) => RESULT_SUCCESS,
+                        Err(_) => RESULT_INVALID_HANDLE,
+                    }
+                } else if self.sessions.iter().any(|session| {
+                    session.owner_process_id == self.current_process_id
+                        && ((session.server_handle == raw_handle && session.server_open)
+                            || (session.client_handle == raw_handle && session.client_open))
+                }) {
+                    match self.close_session_handle(raw_handle) {
                         Ok(()) => RESULT_SUCCESS,
                         Err(_) => RESULT_INVALID_HANDLE,
                     }
