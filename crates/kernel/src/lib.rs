@@ -2897,7 +2897,7 @@ mod tests {
     };
     use std::error::Error;
     use switch1_cpu::Aarch64Cpu;
-    use switch1_memory::GuestMemory;
+    use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, PAGE_SIZE};
 
     fn thread_info(priority: i32, processor_id: i32) -> ThreadCreateInfo {
         ThreadCreateInfo {
@@ -3518,6 +3518,7 @@ mod tests {
         let mut kernel = Kernel::new(0);
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let source = 0x2000;
+        memory.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0xCAFE_BABE)?;
 
         let mut cpu = Aarch64Cpu::new(0);
@@ -3711,6 +3712,7 @@ mod tests {
         kernel.create_process(receiver, PAGE_SIZE as u64)?;
         let mut owner_memory = GuestMemory::try_new(0x20_000)?;
         let mut receiver_memory = GuestMemory::try_new(0x20_000)?;
+        owner_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         owner_memory.write_u32(0x2000, 0xCAFE_BABE)?;
         let mut cpu = Aarch64Cpu::new(0);
 
