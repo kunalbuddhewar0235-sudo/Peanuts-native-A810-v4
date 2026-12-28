@@ -1,0 +1,15 @@
+/target
+/.idea
+/.vscode
+*.log
+.env
+.env.*
+!.env.example
+keys/
+prod.keys
+title.keys
+*.nsp
+*.xci
+*.nca
+*.nso
+*.nro
