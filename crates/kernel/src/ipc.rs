@@ -24,17 +24,42 @@ impl fmt::Display for IpcFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TruncatedHeader => write!(f, "HIPC header is truncated"),
-            Self::MessageTooLarge { size } => write!(f, "HIPC message size {size:#x} exceeds the TLS message-buffer limit"),
+            Self::MessageTooLarge { size } => write!(
+                f,
+                "HIPC message size {size:#x} exceeds the TLS message-buffer limit"
+            ),
             Self::OffsetOverflow => write!(f, "HIPC message offset overflowed"),
-            Self::TruncatedDescriptor { offset, size } => write!(f, "HIPC descriptor at {offset:#x} with size {size:#x} is truncated"),
-            Self::ReservedHeaderBits { value } => write!(f, "HIPC reserved header bits are non-zero: {value:#x}"),
-            Self::TruncatedRawData { offset, size } => write!(f, "HIPC raw data at {offset:#x} with size {size:#x} is truncated"),
+            Self::TruncatedDescriptor { offset, size } => write!(
+                f,
+                "HIPC descriptor at {offset:#x} with size {size:#x} is truncated"
+            ),
+            Self::ReservedHeaderBits { value } => {
+                write!(f, "HIPC reserved header bits are non-zero: {value:#x}")
+            }
+            Self::TruncatedRawData { offset, size } => write!(
+                f,
+                "HIPC raw data at {offset:#x} with size {size:#x} is truncated"
+            ),
             Self::TruncatedCmifHeader => write!(f, "CMIF header is truncated"),
-            Self::InvalidCmifSignature { actual } => write!(f, "CMIF request signature {actual:#x} is not SFCI"),
-            Self::UnsupportedCmifVersion { version } => write!(f, "CMIF request version {version} is unsupported"),
-            Self::InvalidCmifReservedField { value } => write!(f, "CMIF reserved field is non-zero: {value:#x}"),
-            Self::InvalidDomainRequestKind { value } => write!(f, "CMIF domain request kind {value} is unsupported"),
-            Self::InvalidDomainRawSize { declared, available } => write!(f, "CMIF domain declares {declared:#x} inner bytes, only {available:#x} are available"),
+            Self::InvalidCmifSignature { actual } => {
+                write!(f, "CMIF request signature {actual:#x} is not SFCI")
+            }
+            Self::UnsupportedCmifVersion { version } => {
+                write!(f, "CMIF request version {version} is unsupported")
+            }
+            Self::InvalidCmifReservedField { value } => {
+                write!(f, "CMIF reserved field is non-zero: {value:#x}")
+            }
+            Self::InvalidDomainRequestKind { value } => {
+                write!(f, "CMIF domain request kind {value} is unsupported")
+            }
+            Self::InvalidDomainRawSize {
+                declared,
+                available,
+            } => write!(
+                f,
+                "CMIF domain declares {declared:#x} inner bytes, only {available:#x} are available"
+            ),
         }
     }
 }
@@ -42,16 +67,24 @@ impl std::error::Error for IpcFormatError {}
 
 fn read_u32(b: &[u8], o: usize) -> Result<u32, IpcFormatError> {
     let e = o.checked_add(4).ok_or(IpcFormatError::OffsetOverflow)?;
-    let s = b.get(o..e).ok_or(IpcFormatError::TruncatedDescriptor { offset: o, size: 4 })?;
+    let s = b
+        .get(o..e)
+        .ok_or(IpcFormatError::TruncatedDescriptor { offset: o, size: 4 })?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 fn read_u64(b: &[u8], o: usize) -> Result<u64, IpcFormatError> {
     let e = o.checked_add(8).ok_or(IpcFormatError::OffsetOverflow)?;
-    let s = b.get(o..e).ok_or(IpcFormatError::TruncatedDescriptor { offset: o, size: 8 })?;
-    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    let s = b
+        .get(o..e)
+        .ok_or(IpcFormatError::TruncatedDescriptor { offset: o, size: 8 })?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 fn align_up(v: usize, a: usize) -> Result<usize, IpcFormatError> {
-    v.checked_add(a - 1).map(|n| n & !(a - 1)).ok_or(IpcFormatError::OffsetOverflow)
+    v.checked_add(a - 1)
+        .map(|n| n & !(a - 1))
+        .ok_or(IpcFormatError::OffsetOverflow)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,61 +129,117 @@ impl<'a> HipcMessage<'a> {
 
         if h1 & 0x8000_0000 != 0 {
             let special = read_u32(buffer, cursor)?;
-            cursor = cursor.checked_add(4).ok_or(IpcFormatError::OffsetOverflow)?;
+            cursor = cursor
+                .checked_add(4)
+                .ok_or(IpcFormatError::OffsetOverflow)?;
             if special & !0x1FF != 0 {
-                return Err(IpcFormatError::ReservedHeaderBits { value: special & !0x1FF });
+                return Err(IpcFormatError::ReservedHeaderBits {
+                    value: special & !0x1FF,
+                });
             }
             if special & 1 != 0 {
                 process_id = Some(read_u64(buffer, cursor)?);
-                cursor = cursor.checked_add(8).ok_or(IpcFormatError::OffsetOverflow)?;
+                cursor = cursor
+                    .checked_add(8)
+                    .ok_or(IpcFormatError::OffsetOverflow)?;
             }
             let copy_count = ((special >> 1) & 0xF) as usize;
             let move_count = ((special >> 5) & 0xF) as usize;
-            copy_handles.try_reserve_exact(copy_count).map_err(|_| IpcFormatError::OffsetOverflow)?;
+            copy_handles
+                .try_reserve_exact(copy_count)
+                .map_err(|_| IpcFormatError::OffsetOverflow)?;
             for _ in 0..copy_count {
                 copy_handles.push(read_u32(buffer, cursor)?);
-                cursor = cursor.checked_add(4).ok_or(IpcFormatError::OffsetOverflow)?;
+                cursor = cursor
+                    .checked_add(4)
+                    .ok_or(IpcFormatError::OffsetOverflow)?;
             }
-            move_handles.try_reserve_exact(move_count).map_err(|_| IpcFormatError::OffsetOverflow)?;
+            move_handles
+                .try_reserve_exact(move_count)
+                .map_err(|_| IpcFormatError::OffsetOverflow)?;
             for _ in 0..move_count {
                 move_handles.push(read_u32(buffer, cursor)?);
-                cursor = cursor.checked_add(4).ok_or(IpcFormatError::OffsetOverflow)?;
+                cursor = cursor
+                    .checked_add(4)
+                    .ok_or(IpcFormatError::OffsetOverflow)?;
             }
         }
 
-        let pointer_bytes = usize::from(pointer_count).checked_mul(8).ok_or(IpcFormatError::OffsetOverflow)?;
-        let map_count = usize::from(send_count).checked_add(usize::from(receive_count))
-            .and_then(|n| n.checked_add(usize::from(exchange_count))).ok_or(IpcFormatError::OffsetOverflow)?;
-        let descriptor_bytes = pointer_bytes.checked_add(map_count.checked_mul(12).ok_or(IpcFormatError::OffsetOverflow)?)
+        let pointer_bytes = usize::from(pointer_count)
+            .checked_mul(8)
             .ok_or(IpcFormatError::OffsetOverflow)?;
-        let descriptor_end = cursor.checked_add(descriptor_bytes).ok_or(IpcFormatError::OffsetOverflow)?;
+        let map_count = usize::from(send_count)
+            .checked_add(usize::from(receive_count))
+            .and_then(|n| n.checked_add(usize::from(exchange_count)))
+            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let descriptor_bytes = pointer_bytes
+            .checked_add(
+                map_count
+                    .checked_mul(12)
+                    .ok_or(IpcFormatError::OffsetOverflow)?,
+            )
+            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let descriptor_end = cursor
+            .checked_add(descriptor_bytes)
+            .ok_or(IpcFormatError::OffsetOverflow)?;
         if descriptor_end > buffer.len() {
-            return Err(IpcFormatError::TruncatedDescriptor { offset: cursor, size: descriptor_bytes });
+            return Err(IpcFormatError::TruncatedDescriptor {
+                offset: cursor,
+                size: descriptor_bytes,
+            });
         }
 
         let raw_data_offset = align_up(descriptor_end, 16)?;
-        let raw_size = raw_words.checked_mul(4).ok_or(IpcFormatError::OffsetOverflow)?;
-        let raw_end = raw_data_offset.checked_add(raw_size).ok_or(IpcFormatError::OffsetOverflow)?;
-        let raw_data = buffer.get(raw_data_offset..raw_end)
-            .ok_or(IpcFormatError::TruncatedRawData { offset: raw_data_offset, size: raw_size })?;
+        let raw_size = raw_words
+            .checked_mul(4)
+            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let raw_end = raw_data_offset
+            .checked_add(raw_size)
+            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let raw_data =
+            buffer
+                .get(raw_data_offset..raw_end)
+                .ok_or(IpcFormatError::TruncatedRawData {
+                    offset: raw_data_offset,
+                    size: raw_size,
+                })?;
 
         if receive_list_count != 0 {
-            let offset = (((h1 >> 20) & 0x7FF) as usize).checked_mul(4).ok_or(IpcFormatError::OffsetOverflow)?;
-            let size = usize::from(receive_list_count).checked_mul(8).ok_or(IpcFormatError::OffsetOverflow)?;
-            if offset.checked_add(size).ok_or(IpcFormatError::OffsetOverflow)? > buffer.len() {
+            let offset = (((h1 >> 20) & 0x7FF) as usize)
+                .checked_mul(4)
+                .ok_or(IpcFormatError::OffsetOverflow)?;
+            let size = usize::from(receive_list_count)
+                .checked_mul(8)
+                .ok_or(IpcFormatError::OffsetOverflow)?;
+            if offset
+                .checked_add(size)
+                .ok_or(IpcFormatError::OffsetOverflow)?
+                > buffer.len()
+            {
                 return Err(IpcFormatError::TruncatedDescriptor { offset, size });
             }
         }
         Ok(Self {
             message_type: (h0 & 0xFFFF) as u16,
-            copy_handles, move_handles, process_id, raw_data, raw_data_offset,
-            pointer_count, send_count, receive_count, exchange_count, receive_list_count,
+            copy_handles,
+            move_handles,
+            process_id,
+            raw_data,
+            raw_data_offset,
+            pointer_count,
+            send_count,
+            receive_count,
+            exchange_count,
+            receive_list_count,
         })
     }
 
     pub const fn is_raw_data_only(&self) -> bool {
-        self.pointer_count == 0 && self.send_count == 0 && self.receive_count == 0
-            && self.exchange_count == 0 && self.receive_list_count == 0
+        self.pointer_count == 0
+            && self.send_count == 0
+            && self.receive_count == 0
+            && self.exchange_count == 0
+            && self.receive_list_count == 0
     }
 }
 
@@ -183,12 +272,19 @@ impl<'a> CmifRequest<'a> {
             let id = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             let available = raw.len() - 16;
             if size < 16 || size > available {
-                return Err(IpcFormatError::InvalidDomainRawSize { declared: size, available });
+                return Err(IpcFormatError::InvalidDomainRawSize {
+                    declared: size,
+                    available,
+                });
             }
             (16, true, Some(id), size)
         };
-        let end = offset.checked_add(16).ok_or(IpcFormatError::OffsetOverflow)?;
-        let h = raw.get(offset..end).ok_or(IpcFormatError::TruncatedCmifHeader)?;
+        let end = offset
+            .checked_add(16)
+            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let h = raw
+            .get(offset..end)
+            .ok_or(IpcFormatError::TruncatedCmifHeader)?;
         let signature = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
         if signature != CMIF_REQUEST_SIGNATURE {
             return Err(IpcFormatError::InvalidCmifSignature { actual: signature });
@@ -203,11 +299,27 @@ impl<'a> CmifRequest<'a> {
         }
         let method_id = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
         let token = u32::from_le_bytes([h[12], h[13], h[14], h[15]]);
-        let params_end = if is_domain { offset.checked_add(declared).ok_or(IpcFormatError::OffsetOverflow)? } else { raw.len() };
-        let parameters = raw.get(end..params_end).ok_or(IpcFormatError::InvalidDomainRawSize {
-            declared, available: raw.len().saturating_sub(end),
-        })?;
-        Ok(Self { version, method_id, token, parameters, is_domain, domain_object_id: object_id })
+        let params_end = if is_domain {
+            offset
+                .checked_add(declared)
+                .ok_or(IpcFormatError::OffsetOverflow)?
+        } else {
+            raw.len()
+        };
+        let parameters = raw
+            .get(end..params_end)
+            .ok_or(IpcFormatError::InvalidDomainRawSize {
+                declared,
+                available: raw.len().saturating_sub(end),
+            })?;
+        Ok(Self {
+            version,
+            method_id,
+            token,
+            parameters,
+            is_domain,
+            domain_object_id: object_id,
+        })
     }
 }
 
@@ -222,7 +334,9 @@ pub fn encode_cmif_reply_header(version: u16, result: u32, interface_id: u32) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{CmifRequest, HipcMessage, IpcFormatError, HIPC_MESSAGE_BUFFER_SIZE, CMIF_REQUEST_SIGNATURE};
+    use super::{
+        CMIF_REQUEST_SIGNATURE, CmifRequest, HIPC_MESSAGE_BUFFER_SIZE, HipcMessage, IpcFormatError,
+    };
 
     fn request(with_handles: bool) -> Vec<u8> {
         let offset = if with_handles { 32 } else { 16 };
@@ -269,15 +383,24 @@ mod tests {
 
     #[test]
     fn rejects_truncated_and_oversized_buffers() {
-        assert_eq!(HipcMessage::parse(&[0; 7]), Err(IpcFormatError::TruncatedHeader));
-        assert!(matches!(HipcMessage::parse(&vec![0; HIPC_MESSAGE_BUFFER_SIZE + 1]), Err(IpcFormatError::MessageTooLarge { .. })));
+        assert_eq!(
+            HipcMessage::parse(&[0; 7]),
+            Err(IpcFormatError::TruncatedHeader)
+        );
+        assert!(matches!(
+            HipcMessage::parse(&vec![0; HIPC_MESSAGE_BUFFER_SIZE + 1]),
+            Err(IpcFormatError::MessageTooLarge { .. })
+        ));
     }
 
     #[test]
     fn rejects_truncated_raw_data() {
         let mut data = vec![0_u8; 16];
         data[4..8].copy_from_slice(&8_u32.to_le_bytes());
-        assert!(matches!(HipcMessage::parse(&data), Err(IpcFormatError::TruncatedRawData { .. })));
+        assert!(matches!(
+            HipcMessage::parse(&data),
+            Err(IpcFormatError::TruncatedRawData { .. })
+        ));
     }
 
     #[test]
@@ -285,10 +408,16 @@ mod tests {
         let mut data = request(false);
         data[16..20].copy_from_slice(&0_u32.to_le_bytes());
         let hipc = HipcMessage::parse(&data).expect("HIPC parse");
-        assert!(matches!(CmifRequest::parse(&hipc), Err(IpcFormatError::InvalidCmifSignature { .. })));
+        assert!(matches!(
+            CmifRequest::parse(&hipc),
+            Err(IpcFormatError::InvalidCmifSignature { .. })
+        ));
         let mut data = request(false);
         data[20..22].copy_from_slice(&2_u16.to_le_bytes());
         let hipc = HipcMessage::parse(&data).expect("HIPC parse");
-        assert!(matches!(CmifRequest::parse(&hipc), Err(IpcFormatError::UnsupportedCmifVersion { version: 2 })));
+        assert!(matches!(
+            CmifRequest::parse(&hipc),
+            Err(IpcFormatError::UnsupportedCmifVersion { version: 2 })
+        ));
     }
 }
