@@ -4248,7 +4248,11 @@ mod tests {
             &mut cpu,
             &mut receiver_memory,
         )?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+        // The second remote mapping exceeds this process's one-page memory quota.
+        assert_eq!(
+            cpu.register(0),
+            Some(u64::from(super::RESULT_INVALID_MEMORY_STATE))
+        );
 
         // A mapped process cannot close the only local handle needed to unmap.
         cpu.set_register(0, u64::from(receiver_handle.raw()))?;
