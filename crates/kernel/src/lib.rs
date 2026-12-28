@@ -267,6 +267,7 @@ struct KernelResourceLimit {
     owner_process: ProcessId,
     values: [ResourceLimitValue; 5],
     attached_processes: usize,
+    handle_open: bool,
 }
 
 impl KernelResourceLimit {
@@ -282,6 +283,7 @@ impl KernelResourceLimit {
                 ResourceLimitValue::new(i64::MAX),
             ],
             attached_processes: 0,
+            handle_open: true,
         }
     }
 
@@ -2619,9 +2621,14 @@ impl Kernel {
     /// return Returned; a decoded SVC is passed to dispatch_svc.
     /// Creates an event object and returns its guest-visible handle.
     pub fn create_event(&mut self, mode: EventResetMode) -> Result<EventHandle, KernelError> {
+        let owner_process_id = self.current_process_id;
         let raw = self.allocate_handle()?;
+        self.adjust_process_resource_limit(owner_process_id, LimitableResource::EventCountMax, 1)?;
         let handle = EventHandle(raw);
-        self.events.insert(handle, KernelEvent::new(mode));
+        self.events.insert(
+            handle,
+            KernelEvent::new_for_process(mode, owner_process_id),
+        );
         Ok(handle)
     }
 
@@ -4442,15 +4449,21 @@ pub enum EventWait {
 /// An event primitive with explicit manual/auto reset semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelEvent {
+    owner_process_id: ProcessId,
     mode: EventResetMode,
     signaled: bool,
     waiters: VecDeque<ThreadHandle>,
 }
 
 impl KernelEvent {
-    /// Creates an unsignaled event.
+    /// Creates an unsignaled event without a process owner for standalone tests.
     pub fn new(mode: EventResetMode) -> Self {
+        Self::new_for_process(mode, ProcessId(0))
+    }
+
+    fn new_for_process(mode: EventResetMode, owner_process_id: ProcessId) -> Self {
         Self {
+            owner_process_id,
             mode,
             signaled: false,
             waiters: VecDeque::new(),
