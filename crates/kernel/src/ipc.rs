@@ -1,24 +1,82 @@
+//! Bounded parsers and wire-format helpers for Horizon HIPC and CMIF IPC.
+//!
+//! The module validates fixed-size thread-local command buffers before exposing
+//! borrowed payload slices or handle-descriptor offsets.
+
 use std::fmt;
 
+/// Maximum size of the HIPC command message in a Horizon TLS MessageBuffer.
 pub const HIPC_MESSAGE_BUFFER_SIZE: usize = 0x100;
+/// Size in bytes of the fixed CMIF request or response header.
 pub const CMIF_HEADER_SIZE: usize = 16;
+/// Little-endian signature for a CMIF request (`SFCI`).
 pub const CMIF_REQUEST_SIGNATURE: u32 = u32::from_le_bytes(*b"SFCI");
 
+/// Malformed or unsupported HIPC/CMIF wire data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcFormatError {
+    /// The fixed HIPC header is incomplete.
     TruncatedHeader,
-    InvalidHipcMessageType { value: u16 },
-    MessageTooLarge { size: usize },
+    /// The message type is not a supported CMIF request/reply type.
+    InvalidHipcMessageType {
+        /// Rejected HIPC message type.
+        value: u16,
+    },
+    /// The supplied message exceeds the fixed TLS MessageBuffer size.
+    MessageTooLarge {
+        /// Actual supplied message size.
+        size: usize,
+    },
+    /// Checked arithmetic overflowed while calculating a wire-data range.
     OffsetOverflow,
-    TruncatedDescriptor { offset: usize, size: usize },
-    ReservedHeaderBits { value: u32 },
-    TruncatedRawData { offset: usize, size: usize },
+    /// A descriptor range extends beyond the supplied message.
+    TruncatedDescriptor {
+        /// Starting byte offset of the descriptor range.
+        offset: usize,
+        /// Required descriptor range size in bytes.
+        size: usize,
+    },
+    /// Reserved HIPC header bits are non-zero.
+    ReservedHeaderBits {
+        /// The rejected reserved-bit mask.
+        value: u32,
+    },
+    /// The declared raw-data range extends beyond the supplied message.
+    TruncatedRawData {
+        /// Starting byte offset of raw data.
+        offset: usize,
+        /// Declared raw-data length in bytes.
+        size: usize,
+    },
+    /// The CMIF header is shorter than its fixed 0x10-byte size.
     TruncatedCmifHeader,
-    InvalidCmifSignature { actual: u32 },
-    UnsupportedCmifVersion { version: u16 },
-    InvalidCmifReservedField { value: u16 },
-    InvalidDomainRequestKind { value: u8 },
-    InvalidDomainRawSize { declared: usize, available: usize },
+    /// The request signature is not `SFCI`.
+    InvalidCmifSignature {
+        /// Rejected little-endian signature value.
+        actual: u32,
+    },
+    /// The CMIF request version is not supported by this implementation.
+    UnsupportedCmifVersion {
+        /// Rejected CMIF version.
+        version: u16,
+    },
+    /// The CMIF reserved header field is non-zero.
+    InvalidCmifReservedField {
+        /// Rejected reserved field value.
+        value: u16,
+    },
+    /// The CMIF domain request kind is unsupported.
+    InvalidDomainRequestKind {
+        /// Rejected domain command kind.
+        value: u8,
+    },
+    /// The CMIF domain header declares a raw-data range outside the message.
+    InvalidDomainRawSize {
+        /// Declared inner message size.
+        declared: usize,
+        /// Available bytes after the domain header.
+        available: usize,
+    },
 }
 
 impl fmt::Display for IpcFormatError {
@@ -91,24 +149,39 @@ fn align_up(v: usize, a: usize) -> Result<usize, IpcFormatError> {
         .ok_or(IpcFormatError::OffsetOverflow)
 }
 
+/// Validated borrowed view of one HIPC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HipcMessage<'a> {
+    /// HIPC message type tag.
     pub message_type: u16,
+    /// Process-local copy-handle values in wire order.
     pub copy_handles: Vec<u32>,
+    /// Process-local move-handle values in wire order.
     pub move_handles: Vec<u32>,
+    /// Byte offsets of copy-handle values in the original message.
     pub copy_handle_offsets: Vec<usize>,
+    /// Byte offsets of move-handle values in the original message.
     pub move_handle_offsets: Vec<usize>,
+    /// Optional process identifier included in the special header.
     pub process_id: Option<u64>,
+    /// Borrowed raw-data payload, including protocol alignment padding.
     pub raw_data: &'a [u8],
+    /// Absolute byte offset of the raw-data payload in the original buffer.
     pub raw_data_offset: usize,
+    /// Number of pointer descriptors declared by the HIPC header.
     pub pointer_count: u8,
+    /// Number of send descriptors declared by the HIPC header.
     pub send_count: u8,
+    /// Number of receive descriptors declared by the HIPC header.
     pub receive_count: u8,
+    /// Number of exchange descriptors declared by the HIPC header.
     pub exchange_count: u8,
+    /// Number of receive-list descriptors declared by the HIPC header.
     pub receive_list_count: u8,
 }
 
 impl<'a> HipcMessage<'a> {
+    /// Parses and validates a complete HIPC TLS MessageBuffer.
     pub fn parse(buffer: &'a [u8]) -> Result<Self, IpcFormatError> {
         if buffer.len() < 8 {
             return Err(IpcFormatError::TruncatedHeader);
@@ -252,6 +325,7 @@ impl<'a> HipcMessage<'a> {
         })
     }
 
+    /// Returns whether the message has no pointer, map, or receive-list descriptors.
     pub const fn is_raw_data_only(&self) -> bool {
         self.pointer_count == 0
             && self.send_count == 0
@@ -261,16 +335,24 @@ impl<'a> HipcMessage<'a> {
     }
 }
 
+/// Parsed CMIF SFCI request header and its borrowed parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CmifRequest<'a> {
+    /// CMIF request version.
     pub version: u16,
+    /// Interface method identifier.
     pub method_id: u32,
+    /// Caller-supplied context token.
     pub token: u32,
+    /// Borrowed method-parameter bytes.
     pub parameters: &'a [u8],
+    /// Whether the request uses CMIF domain-object framing.
     pub is_domain: bool,
+    /// Target domain object identifier, when domain-framed.
     pub domain_object_id: Option<u32>,
 }
 impl<'a> CmifRequest<'a> {
+    /// Parses a CMIF SFCI request from a validated HIPC message.
     pub fn parse(hipc: &HipcMessage<'a>) -> Result<Self, IpcFormatError> {
         let raw = hipc.raw_data;
         if raw.len() < CMIF_HEADER_SIZE {
@@ -342,6 +424,10 @@ impl<'a> CmifRequest<'a> {
     }
 }
 
+/// Encodes the fixed CMIF SFCO reply header.
+///
+/// The returned bytes contain the response version, result code, and interface
+/// identifier; command-specific output parameters are appended by the caller.
 pub fn encode_cmif_reply_header(version: u16, result: u32, interface_id: u32) -> [u8; 16] {
     let mut output = [0_u8; 16];
     output[0..4].copy_from_slice(b"SFCO");
