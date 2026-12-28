@@ -9859,6 +9859,4 @@ mod hipc_transport_tests {
         assert_eq!(&output, b"server!!");
         Ok(())
     }
-
-    }
 }
