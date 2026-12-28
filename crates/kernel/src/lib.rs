@@ -478,21 +478,49 @@ pub enum KernelError {
     /// A guest-memory SVC requires an attached guest address space.
     MemoryUnavailable,
     /// A process identity is not registered with the kernel.
-    InvalidProcessId { id: u64 },
+    InvalidProcessId {
+        /// Rejected process identifier.
+        id: u64,
+    },
     /// A process identity is already registered.
-    ProcessAlreadyExists { id: u64 },
+    ProcessAlreadyExists {
+        /// Duplicate process identifier.
+        id: u64,
+    },
     /// A process memory resource limit would be exceeded.
-    ProcessMemoryLimitExceeded { requested: u64, limit: u64 },
+    ProcessMemoryLimitExceeded {
+        /// Requested total memory usage in bytes.
+        requested: u64,
+        /// Configured process memory limit in bytes.
+        limit: u64,
+    },
     /// A memory-object handle is not present in the calling process table.
-    InvalidMemoryHandle { handle: u32 },
+    InvalidMemoryHandle {
+        /// Rejected process-local memory handle.
+        handle: u32,
+    },
     /// The supplied guest address space belongs to a different process.
-    AddressSpaceProcessMismatch { expected: u64, actual: u64 },
+    AddressSpaceProcessMismatch {
+        /// Process expected by the SVC dispatcher.
+        expected: u64,
+        /// Process identity attached to the guest address space.
+        actual: u64,
+    },
     /// A process-local memory-object handle does not grant the requested right.
-    MemoryHandleRightsViolation { handle: u32 },
+    MemoryHandleRightsViolation {
+        /// Handle that lacks the required right.
+        handle: u32,
+    },
     /// A memory object cannot be released while mappings or handles remain.
-    MemoryObjectBusy { handle: u32 },
+    MemoryObjectBusy {
+        /// Handle that still has dependent mappings or references.
+        handle: u32,
+    },
     /// A process cannot be destroyed while it is current or owns live resources.
-    ProcessBusy { id: u64 },
+    ProcessBusy {
+        /// Process that still owns live resources.
+        id: u64,
+    },
     /// The requested event handle does not exist.
     InvalidEventHandle {
         /// Rejected guest-visible event handle.
