@@ -909,7 +909,10 @@ impl Kernel {
                 RESULT_INVALID_ADDRESS
             }
             MemoryError::UnalignedAddress { .. } => 0xCC01,
-            MemoryError::InvalidAlignment { .. } => RESULT_INVALID_SIZE,
+            MemoryError::InvalidAlignment { .. } | MemoryError::InvalidGuestSize { .. } => {
+                RESULT_INVALID_SIZE
+            }
+            MemoryError::AllocationFailed => 0xCE01,
             MemoryError::UnbackedPage { .. }
             | MemoryError::MappingConflict { .. }
             | MemoryError::OverlappingMapping { .. } => RESULT_INVALID_MEMORY_STATE,
