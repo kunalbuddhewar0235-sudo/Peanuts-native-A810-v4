@@ -688,6 +688,98 @@ impl<'a> CmifRequest<'a> {
     }
 }
 
+/// Parsed CMIF domain response framing and its returned domain objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmifDomainResponse<'a> {
+    /// Embedded CMIF result code.
+    pub result_code: u32,
+    /// Embedded CMIF interface identifier.
+    pub interface_id: u32,
+    /// Method-specific response parameters.
+    pub output_parameters: &'a [u8],
+    /// Newly returned domain object identifiers.
+    pub output_objects: Vec<u32>,
+}
+
+impl<'a> CmifDomainResponse<'a> {
+    /// Parses a DomainOutHeader, embedded SFCO response, and returned object IDs.
+    ///
+    /// The 0x10-byte domain header is followed by SFCO and method parameters;
+    /// the final count-times-four bytes contain returned object identifiers.
+    pub fn parse(raw: &'a [u8]) -> Result<Self, IpcFormatError> {
+        if raw.len() < 32 {
+            return Err(IpcFormatError::TruncatedCmifHeader);
+        }
+        let object_count = usize::try_from(read_u32(raw, 0)?)
+            .map_err(|_| IpcFormatError::OffsetOverflow)?;
+        if raw[4..16].iter().any(|byte| *byte != 0) {
+            return Err(IpcFormatError::InvalidCmifReservedField { value: 1 });
+        }
+        let object_bytes = object_count
+            .checked_mul(4)
+            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let object_start = raw
+            .len()
+            .checked_sub(object_bytes)
+            .ok_or(IpcFormatError::InvalidDomainRawSize {
+                declared: object_bytes,
+                available: raw.len(),
+            })?;
+        if object_start < 32 {
+            return Err(IpcFormatError::InvalidDomainRawSize {
+                declared: object_bytes,
+                available: raw.len().saturating_sub(32),
+            });
+        }
+        let cmif = raw
+            .get(16..32)
+            .ok_or(IpcFormatError::TruncatedCmifHeader)?;
+        if &cmif[0..4] != b"SFCO" {
+            return Err(IpcFormatError::InvalidCmifSignature {
+                actual: u32::from_le_bytes([cmif[0], cmif[1], cmif[2], cmif[3]]),
+            });
+        }
+        let version = u16::from_le_bytes([cmif[4], cmif[5]]);
+        if version > 1 {
+            return Err(IpcFormatError::UnsupportedCmifVersion { version });
+        }
+        let reserved = u16::from_le_bytes([cmif[6], cmif[7]]);
+        if reserved != 0 {
+            return Err(IpcFormatError::InvalidCmifReservedField { value: reserved });
+        }
+        let result_code = u32::from_le_bytes([cmif[8], cmif[9], cmif[10], cmif[11]]);
+        let interface_id = u32::from_le_bytes([cmif[12], cmif[13], cmif[14], cmif[15]]);
+        let mut output_objects = Vec::new();
+        output_objects
+            .try_reserve_exact(object_count)
+            .map_err(|_| IpcFormatError::OffsetOverflow)?;
+        for index in 0..object_count {
+            let offset = object_start
+                .checked_add(index.checked_mul(4).ok_or(IpcFormatError::OffsetOverflow)?)
+                .ok_or(IpcFormatError::OffsetOverflow)?;
+            output_objects.push(read_u32(raw, offset)?);
+        }
+        Ok(Self {
+            result_code,
+            interface_id,
+            output_parameters: raw
+                .get(32..object_start)
+                .ok_or(IpcFormatError::InvalidDomainRawSize {
+                    declared: object_bytes,
+                    available: raw.len().saturating_sub(32),
+                })?,
+            output_objects,
+        })
+    }
+}
+
+/// Encodes a CMIF DomainOutHeader prefix.
+pub fn encode_cmif_domain_reply_header(object_count: u32) -> [u8; 16] {
+    let mut output = [0_u8; 16];
+    output[0..4].copy_from_slice(&object_count.to_le_bytes());
+    output
+}
+
 /// Rewrites the 39-bit address in a validated HIPC pointer descriptor.
 ///
 /// The pointer size and receive-list index are preserved.
@@ -795,8 +887,9 @@ pub fn encode_cmif_reply_header(version: u16, result: u32, interface_id: u32) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        CMIF_REQUEST_SIGNATURE, CmifDomainRequestKind, CmifRequest, HIPC_MESSAGE_BUFFER_SIZE,
-        HipcMessage, IpcFormatError, MapDescriptorKind, rewrite_map_descriptor_address,
+        CMIF_REQUEST_SIGNATURE, CmifDomainRequestKind, CmifDomainResponse, CmifRequest,
+        HIPC_MESSAGE_BUFFER_SIZE, HipcMessage, IpcFormatError, MapDescriptorKind,
+        encode_cmif_domain_reply_header, rewrite_map_descriptor_address,
         rewrite_pointer_descriptor_address,
     };
 
@@ -893,6 +986,43 @@ mod tests {
         assert_eq!(reparsed.map_descriptors[1].address, rewritten);
         assert_eq!(reparsed.map_descriptors[1].size, size);
         assert_eq!(reparsed.map_descriptors[1].transfer_attributes, 2);
+    }
+
+    #[test]
+    fn parses_domain_out_objects_and_cmif_response() {
+        let mut raw = vec![0_u8; 40];
+        raw[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        raw[16..20].copy_from_slice(b"SFCO");
+        raw[20..22].copy_from_slice(&1_u16.to_le_bytes());
+        raw[24..28].copy_from_slice(&0x1234_u32.to_le_bytes());
+        raw[28..32].copy_from_slice(&0x5678_u32.to_le_bytes());
+        raw[32..36].copy_from_slice(&7_u32.to_le_bytes());
+        raw[36..40].copy_from_slice(&9_u32.to_le_bytes());
+        let response = CmifDomainResponse::parse(&raw).expect("parse domain response");
+        assert_eq!(response.result_code, 0x1234);
+        assert_eq!(response.interface_id, 0x5678);
+        assert!(response.output_parameters.is_empty());
+        assert_eq!(response.output_objects, vec![7, 9]);
+        assert_eq!(encode_cmif_domain_reply_header(2), raw[0..16]);
+    }
+
+    #[test]
+    fn rejects_domain_response_reserved_and_truncated_object_fields() {
+        let mut raw = vec![0_u8; 36];
+        raw[16..20].copy_from_slice(b"SFCO");
+        raw[20..22].copy_from_slice(&1_u16.to_le_bytes());
+        raw[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        raw[4] = 1;
+        assert!(matches!(
+            CmifDomainResponse::parse(&raw),
+            Err(IpcFormatError::InvalidCmifReservedField { .. })
+        ));
+        raw[4] = 0;
+        raw[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(matches!(
+            CmifDomainResponse::parse(&raw),
+            Err(IpcFormatError::InvalidDomainRawSize { .. })
+        ));
     }
 
     #[test]
