@@ -3293,7 +3293,10 @@ mod tests {
             super::DEFAULT_HEAP_BASE
         );
         assert_eq!(u64::from_le_bytes(info[8..16].try_into()?), 0x1000);
-        assert_eq!(u32::from_le_bytes(info[16..20].try_into()?), 0x037E_BD05);
+        assert_eq!(u32::from_le_bytes(info[16..20].try_into()?), 0x05);
+        let mut page_info = [0_u8; 4];
+        memory.read(0x1000, &mut page_info)?;
+        assert_eq!(page_info, [0; 4]);
         assert_eq!(u32::from_le_bytes(info[20..24].try_into()?), 0x08);
         assert_eq!(u32::from_le_bytes(info[24..28].try_into()?), 1);
         Ok(())
