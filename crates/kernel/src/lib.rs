@@ -39,6 +39,8 @@ pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
 pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
 /// Horizon SVC number: create a transfer-memory object.
 pub const SVC_CREATE_TRANSFER_MEMORY: u16 = 0x15;
+/// Horizon SVC number: close a kernel object handle.
+pub const SVC_CLOSE_HANDLE: u16 = 0x16;
 /// Horizon SVC number: query memory metadata.
 pub const SVC_QUERY_MEMORY: u16 = 0x06;
 /// Horizon SVC number: create a shared-memory object.
@@ -1108,7 +1110,7 @@ impl Kernel {
                     } else if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
                         .filter(|_| raw_permissions <= 7)
                     {
-                        memory.map_shared_memory(address, &shared, permissions)
+                        memory.map_shared_memory_as_owner(address, &shared, permissions)
                             .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
                     } else {
                         0xD801
@@ -1140,7 +1142,6 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_CREATE_TRANSFER_MEMORY => {
-                let output_handle_address = cpu.register(0).unwrap_or_default();
                 let address = cpu.register(1).unwrap_or_default();
                 let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
@@ -1151,13 +1152,10 @@ impl Kernel {
                     .filter(|_| raw_permissions <= 7)
                 {
                     match self.create_transfer_memory(memory, address, size, permissions) {
-                        Ok(handle) => match memory.write_u32(output_handle_address, handle.raw()) {
-                            Ok(()) => RESULT_SUCCESS,
-                            Err(error) => {
-                                self.transfer_memories.remove(&handle);
-                                Self::memory_result_code(&error)
-                            }
-                        },
+                        Ok(handle) => {
+                            cpu.set_register(1, u64::from(handle.raw()))?;
+                            RESULT_SUCCESS
+                        }
                         Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
                         Err(_) => RESULT_INVALID_MEMORY_STATE,
                     }
@@ -1168,13 +1166,9 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_CREATE_SHARED_MEMORY => {
-                let output_handle_address = cpu.register(0).unwrap_or_default();
                 let size = usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
                 let owner_raw = cpu.register(2).unwrap_or_default() as u32;
                 let remote_raw = cpu.register(3).unwrap_or_default() as u32;
-                let Some(memory) = memory.as_deref_mut() else {
-                    return Err(KernelError::MemoryUnavailable);
-                };
                 let owner = MemoryPermissions::from_bits(owner_raw as u8)
                     .filter(|_| owner_raw <= 7);
                 let remote = MemoryPermissions::from_bits(remote_raw as u8)
@@ -1182,13 +1176,10 @@ impl Kernel {
                 let result = match (owner, remote) {
                     (Some(owner_permissions), Some(remote_permissions)) => {
                         match self.create_shared_memory(size, owner_permissions, remote_permissions) {
-                            Ok(handle) => match memory.write_u32(output_handle_address, handle.raw()) {
-                                Ok(()) => RESULT_SUCCESS,
-                                Err(error) => {
-                                    self.shared_memories.remove(&handle);
-                                    Self::memory_result_code(&error)
-                                }
-                            },
+                            Ok(handle) => {
+                                cpu.set_register(1, u64::from(handle.raw()))?;
+                                RESULT_SUCCESS
+                            }
                             Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
                             Err(_) => RESULT_INVALID_MEMORY_STATE,
                         }
@@ -1297,6 +1288,36 @@ impl Kernel {
                     }
                     Err(error) => return Err(error),
                 }
+                Ok(SvcAction::Returned)
+            }
+            SVC_CLOSE_HANDLE => {
+                let raw_handle = cpu.register(0).unwrap_or_default() as u32;
+                let handle = MemoryHandle(raw_handle);
+                let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
+                    let Some(memory) = memory.as_deref_mut() else {
+                        return Err(KernelError::MemoryUnavailable);
+                    };
+                    match memory.release_transfer_memory(&transfer) {
+                        Ok(()) => {
+                            self.transfer_memories.remove(&handle);
+                            RESULT_SUCCESS
+                        }
+                        Err(error) => Self::memory_result_code(&error),
+                    }
+                } else if let Some(shared) = self.shared_memories.get(&handle) {
+                    if shared.mapping_count() != 0 {
+                        RESULT_INVALID_STATE
+                    } else {
+                        self.shared_memories.remove(&handle);
+                        RESULT_SUCCESS
+                    }
+                } else if self.events.get(&EventHandle(raw_handle)).is_some_and(|event| event.waiters.is_empty()) {
+                    self.events.remove(&EventHandle(raw_handle));
+                    RESULT_SUCCESS
+                } else {
+                    RESULT_INVALID_HANDLE
+                };
+                cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             SVC_RESET_SIGNAL => {
@@ -1950,13 +1971,14 @@ impl Kernel {
 
     fn create_transfer_memory(
         &mut self,
-        memory: &GuestMemory,
+        memory: &mut GuestMemory,
         address: u64,
         size: usize,
         permissions: MemoryPermissions,
     ) -> Result<MemoryHandle, KernelError> {
-        let object = memory.create_transfer_memory(address, size, permissions)?;
+        // Reserve the kernel handle before changing the source range's state.
         let handle = MemoryHandle(self.allocate_handle()?);
+        let object = memory.create_transfer_memory(address, size, permissions)?;
         self.transfer_memories.insert(handle, object);
         Ok(handle)
     }
