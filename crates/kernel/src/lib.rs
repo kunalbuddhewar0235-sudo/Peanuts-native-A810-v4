@@ -10216,9 +10216,9 @@ mod hipc_transport_tests {
         let domain_reply = super::ipc::CmifDomainResponse::parse(returned_hipc.raw_data)?;
         assert_eq!(domain_reply.result_code, 0);
         assert_eq!(domain_reply.output_objects, vec![child_object]);
-        assert!(kernel.domain_object_exists(server_session, child_object));
 
         kernel.set_current_process(server_process)?;
+        assert!(kernel.domain_object_exists(server_session, child_object));
         kernel.release_domain_object(server_session, child_object)?;
         assert!(!kernel.domain_object_exists(server_session, child_object));
         assert!(kernel.domain_object_exists(server_session, 1));
