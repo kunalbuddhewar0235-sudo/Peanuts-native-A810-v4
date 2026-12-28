@@ -562,12 +562,8 @@ impl<'a> CmifRequest<'a> {
             if reserved != 0 {
                 return Err(IpcFormatError::InvalidCmifReservedField { value: reserved });
             }
-            let method_id = u32::from_le_bytes([
-                header[8], header[9], header[10], header[11],
-            ]);
-            let token = u32::from_le_bytes([
-                header[12], header[13], header[14], header[15],
-            ]);
+            let method_id = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+            let token = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
             return Ok(Self {
                 version,
                 method_id,
@@ -643,12 +639,12 @@ impl<'a> CmifRequest<'a> {
                 available: raw.len().saturating_sub(inner_start),
             });
         }
-        let inner = raw
-            .get(inner_start..inner_end)
-            .ok_or(IpcFormatError::InvalidDomainRawSize {
-                declared: inner_raw_size,
-                available: raw.len().saturating_sub(inner_start),
-            })?;
+        let inner =
+            raw.get(inner_start..inner_end)
+                .ok_or(IpcFormatError::InvalidDomainRawSize {
+                    declared: inner_raw_size,
+                    available: raw.len().saturating_sub(inner_start),
+                })?;
         let signature = u32::from_le_bytes([inner[0], inner[1], inner[2], inner[3]]);
         if signature != CMIF_REQUEST_SIGNATURE {
             return Err(IpcFormatError::InvalidCmifSignature { actual: signature });
@@ -663,10 +659,8 @@ impl<'a> CmifRequest<'a> {
                 value: cmif_reserved,
             });
         }
-        let method_id =
-            u32::from_le_bytes([inner[8], inner[9], inner[10], inner[11]]);
-        let inner_token =
-            u32::from_le_bytes([inner[12], inner[13], inner[14], inner[15]]);
+        let method_id = u32::from_le_bytes([inner[8], inner[9], inner[10], inner[11]]);
+        let inner_token = u32::from_le_bytes([inner[12], inner[13], inner[14], inner[15]]);
         let mut domain_input_objects = Vec::new();
         domain_input_objects
             .try_reserve_exact(input_object_count)
@@ -918,7 +912,8 @@ mod tests {
             message[8..16].copy_from_slice(&bytes[0..8]);
             message[16..20].copy_from_slice(&CMIF_REQUEST_SIGNATURE.to_le_bytes());
             message
-        }).expect("parse rewritten pointer descriptor");
+        })
+        .expect("parse rewritten pointer descriptor");
         assert_eq!(parsed.pointer_descriptors[0].address, target);
         assert_eq!(parsed.pointer_descriptors[0].size, 8);
         assert_eq!(parsed.pointer_descriptors[0].index, 5);
@@ -941,7 +936,10 @@ mod tests {
         let parsed_hipc = HipcMessage::parse(&invoke).expect("parse domain HIPC");
         let parsed = CmifRequest::parse(&parsed_hipc).expect("parse domain invoke");
         assert!(parsed.is_domain);
-        assert_eq!(parsed.domain_request_kind, Some(CmifDomainRequestKind::InvokeMethod));
+        assert_eq!(
+            parsed.domain_request_kind,
+            Some(CmifDomainRequestKind::InvokeMethod)
+        );
         assert_eq!(parsed.domain_object_id, Some(7));
         assert_eq!(parsed.method_id, 0x44);
         assert_eq!(parsed.domain_input_objects, vec![0x99]);
@@ -953,7 +951,10 @@ mod tests {
         release[20..24].copy_from_slice(&7_u32.to_le_bytes());
         let parsed_hipc = HipcMessage::parse(&release).expect("parse domain release HIPC");
         let parsed = CmifRequest::parse(&parsed_hipc).expect("parse domain release");
-        assert_eq!(parsed.domain_request_kind, Some(CmifDomainRequestKind::Release));
+        assert_eq!(
+            parsed.domain_request_kind,
+            Some(CmifDomainRequestKind::Release)
+        );
         assert_eq!(parsed.domain_object_id, Some(7));
         assert_eq!(parsed.method_id, 0);
     }

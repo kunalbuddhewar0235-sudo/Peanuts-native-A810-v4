@@ -3454,7 +3454,9 @@ impl Kernel {
         }
     }
 
-    fn ipc_receive_list_spec(hipc: &ipc::HipcMessage<'_>) -> Result<IpcReceiveListSpec, KernelError> {
+    fn ipc_receive_list_spec(
+        hipc: &ipc::HipcMessage<'_>,
+    ) -> Result<IpcReceiveListSpec, KernelError> {
         let expected_entries = match hipc.receive_list_count {
             0 | 1 => 0,
             2 => 1,
@@ -3488,9 +3490,9 @@ impl Kernel {
             return Ok(());
         }
         let size_u64 = u64::try_from(size).map_err(|_| KernelError::AllocationFailed)?;
-        let end = address.checked_add(size_u64).ok_or(
-            KernelError::IpcPointerBufferOutOfRange { address, size },
-        )?;
+        let end = address
+            .checked_add(size_u64)
+            .ok_or(KernelError::IpcPointerBufferOutOfRange { address, size })?;
         if end > memory.guest_size() {
             return Err(KernelError::IpcPointerBufferOutOfRange { address, size });
         }
@@ -3558,8 +3560,8 @@ impl Kernel {
                 if end > buffer_end || end <= address {
                     return Err(KernelError::IpcPointerReceiveListExhausted { size });
                 }
-                *pointer_key = usize::try_from(end - base)
-                    .map_err(|_| KernelError::AllocationFailed)?;
+                *pointer_key =
+                    usize::try_from(end - base).map_err(|_| KernelError::AllocationFailed)?;
                 Ok(address)
             }
             2 => {
@@ -3581,8 +3583,8 @@ impl Kernel {
                 if end > buffer_end || end <= address {
                     return Err(KernelError::IpcPointerReceiveListExhausted { size });
                 }
-                *pointer_key = usize::try_from(end - base)
-                    .map_err(|_| KernelError::AllocationFailed)?;
+                *pointer_key =
+                    usize::try_from(end - base).map_err(|_| KernelError::AllocationFailed)?;
                 Ok(address)
             }
             count => {
@@ -3703,7 +3705,12 @@ impl Kernel {
                     .map_err(|_| KernelError::AllocationFailed)?;
                 original.resize(size, 0);
                 server_memory.read(destination, &mut original)?;
-                planned.push((buffer.descriptor, destination, original, buffer.input_data.clone()));
+                planned.push((
+                    buffer.descriptor,
+                    destination,
+                    original,
+                    buffer.input_data.clone(),
+                ));
             } else {
                 planned.push((buffer.descriptor, destination, Vec::new(), Vec::new()));
             }
@@ -4557,17 +4564,14 @@ impl Kernel {
                     return Err(error);
                 }
             };
-            let mut pointer_writes = match Self::collect_ipc_pointer_outputs(
-                &request,
-                &mut response,
-                memory,
-            ) {
-                Ok(writes) => writes,
-                Err(error) => {
-                    self.sessions[session_index].active_request = Some(request);
-                    return Err(error);
-                }
-            };
+            let mut pointer_writes =
+                match Self::collect_ipc_pointer_outputs(&request, &mut response, memory) {
+                    Ok(writes) => writes,
+                    Err(error) => {
+                        self.sessions[session_index].active_request = Some(request);
+                        return Err(error);
+                    }
+                };
             buffer_writes
                 .try_reserve(pointer_writes.len())
                 .map_err(|_| KernelError::AllocationFailed)?;
@@ -9336,7 +9340,8 @@ mod hipc_transport_tests {
         message[0..4].copy_from_slice(&(1_u32 << 16).to_le_bytes());
         let header1 = 4_u32 | (u32::from(receive_list_count) << 10);
         message[4..8].copy_from_slice(&header1.to_le_bytes());
-        let tag = (u32::from(pointer_size) << 16) | ((pointer_address >> 32) as u32 & 0xF) << 12
+        let tag = (u32::from(pointer_size) << 16)
+            | ((pointer_address >> 32) as u32 & 0xF) << 12
             | (((pointer_address >> 36) as u32 & 0x7) << 6);
         message[8..12].copy_from_slice(&tag.to_le_bytes());
         message[12..16].copy_from_slice(&(pointer_address as u32).to_le_bytes());
