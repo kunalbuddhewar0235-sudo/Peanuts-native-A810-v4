@@ -8294,9 +8294,9 @@ mod session_resource_limit_tests {
 #[cfg(test)]
 mod hipc_transport_tests {
     use super::{
-        Aarch64Cpu, Kernel, ProcessId, RESULT_SUCCESS, RESULT_TIMEOUT, SVC_ACCEPT_SESSION,
-        SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE,
-        MemoryHandle, SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
+        Aarch64Cpu, Kernel, MemoryHandle, ProcessId, RESULT_SUCCESS, RESULT_TIMEOUT,
+        SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT,
+        SVC_REPLY_AND_RECEIVE, SVC_SEND_SYNC_REQUEST, ThreadCreateInfo,
     };
     use std::error::Error;
     use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
@@ -8475,12 +8475,8 @@ mod hipc_transport_tests {
             MemoryPermissions::ALL,
             MemoryPermissions::READ,
         )?;
-        let request = cmif_message_with_handles(
-            b"SFCI",
-            0x2A,
-            copy_handle.raw(),
-            move_handle.raw(),
-        );
+        let request =
+            cmif_message_with_handles(b"SFCI", 0x2A, copy_handle.raw(), move_handle.raw());
         client_memory.write(0x2000, &request)?;
         client_cpu.set_register(0, u64::from(client_session))?;
         assert_eq!(
