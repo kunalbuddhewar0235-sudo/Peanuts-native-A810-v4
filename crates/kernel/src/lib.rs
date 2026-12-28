@@ -9995,7 +9995,7 @@ mod session_resource_limit_tests {
 #[cfg(test)]
 mod hipc_transport_tests {
     use super::{
-        Aarch64Cpu, Kernel, MemoryHandle, ProcessId, RESULT_INTERRUPTED, RESULT_SUCCESS,
+        Aarch64Cpu, Kernel, KernelError, MemoryHandle, ProcessId, RESULT_INTERRUPTED, RESULT_SUCCESS,
         RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT,
         SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER,
         SVC_SEND_SYNC_REQUEST, SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION,
