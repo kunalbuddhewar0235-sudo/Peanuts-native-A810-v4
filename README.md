@@ -19,7 +19,7 @@ The workspace has executable guest-memory, AArch64 interpreter, and early Horizo
 - Modeled Uncached and PermissionLocked attributes, and a contiguous region query over matching page metadata.
 - Shared physical-frame backing: MapMemory/UnmapMemory creates coherent virtual aliases without copying page contents; partial unmapping is supported.
 - Handle-backed SharedMemory objects can be mapped into separate guest address spaces with shared physical-page coherence and separate creator/remote permission masks. Backing bytes remain sparse until first write; mappings hold object references until unmap/address-space teardown.
-- CreateTransferMemory (0x15) retains existing physical pages, reprotects the source range to the requested non-executable permission, and sets the borrowed-memory attribute. CloseHandle (0x16) restores original permissions and clears that attribute when the transfer-memory handle is closed.
+- CreateTransferMemory (0x15) retains existing physical pages, reprotects the source range to the requested non-executable permission, and sets the borrowed-memory attribute. MapTransferMemory/UnmapTransferMemory (0x51/0x52) map the same backing into another address space with the exact creation size and permissions. CloseHandle (0x16) restores original source permissions and clears the attribute after all mappings are removed.
 - Little-endian byte, halfword, word, and doubleword access.
 
 ### AArch64 interpreter
@@ -30,7 +30,7 @@ The workspace has executable guest-memory, AArch64 interpreter, and early Horizo
 ### Horizon kernel foundation
 Implemented SVC dispatch currently includes:
 - Process/memory: SetHeapSize (0x01), SetMemoryPermission (0x02), SetMemoryAttribute (0x03), MapMemory (0x04), UnmapMemory (0x05), QueryMemory (0x06), ExitProcess (0x07).
-- Memory objects: MapSharedMemory (0x13), UnmapSharedMemory (0x14), CreateTransferMemory (0x15), CloseHandle (0x16), CreateSharedMemory (0x50). CreateSharedMemory and CreateTransferMemory return handles in W1.
+- Memory objects: MapSharedMemory (0x13), UnmapSharedMemory (0x14), CreateTransferMemory (0x15), CloseHandle (0x16), CreateSharedMemory (0x50), MapTransferMemory (0x51), UnmapTransferMemory (0x52). CreateSharedMemory and CreateTransferMemory return handles in W1.
 - Threads: CreateThread (0x08), StartThread (0x09), ExitThread (0x0A), SleepThread (0x0B), GetThreadPriority (0x0C), SetThreadPriority (0x0D), GetThreadCoreMask (0x0E), SetThreadCoreMask (0x0F), GetCurrentProcessorNumber (0x10).
 - Events/synchronization: SignalEvent (0x11), ClearEvent (0x12), ResetSignal (0x17), WaitSynchronization (0x18), CancelSynchronization (0x19), ArbitrateLock (0x1A), ArbitrateUnlock (0x1B), WaitProcessWideKeyAtomic (0x1C), SignalProcessWideKey (0x1D).
 - Priority/FIFO runnable-thread scheduling with core-affinity filtering, monotonic sleep deadlines, thread lifecycle states, manual/auto-reset events, FIFO/priority mutex hand-off, address-arbitration wait queues, process-wide condition-key wait queues, mutex reacquisition on signal/timeout, and event cancellation.
