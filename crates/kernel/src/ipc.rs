@@ -280,7 +280,8 @@ impl<'a> CmifRequest<'a> {
             (0_usize, false, None, raw.len())
         } else {
             if raw.len() < 32 {
-                return Err(IpcFormatError::TruncatedCmifHeader);
+                let actual = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                return Err(IpcFormatError::InvalidCmifSignature { actual });
             }
             let kind = raw[0];
             if kind != 1 {
