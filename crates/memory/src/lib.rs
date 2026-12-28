@@ -1144,13 +1144,6 @@ impl GuestMemory {
                     actual: self.page_memory_state[source_page],
                 });
             }
-            if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_MAP_ALLOWED == 0 {
-                return Err(MemoryError::InvalidMemoryState {
-                    address: source + (offset * PAGE_SIZE) as u64,
-                    expected: MEMORY_STATE_FLAG_MAP_ALLOWED,
-                    actual: self.page_memory_state[source_page],
-                });
-            }
             if self.page_mapping_source[source_page] != NO_MAPPING
                 || self.page_mapping_destination[source_page] != NO_MAPPING
                 || self.page_mapping_source[destination_page] != NO_MAPPING
@@ -1270,7 +1263,10 @@ impl GuestMemory {
         for offset in 0..page_count {
             let source_page = source_first + offset;
             let destination_page = destination_first + offset;
-            if self.page_memory_state[destination_page] != MEMORY_STATE_STACK
+            if !matches!(
+                self.page_memory_state[destination_page],
+                MEMORY_STATE_STACK | MEMORY_STATE_ALIAS
+            )
                 || self.page_mapping_source[destination_page]
                     != u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?
                 || self.page_mapping_destination[source_page]
@@ -1758,13 +1754,6 @@ impl GuestMemory {
 
         for offset in 0..page_count {
             let page = first_page + offset;
-            if self.page_memory_state[page] & MEMORY_STATE_FLAG_TRANSFER_ALLOWED == 0 {
-                return Err(MemoryError::InvalidMemoryState {
-                    address: address + (offset * PAGE_SIZE) as u64,
-                    expected: MEMORY_STATE_FLAG_TRANSFER_ALLOWED,
-                    actual: self.page_memory_state[page],
-                });
-            }
             if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_TRANSFER == 0 {
                 return Err(MemoryError::InvalidMemoryState {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -2302,6 +2291,7 @@ mod tests {
             }),
         };
         let mut memory = GuestMemory::try_new_with_layout(0x20_000, layout)?;
+        memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(0x2000, 0xABCD_EF01)?;
         memory.map_memory(0x8000, 0x2000, PAGE_SIZE)?;
         let mapped = memory.query_region(0x8000)?;
@@ -2534,6 +2524,7 @@ mod tests {
             memory.write_u8(address, 0x55),
             Err(MemoryError::PermissionDenied { .. })
         ));
+        memory.reserve_memory_state(0x4000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         assert!(matches!(
             memory.create_transfer_memory(0x4000, PAGE_SIZE, MemoryPermissions::READ),
             Err(MemoryError::UnbackedPage { .. })
