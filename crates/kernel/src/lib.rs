@@ -10,8 +10,8 @@ use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
 use switch1_memory::{
-    GuestMemory, MemoryError, MemoryPermissions, SharedMemory, TransferMemory,
-    MEMORY_STATE_HEAP, MAX_GUEST_ADDRESS_SPACE,
+    GuestMemory, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_HEAP, MemoryError, MemoryPermissions,
+    SharedMemory, TransferMemory,
 };
 
 /// Horizon SVC number: create a thread.
@@ -211,7 +211,9 @@ impl ProcessId {
     }
 
     /// Returns the raw process identity.
-    pub const fn raw(self) -> u64 { self.0 }
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 /// Rights carried by a process-local memory-object handle.
@@ -231,7 +233,9 @@ impl MemoryHandleRights {
     pub const ALL: Self = Self(15);
 
     /// Returns the raw right bits.
-    pub const fn bits(self) -> u8 { self.0 }
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
 
     const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -288,10 +292,14 @@ impl KernelProcess {
     }
 
     /// Returns the process identity.
-    pub const fn id(&self) -> ProcessId { self.id }
+    pub const fn id(&self) -> ProcessId {
+        self.id
+    }
 
     /// Returns the configured memory resource limit.
-    pub const fn memory_limit_bytes(&self) -> u64 { self.memory_limit_bytes }
+    pub const fn memory_limit_bytes(&self) -> u64 {
+        self.memory_limit_bytes
+    }
 
     /// Returns logical memory owned by this process, plus remote mappings.
     pub const fn memory_usage_bytes(&self) -> u64 {
@@ -301,16 +309,24 @@ impl KernelProcess {
     }
 
     /// Returns the number of process-local memory-object handles.
-    pub fn memory_handle_count(&self) -> usize { self.handles.len() }
+    pub fn memory_handle_count(&self) -> usize {
+        self.handles.len()
+    }
 
     /// Returns the process heap base and currently committed size.
-    pub const fn heap(&self) -> (u64, u64) { (self.heap_base, self.heap_size) }
+    pub const fn heap(&self) -> (u64, u64) {
+        (self.heap_base, self.heap_size)
+    }
 
     /// Returns whether this process has exited.
-    pub const fn is_exited(&self) -> bool { self.exited }
+    pub const fn is_exited(&self) -> bool {
+        self.exited
+    }
 
     /// Returns the number of active memory mappings owned by this process.
-    pub fn memory_mapping_count(&self) -> usize { self.mappings.len() }
+    pub fn memory_mapping_count(&self) -> usize {
+        self.mappings.len()
+    }
 }
 
 #[derive(Clone)]
@@ -547,10 +563,16 @@ impl fmt::Display for KernelError {
                 "process memory request {requested} exceeds its {limit}-byte limit"
             ),
             Self::InvalidMemoryHandle { handle } => {
-                write!(f, "memory handle {handle:#x} does not exist in this process")
+                write!(
+                    f,
+                    "memory handle {handle:#x} does not exist in this process"
+                )
             }
             Self::MemoryHandleRightsViolation { handle } => {
-                write!(f, "memory handle {handle:#x} does not grant the requested right")
+                write!(
+                    f,
+                    "memory handle {handle:#x} does not grant the requested right"
+                )
             }
             Self::MemoryObjectBusy { handle } => {
                 write!(f, "memory object handle {handle:#x} is still in use")
@@ -628,7 +650,10 @@ impl Kernel {
         Self {
             threads: BTreeMap::new(),
             events: BTreeMap::new(),
-            processes: vec![KernelProcess::new(ProcessId(1), DEFAULT_PROCESS_MEMORY_LIMIT)],
+            processes: vec![KernelProcess::new(
+                ProcessId(1),
+                DEFAULT_PROCESS_MEMORY_LIMIT,
+            )],
             shared_memories: Vec::new(),
             transfer_memories: Vec::new(),
             arbitration_waiters: Vec::new(),
@@ -649,7 +674,9 @@ impl Kernel {
 
     /// Looks up a process resource table.
     pub fn process(&self, id: ProcessId) -> Result<&KernelProcess, KernelError> {
-        self.processes.iter().find(|process| process.id == id)
+        self.processes
+            .iter()
+            .find(|process| process.id == id)
             .ok_or(KernelError::InvalidProcessId { id: id.raw() })
     }
 
@@ -668,8 +695,11 @@ impl Kernel {
                 limit: MAX_GUEST_ADDRESS_SPACE,
             });
         }
-        self.processes.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
-        self.processes.push(KernelProcess::new(id, memory_limit_bytes));
+        self.processes
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.processes
+            .push(KernelProcess::new(id, memory_limit_bytes));
         Ok(())
     }
 
@@ -678,12 +708,16 @@ impl Kernel {
         if id == self.current_process_id {
             return Err(KernelError::ProcessBusy { id: id.raw() });
         }
-        let index = self.processes.iter().position(|process| process.id == id)
+        let index = self
+            .processes
+            .iter()
+            .position(|process| process.id == id)
             .ok_or(KernelError::InvalidProcessId { id: id.raw() })?;
         let process = &self.processes[index];
-        let has_live_thread = self.threads.values().any(|thread| {
-            thread.process_id == id && thread.state != ThreadState::Terminated
-        });
+        let has_live_thread = self
+            .threads
+            .values()
+            .any(|thread| thread.process_id == id && thread.state != ThreadState::Terminated);
         if !process.handles.is_empty()
             || !process.mappings.is_empty()
             || process.heap_size != 0
@@ -714,53 +748,88 @@ impl Kernel {
         destination_process: ProcessId,
         source_handle: MemoryHandle,
     ) -> Result<MemoryHandle, KernelError> {
-        let source_index = self.processes.iter().position(|process| process.id == source_process)
-            .ok_or(KernelError::InvalidProcessId { id: source_process.raw() })?;
-        let destination_index = self.processes.iter().position(|process| process.id == destination_process)
-            .ok_or(KernelError::InvalidProcessId { id: destination_process.raw() })?;
-        let entry = self.processes[source_index].handles.iter()
+        let source_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == source_process)
+            .ok_or(KernelError::InvalidProcessId {
+                id: source_process.raw(),
+            })?;
+        let destination_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == destination_process)
+            .ok_or(KernelError::InvalidProcessId {
+                id: destination_process.raw(),
+            })?;
+        let entry = self.processes[source_index]
+            .handles
+            .iter()
             .find(|entry| entry.handle == source_handle)
             .copied()
-            .ok_or(KernelError::InvalidMemoryHandle { handle: source_handle.raw() })?;
+            .ok_or(KernelError::InvalidMemoryHandle {
+                handle: source_handle.raw(),
+            })?;
         if !entry.rights.contains(MemoryHandleRights::DUPLICATE) {
             return Err(KernelError::MemoryHandleRightsViolation {
                 handle: source_handle.raw(),
             });
         }
-        self.processes[destination_index].handles
+        self.processes[destination_index]
+            .handles
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
         let handle = MemoryHandle(self.allocate_handle()?);
         match entry.object {
             ProcessMemoryObject::Shared(id) => {
-                let object = self.shared_memories.iter_mut().find(|object| object.id == id)
-                    .ok_or(KernelError::InvalidMemoryHandle { handle: source_handle.raw() })?;
-                object.handle_count = object.handle_count.checked_add(1)
+                let object = self
+                    .shared_memories
+                    .iter_mut()
+                    .find(|object| object.id == id)
+                    .ok_or(KernelError::InvalidMemoryHandle {
+                        handle: source_handle.raw(),
+                    })?;
+                object.handle_count = object
+                    .handle_count
+                    .checked_add(1)
                     .ok_or(KernelError::HandleSpaceExhausted)?;
             }
             ProcessMemoryObject::Transfer(id) => {
-                let object = self.transfer_memories.iter_mut().find(|object| object.id == id)
-                    .ok_or(KernelError::InvalidMemoryHandle { handle: source_handle.raw() })?;
-                object.handle_count = object.handle_count.checked_add(1)
+                let object = self
+                    .transfer_memories
+                    .iter_mut()
+                    .find(|object| object.id == id)
+                    .ok_or(KernelError::InvalidMemoryHandle {
+                        handle: source_handle.raw(),
+                    })?;
+                object.handle_count = object
+                    .handle_count
+                    .checked_add(1)
                     .ok_or(KernelError::HandleSpaceExhausted)?;
             }
         }
-        self.processes[destination_index].handles.push(ProcessMemoryHandle {
-            handle,
-            object: entry.object,
-            rights: entry.rights,
-        });
+        self.processes[destination_index]
+            .handles
+            .push(ProcessMemoryHandle {
+                handle,
+                object: entry.object,
+                rights: entry.rights,
+            });
         Ok(handle)
     }
 
-    fn reserve_process_mapping_record(
-        &mut self,
-        process_id: ProcessId,
-    ) -> Result<(), KernelError> {
-        let process = self.processes.iter_mut()
+    fn reserve_process_mapping_record(&mut self, process_id: ProcessId) -> Result<(), KernelError> {
+        let process = self
+            .processes
+            .iter_mut()
             .find(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        process.mappings.try_reserve(1).map_err(|_| KernelError::AllocationFailed)
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        process
+            .mappings
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)
     }
 
     fn record_process_mapping(
@@ -770,10 +839,18 @@ impl Kernel {
         address: u64,
         size: u64,
     ) -> Result<(), KernelError> {
-        let process = self.processes.iter_mut()
+        let process = self
+            .processes
+            .iter_mut()
             .find(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        process.mappings.push(ProcessMemoryMapping { object, address, size });
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        process.mappings.push(ProcessMemoryMapping {
+            object,
+            address,
+            size,
+        });
         Ok(())
     }
 
@@ -784,10 +861,16 @@ impl Kernel {
         address: u64,
         size: u64,
     ) -> Result<(), KernelError> {
-        let process = self.processes.iter_mut()
+        let process = self
+            .processes
+            .iter_mut()
             .find(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        let index = process.mappings.iter()
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        let index = process
+            .mappings
+            .iter()
             .position(|mapping| {
                 mapping.object == object && mapping.address == address && mapping.size == size
             })
@@ -801,9 +884,15 @@ impl Kernel {
         process_id: ProcessId,
         object: ProcessMemoryObject,
     ) -> bool {
-        self.processes.iter()
+        self.processes
+            .iter()
             .find(|process| process.id == process_id)
-            .is_some_and(|process| process.mappings.iter().any(|mapping| mapping.object == object))
+            .is_some_and(|process| {
+                process
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.object == object)
+            })
     }
 
     fn process_handle_entry(
@@ -813,11 +902,17 @@ impl Kernel {
         required: MemoryHandleRights,
     ) -> Result<ProcessMemoryObject, KernelError> {
         let process = self.process(process_id)?;
-        let entry = process.handles.iter()
+        let entry = process
+            .handles
+            .iter()
             .find(|entry| entry.handle == handle)
-            .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+            .ok_or(KernelError::InvalidMemoryHandle {
+                handle: handle.raw(),
+            })?;
         if !entry.rights.contains(required) {
-            return Err(KernelError::MemoryHandleRightsViolation { handle: handle.raw() });
+            return Err(KernelError::MemoryHandleRightsViolation {
+                handle: handle.raw(),
+            });
         }
         Ok(entry.object)
     }
@@ -912,7 +1007,8 @@ impl Kernel {
     }
     /// Returns whether the process has exited.
     pub fn process_exited(&self) -> bool {
-        self.processes.iter()
+        self.processes
+            .iter()
             .find(|process| process.id == self.current_process_id)
             .is_none_or(|process| process.exited)
     }
@@ -944,9 +1040,13 @@ impl Kernel {
             .map(KernelThread::handle);
 
         if let Some(handle) = selected {
-            let process_id = self.threads.get(&handle)
+            let process_id = self
+                .threads
+                .get(&handle)
                 .map(KernelThread::process_id)
-                .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: handle.raw(),
+                })?;
             let thread = self
                 .threads
                 .get_mut(&handle)
@@ -1209,24 +1309,30 @@ impl Kernel {
 
     /// Returns a shared-memory object through the current process's handle table.
     pub fn shared_memory(&self, handle: MemoryHandle) -> Option<&SharedMemory> {
-        let object = self.process_handle_entry(
-            self.current_process_id,
-            handle,
-            MemoryHandleRights::MAP,
-        ).ok()?;
-        let ProcessMemoryObject::Shared(id) = object else { return None; };
-        self.shared_memories.iter().find(|entry| entry.id == id).map(|entry| &entry.memory)
+        let object = self
+            .process_handle_entry(self.current_process_id, handle, MemoryHandleRights::MAP)
+            .ok()?;
+        let ProcessMemoryObject::Shared(id) = object else {
+            return None;
+        };
+        self.shared_memories
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| &entry.memory)
     }
 
     /// Returns a transfer-memory object through the current process's handle table.
     pub fn transfer_memory(&self, handle: MemoryHandle) -> Option<&TransferMemory> {
-        let object = self.process_handle_entry(
-            self.current_process_id,
-            handle,
-            MemoryHandleRights::MAP,
-        ).ok()?;
-        let ProcessMemoryObject::Transfer(id) = object else { return None; };
-        self.transfer_memories.iter().find(|entry| entry.id == id).map(|entry| &entry.memory)
+        let object = self
+            .process_handle_entry(self.current_process_id, handle, MemoryHandleRights::MAP)
+            .ok()?;
+        let ProcessMemoryObject::Transfer(id) = object else {
+            return None;
+        };
+        self.transfer_memories
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| &entry.memory)
     }
 
     /// Signals an event and wakes its eligible synchronization waiters.
@@ -1267,10 +1373,16 @@ impl Kernel {
             return RESULT_INVALID_SIZE;
         }
         let process_id = self.current_process_id;
-        let Some(process_index) = self.processes.iter().position(|process| process.id == process_id) else {
+        let Some(process_index) = self
+            .processes
+            .iter()
+            .position(|process| process.id == process_id)
+        else {
             return RESULT_INVALID_MEMORY_STATE;
         };
-        let heap_base = memory.layout().heap_region
+        let heap_base = memory
+            .layout()
+            .heap_region
             .map(|range| range.base_address)
             .unwrap_or(DEFAULT_HEAP_BASE);
         let old_size = self.processes[process_index].heap_size;
@@ -1278,12 +1390,16 @@ impl Kernel {
             return RESULT_INVALID_SIZE;
         };
         if end > memory.guest_size()
-            || memory.layout().heap_region.is_some_and(|range| !range.contains(heap_base, requested))
+            || memory
+                .layout()
+                .heap_region
+                .is_some_and(|range| !range.contains(heap_base, requested))
         {
             return RESULT_INVALID_MEMORY_STATE;
         }
         let process = &self.processes[process_index];
-        let requested_usage = process.owned_memory_bytes
+        let requested_usage = process
+            .owned_memory_bytes
             .saturating_add(process.mapped_memory_bytes)
             .saturating_add(requested);
         if requested_usage > process.memory_limit_bytes {
@@ -1297,12 +1413,9 @@ impl Kernel {
             Ok(value) => value,
             Err(_) => return RESULT_INVALID_SIZE,
         };
-        if let Err(error) = memory.resize_memory_state(
-            heap_base,
-            old_length,
-            new_length,
-            MEMORY_STATE_HEAP,
-        ) {
+        if let Err(error) =
+            memory.resize_memory_state(heap_base, old_length, new_length, MEMORY_STATE_HEAP)
+        {
             return Self::memory_result_code(&error);
         }
         let process = &mut self.processes[process_index];
@@ -1498,14 +1611,19 @@ impl Kernel {
             SVC_MAP_SHARED_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let pid = self.current_process_id;
-                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::MAP)
+                let object = self
+                    .process_handle_entry(pid, handle, MemoryHandleRights::MAP)
                     .ok()
                     .and_then(|kind| match kind {
-                        ProcessMemoryObject::Shared(id) => self.shared_memories.iter()
-                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Shared(id) => self
+                            .shared_memories
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .cloned(),
                         ProcessMemoryObject::Transfer(_) => None,
                     });
                 let result = if let Some(shared) = object {
@@ -1526,17 +1644,27 @@ impl Kernel {
                             Err(_) => RESULT_INVALID_MEMORY_STATE,
                             Ok(()) => {
                                 let mapped = if is_remote {
-                                    memory.as_deref_mut()
+                                    memory
+                                        .as_deref_mut()
                                         .ok_or(KernelError::MemoryUnavailable)
-                                        .and_then(|guest| guest.map_shared_memory(
-                                            address, &shared.memory, permissions
-                                        ))
+                                        .and_then(|guest| {
+                                            guest.map_shared_memory(
+                                                address,
+                                                &shared.memory,
+                                                permissions,
+                                            )
+                                        })
                                 } else {
-                                    memory.as_deref_mut()
+                                    memory
+                                        .as_deref_mut()
                                         .ok_or(KernelError::MemoryUnavailable)
-                                        .and_then(|guest| guest.map_shared_memory_as_owner(
-                                            address, &shared.memory, permissions
-                                        ))
+                                        .and_then(|guest| {
+                                            guest.map_shared_memory_as_owner(
+                                                address,
+                                                &shared.memory,
+                                                permissions,
+                                            )
+                                        })
                                 };
                                 match mapped {
                                     Ok(()) => {
@@ -1575,13 +1703,18 @@ impl Kernel {
             SVC_UNMAP_SHARED_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let pid = self.current_process_id;
-                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::UNMAP)
+                let object = self
+                    .process_handle_entry(pid, handle, MemoryHandleRights::UNMAP)
                     .ok()
                     .and_then(|kind| match kind {
-                        ProcessMemoryObject::Shared(id) => self.shared_memories.iter()
-                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Shared(id) => self
+                            .shared_memories
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .cloned(),
                         ProcessMemoryObject::Transfer(_) => None,
                     });
                 let result = if let Some(shared) = object {
@@ -1599,14 +1732,15 @@ impl Kernel {
                         if !has_mapping {
                             RESULT_INVALID_STATE
                         } else {
-                            let unmap = memory.as_deref_mut()
+                            let unmap = memory
+                                .as_deref_mut()
                                 .ok_or(KernelError::MemoryUnavailable)
-                                .and_then(|guest| guest.unmap_shared_memory(address, &shared.memory));
+                                .and_then(|guest| {
+                                    guest.unmap_shared_memory(address, &shared.memory)
+                                });
                             match unmap {
                                 Ok(()) => {
-                                    self.remove_process_mapping(
-                                        pid, object, address, size as u64
-                                    )?;
+                                    self.remove_process_mapping(pid, object, address, size as u64)?;
                                     if shared.owner != pid {
                                         self.release_process_mapping(pid, size as u64)?;
                                     }
@@ -1625,7 +1759,8 @@ impl Kernel {
             }
             SVC_CREATE_TRANSFER_MEMORY => {
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
@@ -1640,7 +1775,9 @@ impl Kernel {
                             RESULT_SUCCESS
                         }
                         Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
-                        Err(KernelError::ProcessMemoryLimitExceeded { .. }) => RESULT_INVALID_MEMORY_STATE,
+                        Err(KernelError::ProcessMemoryLimitExceeded { .. }) => {
+                            RESULT_INVALID_MEMORY_STATE
+                        }
                         Err(_) => RESULT_INVALID_MEMORY_STATE,
                     }
                 } else {
@@ -1650,16 +1787,18 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_CREATE_SHARED_MEMORY => {
-                let size = usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
                 let owner_raw = cpu.register(2).unwrap_or_default() as u32;
                 let remote_raw = cpu.register(3).unwrap_or_default() as u32;
-                let owner = MemoryPermissions::from_bits(owner_raw as u8)
-                    .filter(|_| owner_raw <= 7);
-                let remote = MemoryPermissions::from_bits(remote_raw as u8)
-                    .filter(|_| remote_raw <= 7);
+                let owner =
+                    MemoryPermissions::from_bits(owner_raw as u8).filter(|_| owner_raw <= 7);
+                let remote =
+                    MemoryPermissions::from_bits(remote_raw as u8).filter(|_| remote_raw <= 7);
                 let result = match (owner, remote) {
                     (Some(owner_permissions), Some(remote_permissions)) => {
-                        match self.create_shared_memory(size, owner_permissions, remote_permissions) {
+                        match self.create_shared_memory(size, owner_permissions, remote_permissions)
+                        {
                             Ok(handle) => {
                                 cpu.set_register(1, u64::from(handle.raw()))?;
                                 RESULT_SUCCESS
@@ -1676,14 +1815,19 @@ impl Kernel {
             SVC_MAP_TRANSFER_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let pid = self.current_process_id;
-                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::MAP)
+                let object = self
+                    .process_handle_entry(pid, handle, MemoryHandleRights::MAP)
                     .ok()
                     .and_then(|kind| match kind {
-                        ProcessMemoryObject::Transfer(id) => self.transfer_memories.iter()
-                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Transfer(id) => self
+                            .transfer_memories
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .cloned(),
                         ProcessMemoryObject::Shared(_) => None,
                     });
                 let result = if let Some(transfer) = object {
@@ -1700,11 +1844,17 @@ impl Kernel {
                         match record_reserve.and(quota_reserve) {
                             Err(_) => RESULT_INVALID_MEMORY_STATE,
                             Ok(()) => {
-                                let mapped = memory.as_deref_mut()
+                                let mapped = memory
+                                    .as_deref_mut()
                                     .ok_or(KernelError::MemoryUnavailable)
-                                    .and_then(|guest| guest.map_transfer_memory(
-                                        address, &transfer.memory, size, permissions
-                                    ));
+                                    .and_then(|guest| {
+                                        guest.map_transfer_memory(
+                                            address,
+                                            &transfer.memory,
+                                            size,
+                                            permissions,
+                                        )
+                                    });
                                 match mapped {
                                     Ok(()) => {
                                         self.record_process_mapping(
@@ -1742,13 +1892,18 @@ impl Kernel {
             SVC_UNMAP_TRANSFER_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let pid = self.current_process_id;
-                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::UNMAP)
+                let object = self
+                    .process_handle_entry(pid, handle, MemoryHandleRights::UNMAP)
                     .ok()
                     .and_then(|kind| match kind {
-                        ProcessMemoryObject::Transfer(id) => self.transfer_memories.iter()
-                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Transfer(id) => self
+                            .transfer_memories
+                            .iter()
+                            .find(|entry| entry.id == id)
+                            .cloned(),
                         ProcessMemoryObject::Shared(_) => None,
                     });
                 let result = if let Some(transfer) = object {
@@ -1763,11 +1918,12 @@ impl Kernel {
                     if !has_mapping {
                         RESULT_INVALID_STATE
                     } else {
-                        let unmap = memory.as_deref_mut()
+                        let unmap = memory
+                            .as_deref_mut()
                             .ok_or(KernelError::MemoryUnavailable)
-                            .and_then(|guest| guest.unmap_transfer_memory(
-                                address, &transfer.memory, size
-                            ));
+                            .and_then(|guest| {
+                                guest.unmap_transfer_memory(address, &transfer.memory, size)
+                            });
                         match unmap {
                             Ok(()) => {
                                 self.remove_process_mapping(pid, object, address, size as u64)?;
@@ -1803,17 +1959,16 @@ impl Kernel {
                                 memory.write(page_info_address, &page_info)
                             }
                         })
-                        .map_or_else(
-                            |error| Self::memory_result_code(&error),
-                            |_| RESULT_SUCCESS,
-                        ),
+                        .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS),
                     Err(error) => Self::memory_result_code(&error),
                 };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
             0x07 => {
-                let process = self.processes.iter_mut()
+                let process = self
+                    .processes
+                    .iter_mut()
                     .find(|process| process.id == self.current_process_id)
                     .ok_or(KernelError::InvalidProcessId {
                         id: self.current_process_id.raw(),
@@ -1900,9 +2055,13 @@ impl Kernel {
             SVC_CLOSE_HANDLE => {
                 let raw_handle = cpu.register(0).unwrap_or_default() as u32;
                 let handle = MemoryHandle(raw_handle);
-                let has_memory_handle = self.processes.iter()
+                let has_memory_handle = self
+                    .processes
+                    .iter()
                     .find(|process| process.id == self.current_process_id)
-                    .is_some_and(|process| process.handles.iter().any(|entry| entry.handle == handle));
+                    .is_some_and(|process| {
+                        process.handles.iter().any(|entry| entry.handle == handle)
+                    });
                 let result = if has_memory_handle {
                     match self.close_process_memory_handle(
                         self.current_process_id,
@@ -2572,21 +2731,29 @@ impl Kernel {
         remote_permissions: MemoryPermissions,
     ) -> Result<MemoryHandle, KernelError> {
         let process_id = self.current_process_id;
-        let size_u64 = u64::try_from(size).map_err(|_| KernelError::ProcessMemoryLimitExceeded {
-            requested: u64::MAX,
-            limit: 0,
-        })?;
-        let process_index = self.processes.iter().position(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        let size_u64 =
+            u64::try_from(size).map_err(|_| KernelError::ProcessMemoryLimitExceeded {
+                requested: u64::MAX,
+                limit: 0,
+            })?;
+        let process_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
         let process = &self.processes[process_index];
-        let new_owned = process.owned_memory_bytes.checked_add(size_u64)
-            .ok_or(KernelError::ProcessMemoryLimitExceeded {
+        let new_owned = process.owned_memory_bytes.checked_add(size_u64).ok_or(
+            KernelError::ProcessMemoryLimitExceeded {
                 requested: u64::MAX,
                 limit: process.memory_limit_bytes,
-            })?;
+            },
+        )?;
         if new_owned
             .saturating_add(process.mapped_memory_bytes)
-            .saturating_add(process.heap_size) > process.memory_limit_bytes
+            .saturating_add(process.heap_size)
+            > process.memory_limit_bytes
         {
             return Err(KernelError::ProcessMemoryLimitExceeded {
                 requested: new_owned
@@ -2595,18 +2762,23 @@ impl Kernel {
                 limit: process.memory_limit_bytes,
             });
         }
-        self.processes[process_index].handles.try_reserve(1)
+        self.processes[process_index]
+            .handles
+            .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
-        self.shared_memories.try_reserve(1)
+        self.shared_memories
+            .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
         let object = SharedMemory::try_new(size, owner_permissions, remote_permissions)?;
         let object_id = object.object_id();
         let handle = MemoryHandle(self.allocate_handle()?);
-        self.processes[process_index].handles.push(ProcessMemoryHandle {
-            handle,
-            object: ProcessMemoryObject::Shared(object_id),
-            rights: MemoryHandleRights::ALL,
-        });
+        self.processes[process_index]
+            .handles
+            .push(ProcessMemoryHandle {
+                handle,
+                object: ProcessMemoryObject::Shared(object_id),
+                rights: MemoryHandleRights::ALL,
+            });
         self.processes[process_index].owned_memory_bytes = new_owned;
         self.shared_memories.push(KernelSharedMemoryObject {
             id: object_id,
@@ -2625,21 +2797,31 @@ impl Kernel {
         permissions: MemoryPermissions,
     ) -> Result<MemoryHandle, KernelError> {
         let process_id = self.current_process_id;
-        let process_index = self.processes.iter().position(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        self.processes[process_index].handles.try_reserve(1)
+        let process_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        self.processes[process_index]
+            .handles
+            .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
-        self.transfer_memories.try_reserve(1)
+        self.transfer_memories
+            .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
         // Reserve the kernel handle before reprotecting the source pages.
         let handle = MemoryHandle(self.allocate_handle()?);
         let object = memory.create_transfer_memory(address, size, permissions)?;
         let object_id = object.object_id();
-        self.processes[process_index].handles.push(ProcessMemoryHandle {
-            handle,
-            object: ProcessMemoryObject::Transfer(object_id),
-            rights: MemoryHandleRights::ALL,
-        });
+        self.processes[process_index]
+            .handles
+            .push(ProcessMemoryHandle {
+                handle,
+                object: ProcessMemoryObject::Transfer(object_id),
+                rights: MemoryHandleRights::ALL,
+            });
         self.transfer_memories.push(KernelTransferMemoryObject {
             id: object_id,
             owner: process_id,
@@ -2654,9 +2836,15 @@ impl Kernel {
         process_id: ProcessId,
         size: u64,
     ) -> Result<(), KernelError> {
-        let process = self.processes.iter_mut().find(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        let requested = process.owned_memory_bytes
+        let process = self
+            .processes
+            .iter_mut()
+            .find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        let requested = process
+            .owned_memory_bytes
             .checked_add(process.mapped_memory_bytes)
             .and_then(|value| value.checked_add(process.heap_size))
             .and_then(|value| value.checked_add(size))
@@ -2670,7 +2858,8 @@ impl Kernel {
                 limit: process.memory_limit_bytes,
             });
         }
-        process.mapped_memory_bytes = process.mapped_memory_bytes
+        process.mapped_memory_bytes = process
+            .mapped_memory_bytes
             .checked_add(size)
             .ok_or(KernelError::AllocationFailed)?;
         Ok(())
@@ -2681,9 +2870,15 @@ impl Kernel {
         process_id: ProcessId,
         size: u64,
     ) -> Result<(), KernelError> {
-        let process = self.processes.iter_mut().find(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        process.mapped_memory_bytes = process.mapped_memory_bytes
+        let process = self
+            .processes
+            .iter_mut()
+            .find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        process.mapped_memory_bytes = process
+            .mapped_memory_bytes
             .checked_sub(size)
             .ok_or(KernelError::AllocationFailed)?;
         Ok(())
@@ -2695,27 +2890,44 @@ impl Kernel {
         handle: MemoryHandle,
         memory: Option<&mut GuestMemory>,
     ) -> Result<(), KernelError> {
-        let process_index = self.processes.iter().position(|process| process.id == process_id)
-            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
-        let handle_index = self.processes[process_index].handles.iter()
+        let process_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId {
+                id: process_id.raw(),
+            })?;
+        let handle_index = self.processes[process_index]
+            .handles
+            .iter()
             .position(|entry| entry.handle == handle)
-            .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+            .ok_or(KernelError::InvalidMemoryHandle {
+                handle: handle.raw(),
+            })?;
         let entry = self.processes[process_index].handles[handle_index];
         if !entry.rights.contains(MemoryHandleRights::CLOSE) {
-            return Err(KernelError::MemoryHandleRightsViolation { handle: handle.raw() });
+            return Err(KernelError::MemoryHandleRightsViolation {
+                handle: handle.raw(),
+            });
         }
 
         match entry.object {
             ProcessMemoryObject::Shared(object_id) => {
-                let object_index = self.shared_memories.iter()
+                let object_index = self
+                    .shared_memories
+                    .iter()
                     .position(|object| object.id == object_id)
-                    .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+                    .ok_or(KernelError::InvalidMemoryHandle {
+                        handle: handle.raw(),
+                    })?;
                 let object = &self.shared_memories[object_index];
-                if self.process_has_object_mapping(
-                    process_id,
-                    ProcessMemoryObject::Shared(object_id),
-                ) || (object.handle_count == 1 && object.memory.mapping_count() != 0) {
-                    return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
+                if self
+                    .process_has_object_mapping(process_id, ProcessMemoryObject::Shared(object_id))
+                    || (object.handle_count == 1 && object.memory.mapping_count() != 0)
+                {
+                    return Err(KernelError::MemoryObjectBusy {
+                        handle: handle.raw(),
+                    });
                 }
                 self.processes[process_index].handles.remove(handle_index);
                 self.shared_memories[object_index].handle_count -= 1;
@@ -2723,34 +2935,48 @@ impl Kernel {
                     let owner = self.shared_memories[object_index].owner;
                     let size = self.shared_memories[object_index].memory.size() as u64;
                     self.shared_memories.remove(object_index);
-                    let owner_process = self.processes.iter_mut()
+                    let owner_process = self
+                        .processes
+                        .iter_mut()
                         .find(|process| process.id == owner)
                         .ok_or(KernelError::InvalidProcessId { id: owner.raw() })?;
-                    owner_process.owned_memory_bytes = owner_process.owned_memory_bytes
-                        .checked_sub(size).ok_or(KernelError::AllocationFailed)?;
+                    owner_process.owned_memory_bytes = owner_process
+                        .owned_memory_bytes
+                        .checked_sub(size)
+                        .ok_or(KernelError::AllocationFailed)?;
                 }
             }
             ProcessMemoryObject::Transfer(object_id) => {
-                let object_index = self.transfer_memories.iter()
+                let object_index = self
+                    .transfer_memories
+                    .iter()
                     .position(|object| object.id == object_id)
-                    .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+                    .ok_or(KernelError::InvalidMemoryHandle {
+                        handle: handle.raw(),
+                    })?;
                 let transfer_object = self.transfer_memories[object_index].clone();
                 if self.process_has_object_mapping(
                     process_id,
                     ProcessMemoryObject::Transfer(object_id),
                 ) {
-                    return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
+                    return Err(KernelError::MemoryObjectBusy {
+                        handle: handle.raw(),
+                    });
                 }
                 if transfer_object.handle_count > 1 {
                     if transfer_object.owner == process_id {
-                        return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
+                        return Err(KernelError::MemoryObjectBusy {
+                            handle: handle.raw(),
+                        });
                     }
                     self.processes[process_index].handles.remove(handle_index);
                     self.transfer_memories[object_index].handle_count -= 1;
                 } else {
                     let object = transfer_object;
                     if object.owner != process_id || object.memory.mapping_count() != 0 {
-                        return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
+                        return Err(KernelError::MemoryObjectBusy {
+                            handle: handle.raw(),
+                        });
                     }
                     let memory = memory.ok_or(KernelError::MemoryUnavailable)?;
                     memory.release_transfer_memory(&object.memory)?;
@@ -3618,12 +3844,13 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn process_heaps_use_loader_supplied_regions_and_are_accounted_independently() -> Result<(), Box<dyn Error>> {
+    fn process_heaps_use_loader_supplied_regions_and_are_accounted_independently()
+    -> Result<(), Box<dyn Error>> {
         use super::{ProcessId, SVC_SET_HEAP_SIZE};
-        use switch1_memory::{GuestMemoryLayout, MemoryRange, MEMORY_STATE_HEAP};
+        use switch1_memory::{GuestMemoryLayout, MEMORY_STATE_HEAP, MemoryRange};
 
-        let owner = ProcessId::new(1)
-            .ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
+        let owner =
+            ProcessId::new(1).ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
         let receiver = ProcessId::new(2)
             .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
         let mut kernel = Kernel::new(0);
@@ -3651,44 +3878,63 @@ mod tests {
 
         cpu.set_register(1, 0x20_0000)?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_SET_HEAP_SIZE, &mut cpu, &mut owner_memory
+            owner,
+            SVC_SET_HEAP_SIZE,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(cpu.register(1), Some(0x20_0000));
         assert_eq!(kernel.process(owner)?.heap(), (0x20_0000, 0x20_0000));
         assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0x20_0000);
-        assert_eq!(owner_memory.query_region(0x20_0000)?.memory_state, MEMORY_STATE_HEAP);
+        assert_eq!(
+            owner_memory.query_region(0x20_0000)?.memory_state,
+            MEMORY_STATE_HEAP
+        );
 
         cpu.set_register(1, 0x20_0000)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_SET_HEAP_SIZE, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_SET_HEAP_SIZE,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(cpu.register(1), Some(0x40_0000));
         assert_eq!(kernel.process(receiver)?.heap(), (0x40_0000, 0x20_0000));
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0x20_0000);
-        assert_eq!(receiver_memory.query_region(0x40_0000)?.memory_state, MEMORY_STATE_HEAP);
+        assert_eq!(
+            receiver_memory.query_region(0x40_0000)?.memory_state,
+            MEMORY_STATE_HEAP
+        );
 
         // Shrinking one process's heap must not mutate the other process's layout or quota.
         cpu.set_register(1, 0)?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_SET_HEAP_SIZE, &mut cpu, &mut owner_memory
+            owner,
+            SVC_SET_HEAP_SIZE,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0);
         assert_eq!(owner_memory.query_region(0x20_0000)?.memory_state, 0);
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0x20_0000);
-        assert_eq!(receiver_memory.query_region(0x40_0000)?.memory_state, MEMORY_STATE_HEAP);
+        assert_eq!(
+            receiver_memory.query_region(0x40_0000)?.memory_state,
+            MEMORY_STATE_HEAP
+        );
         Ok(())
     }
 
     #[test]
-    fn process_destruction_requires_empty_memory_handles_mappings_and_heap() -> Result<(), Box<dyn Error>> {
+    fn process_destruction_requires_empty_memory_handles_mappings_and_heap()
+    -> Result<(), Box<dyn Error>> {
         use super::{ProcessId, SVC_CLOSE_HANDLE, SVC_CREATE_SHARED_MEMORY};
         use switch1_memory::PAGE_SIZE;
 
-        let process = ProcessId::new(2)
-            .ok_or_else(|| std::io::Error::other("invalid process id"))?;
+        let process =
+            ProcessId::new(2).ok_or_else(|| std::io::Error::other("invalid process id"))?;
         let mut kernel = Kernel::new(0);
         kernel.create_process(process, (PAGE_SIZE * 2) as u64)?;
         let mut cpu = Aarch64Cpu::new(0);
@@ -3716,16 +3962,16 @@ mod tests {
     }
 
     #[test]
-    fn shared_memory_handles_are_process_scoped_and_enforce_remote_rights() -> Result<(), Box<dyn Error>> {
+    fn shared_memory_handles_are_process_scoped_and_enforce_remote_rights()
+    -> Result<(), Box<dyn Error>> {
         use super::{
-            MemoryHandle, ProcessId, RESULT_INVALID_HANDLE, RESULT_INVALID_STATE,
-            SVC_CLOSE_HANDLE, SVC_CREATE_SHARED_MEMORY, SVC_MAP_SHARED_MEMORY,
-            SVC_UNMAP_SHARED_MEMORY,
+            MemoryHandle, ProcessId, RESULT_INVALID_HANDLE, RESULT_INVALID_STATE, SVC_CLOSE_HANDLE,
+            SVC_CREATE_SHARED_MEMORY, SVC_MAP_SHARED_MEMORY, SVC_UNMAP_SHARED_MEMORY,
         };
-        use switch1_memory::{MemoryPermissions, PAGE_SIZE, MEMORY_STATE_SHARED};
+        use switch1_memory::{MEMORY_STATE_SHARED, MemoryPermissions, PAGE_SIZE};
 
-        let owner = ProcessId::new(1)
-            .ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
+        let owner =
+            ProcessId::new(1).ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
         let receiver = ProcessId::new(2)
             .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
         let mut kernel = Kernel::new(0);
@@ -3736,14 +3982,23 @@ mod tests {
 
         // Owner has RW rights; duplicated remote handles are restricted to R.
         cpu.set_register(1, PAGE_SIZE as u64)?;
-        cpu.set_register(2, u64::from(MemoryPermissions::from_bits(3)
-            .ok_or_else(|| std::io::Error::other("invalid RW permissions"))?.bits()))?;
+        cpu.set_register(
+            2,
+            u64::from(
+                MemoryPermissions::from_bits(3)
+                    .ok_or_else(|| std::io::Error::other("invalid RW permissions"))?
+                    .bits(),
+            ),
+        )?;
         cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
         kernel.dispatch_svc_for_process(owner, SVC_CREATE_SHARED_MEMORY, &mut cpu)?;
         assert_eq!(cpu.register(0), Some(0));
         let owner_handle = MemoryHandle(cpu.register(1).unwrap_or_default() as u32);
         assert_ne!(owner_handle.raw(), 0);
-        assert_eq!(kernel.process(owner)?.memory_usage_bytes(), PAGE_SIZE as u64);
+        assert_eq!(
+            kernel.process(owner)?.memory_usage_bytes(),
+            PAGE_SIZE as u64
+        );
 
         let receiver_handle = kernel.duplicate_memory_handle(owner, receiver, owner_handle)?;
         assert_ne!(owner_handle, receiver_handle);
@@ -3754,10 +4009,16 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, 3)?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut owner_memory
+            owner,
+            SVC_MAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
-        assert_eq!(owner_memory.query_region(0x8000)?.memory_state, MEMORY_STATE_SHARED);
+        assert_eq!(
+            owner_memory.query_region(0x8000)?.memory_state,
+            MEMORY_STATE_SHARED
+        );
         owner_memory.write_u32(0x8000, 0x1234_5678)?;
 
         // The sender's handle is not valid in the receiver's table.
@@ -3766,7 +4027,10 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, 1)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_MAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
 
@@ -3776,7 +4040,10 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, 3)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_MAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0xD801));
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
@@ -3787,11 +4054,17 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, 1)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_MAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(receiver_memory.read_u32(0xA000)?, 0x1234_5678);
-        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), PAGE_SIZE as u64);
+        assert_eq!(
+            kernel.process(receiver)?.memory_usage_bytes(),
+            PAGE_SIZE as u64
+        );
         assert_eq!(kernel.process(receiver)?.memory_mapping_count(), 1);
 
         cpu.set_register(0, u64::from(receiver_handle.raw()))?;
@@ -3799,7 +4072,10 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, 1)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_MAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
 
@@ -3812,7 +4088,10 @@ mod tests {
         cpu.set_register(1, 0xA000)?;
         cpu.set_register(2, PAGE_SIZE as u64)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_UNMAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
@@ -3826,7 +4105,10 @@ mod tests {
         cpu.set_register(1, 0x8000)?;
         cpu.set_register(2, PAGE_SIZE as u64)?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut owner_memory
+            owner,
+            SVC_UNMAP_SHARED_MEMORY,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         cpu.set_register(0, u64::from(owner_handle.raw()))?;
@@ -3838,15 +4120,16 @@ mod tests {
     }
 
     #[test]
-    fn transfer_memory_handle_duplication_preserves_owner_until_remote_unmaps() -> Result<(), Box<dyn Error>> {
+    fn transfer_memory_handle_duplication_preserves_owner_until_remote_unmaps()
+    -> Result<(), Box<dyn Error>> {
         use super::{
             MemoryHandle, ProcessId, RESULT_INVALID_STATE, SVC_CLOSE_HANDLE,
             SVC_CREATE_TRANSFER_MEMORY, SVC_MAP_TRANSFER_MEMORY, SVC_UNMAP_TRANSFER_MEMORY,
         };
         use switch1_memory::{MemoryPermissions, PAGE_SIZE};
 
-        let owner = ProcessId::new(1)
-            .ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
+        let owner =
+            ProcessId::new(1).ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
         let receiver = ProcessId::new(2)
             .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
         let mut kernel = Kernel::new(0);
@@ -3861,7 +4144,10 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut owner_memory
+            owner,
+            SVC_CREATE_TRANSFER_MEMORY,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         let owner_handle = MemoryHandle(cpu.register(1).unwrap_or_default() as u32);
@@ -3870,7 +4156,10 @@ mod tests {
         // The owner must retain a source-restoration handle while duplicates exist.
         cpu.set_register(0, u64::from(owner_handle.raw()))?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_CLOSE_HANDLE, &mut cpu, &mut owner_memory
+            owner,
+            SVC_CLOSE_HANDLE,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
 
@@ -3879,11 +4168,17 @@ mod tests {
         cpu.set_register(2, PAGE_SIZE as u64)?;
         cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_MAP_TRANSFER_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_MAP_TRANSFER_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(receiver_memory.read_u32(0x8000)?, 0xCAFE_BABE);
-        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), PAGE_SIZE as u64);
+        assert_eq!(
+            kernel.process(receiver)?.memory_usage_bytes(),
+            PAGE_SIZE as u64
+        );
 
         cpu.set_register(0, u64::from(receiver_handle.raw()))?;
         kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
@@ -3893,7 +4188,10 @@ mod tests {
         cpu.set_register(1, 0x8000)?;
         cpu.set_register(2, PAGE_SIZE as u64)?;
         kernel.dispatch_svc_with_memory_for_process(
-            receiver, SVC_UNMAP_TRANSFER_MEMORY, &mut cpu, &mut receiver_memory
+            receiver,
+            SVC_UNMAP_TRANSFER_MEMORY,
+            &mut cpu,
+            &mut receiver_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
         assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
@@ -3904,10 +4202,16 @@ mod tests {
 
         cpu.set_register(0, u64::from(owner_handle.raw()))?;
         kernel.dispatch_svc_with_memory_for_process(
-            owner, SVC_CLOSE_HANDLE, &mut cpu, &mut owner_memory
+            owner,
+            SVC_CLOSE_HANDLE,
+            &mut cpu,
+            &mut owner_memory,
         )?;
         assert_eq!(cpu.register(0), Some(0));
-        assert_eq!(owner_memory.query_region(0x2000)?.permissions, MemoryPermissions::ALL);
+        assert_eq!(
+            owner_memory.query_region(0x2000)?.permissions,
+            MemoryPermissions::ALL
+        );
         assert_eq!(owner_memory.query_region(0x2000)?.attributes & 1, 0);
         Ok(())
     }
@@ -3917,8 +4221,8 @@ mod tests {
         use super::{ProcessId, RESULT_INVALID_MEMORY_STATE, SVC_CREATE_SHARED_MEMORY};
         use switch1_memory::PAGE_SIZE;
 
-        let process = ProcessId::new(2)
-            .ok_or_else(|| std::io::Error::other("invalid process id"))?;
+        let process =
+            ProcessId::new(2).ok_or_else(|| std::io::Error::other("invalid process id"))?;
         let mut kernel = Kernel::new(0);
         kernel.create_process(process, PAGE_SIZE as u64)?;
         let mut cpu = Aarch64Cpu::new(0);
@@ -3926,10 +4230,12 @@ mod tests {
         cpu.set_register(2, 3)?;
         cpu.set_register(3, 1)?;
         kernel.dispatch_svc_for_process(process, SVC_CREATE_SHARED_MEMORY, &mut cpu)?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_MEMORY_STATE)));
+        assert_eq!(
+            cpu.register(0),
+            Some(u64::from(RESULT_INVALID_MEMORY_STATE))
+        );
         assert_eq!(kernel.process(process)?.memory_usage_bytes(), 0);
         assert_eq!(kernel.process(process)?.memory_handle_count(), 0);
         Ok(())
     }
-
 }
