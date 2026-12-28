@@ -653,7 +653,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_heap_and_mapping_windows_overlapping_resident_regions() -> Result<(), Box<dyn Error>> {
+    fn rejects_heap_and_mapping_windows_overlapping_resident_regions() -> Result<(), Box<dyn Error>>
+    {
         let npdm = NpdmInfo::parse(&synthetic_npdm())?;
         let overlapping_heap = AslrSelectedRegions {
             heap_region: Some(MemoryRange {
