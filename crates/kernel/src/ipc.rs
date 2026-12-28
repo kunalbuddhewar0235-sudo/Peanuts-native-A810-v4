@@ -77,6 +77,23 @@ pub enum IpcFormatError {
         /// Available bytes after the domain header.
         available: usize,
     },
+    /// A rewritten or decoded map descriptor address exceeds 39 bits.
+    InvalidMapAddress {
+        /// Rejected guest virtual address.
+        address: u64,
+    },
+    /// Reserved bits in a pointer, map, or receive-list descriptor are non-zero.
+    ReservedDescriptorBits {
+        /// Starting byte offset of the rejected descriptor.
+        offset: usize,
+        /// Rejected reserved-bit mask.
+        value: u32,
+    },
+    /// A buffer descriptor declares an empty range.
+    InvalidDescriptorSize {
+        /// Starting byte offset of the rejected descriptor.
+        offset: usize,
+    },
 }
 
 impl fmt::Display for IpcFormatError {
@@ -122,6 +139,16 @@ impl fmt::Display for IpcFormatError {
                 f,
                 "CMIF domain declares {declared:#x} inner bytes, only {available:#x} are available"
             ),
+            Self::InvalidMapAddress { address } => {
+                write!(f, "HIPC map address {address:#x} exceeds 39 bits")
+            }
+            Self::ReservedDescriptorBits { offset, value } => write!(
+                f,
+                "HIPC descriptor at {offset:#x} has non-zero reserved bits {value:#x}"
+            ),
+            Self::InvalidDescriptorSize { offset } => {
+                write!(f, "HIPC buffer descriptor at {offset:#x} has zero size")
+            }
         }
     }
 }
@@ -147,6 +174,56 @@ fn align_up(v: usize, a: usize) -> Result<usize, IpcFormatError> {
     v.checked_add(a - 1)
         .map(|n| n & !(a - 1))
         .ok_or(IpcFormatError::OffsetOverflow)
+}
+
+/// Direction of one HIPC map descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapDescriptorKind {
+    /// Client memory is readable by the server.
+    Send,
+    /// Server writes results into client memory.
+    Receive,
+    /// Server can read and write the client buffer.
+    Exchange,
+}
+
+/// Decoded HIPC send, receive, or exchange map descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapDescriptor {
+    /// Direction and server-side access policy.
+    pub kind: MapDescriptorKind,
+    /// Client virtual address encoded by the descriptor.
+    pub address: u64,
+    /// Exact byte length encoded by the descriptor.
+    pub size: u64,
+    /// HIPC map transfer-attribute bits.
+    pub transfer_attributes: u8,
+    /// Byte offset of the 12-byte MapData record in the message.
+    pub wire_offset: usize,
+}
+
+/// Decoded HIPC pointer descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerDescriptor {
+    /// Index used to associate this pointer with a receive-list buffer.
+    pub index: u8,
+    /// Guest virtual address encoded by the descriptor.
+    pub address: u64,
+    /// Exact byte length encoded by the descriptor.
+    pub size: u16,
+    /// Byte offset of the 8-byte PointerData record in the message.
+    pub wire_offset: usize,
+}
+
+/// Decoded HIPC receive-list descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveListDescriptor {
+    /// Destination guest virtual address.
+    pub address: u64,
+    /// Exact byte length.
+    pub size: u16,
+    /// Byte offset of the 8-byte ReceiveListData record in the message.
+    pub wire_offset: usize,
 }
 
 /// Validated borrowed view of one HIPC message.
@@ -178,6 +255,12 @@ pub struct HipcMessage<'a> {
     pub exchange_count: u8,
     /// Number of receive-list descriptors declared by the HIPC header.
     pub receive_list_count: u8,
+    /// Decoded pointer descriptors in wire order.
+    pub pointer_descriptors: Vec<PointerDescriptor>,
+    /// Decoded send, receive, and exchange map descriptors in wire order.
+    pub map_descriptors: Vec<MapDescriptor>,
+    /// Decoded out-of-line receive-list descriptors.
+    pub receive_list_descriptors: Vec<ReceiveListDescriptor>,
 }
 
 impl<'a> HipcMessage<'a> {
@@ -254,30 +337,89 @@ impl<'a> HipcMessage<'a> {
             }
         }
 
-        let pointer_bytes = usize::from(pointer_count)
-            .checked_mul(8)
-            .ok_or(IpcFormatError::OffsetOverflow)?;
+        let mut pointer_descriptors = Vec::new();
+        pointer_descriptors
+            .try_reserve_exact(usize::from(pointer_count))
+            .map_err(|_| IpcFormatError::OffsetOverflow)?;
+        for _ in 0..pointer_count {
+            let wire_offset = cursor;
+            let tag = read_u32(buffer, cursor)?;
+            let low_address = read_u32(buffer, cursor + 4)?;
+            let reserved = tag & ((0x3 << 4) | (0x7 << 9));
+            if reserved != 0 {
+                return Err(IpcFormatError::ReservedDescriptorBits {
+                    offset: wire_offset,
+                    value: reserved,
+                });
+            }
+            let size = (tag >> 16) as u16;
+            if size == 0 {
+                return Err(IpcFormatError::InvalidDescriptorSize {
+                    offset: wire_offset,
+                });
+            }
+            let address = u64::from(low_address)
+                | (u64::from((tag >> 12) & 0xF) << 32)
+                | (u64::from((tag >> 6) & 0x7) << 36);
+            pointer_descriptors.push(PointerDescriptor {
+                index: (tag & 0xF) as u8,
+                address,
+                size,
+                wire_offset,
+            });
+            cursor = cursor
+                .checked_add(8)
+                .ok_or(IpcFormatError::OffsetOverflow)?;
+        }
+
         let map_count = usize::from(send_count)
             .checked_add(usize::from(receive_count))
             .and_then(|n| n.checked_add(usize::from(exchange_count)))
             .ok_or(IpcFormatError::OffsetOverflow)?;
-        let descriptor_bytes = pointer_bytes
-            .checked_add(
-                map_count
-                    .checked_mul(12)
-                    .ok_or(IpcFormatError::OffsetOverflow)?,
-            )
-            .ok_or(IpcFormatError::OffsetOverflow)?;
-        let descriptor_end = cursor
-            .checked_add(descriptor_bytes)
-            .ok_or(IpcFormatError::OffsetOverflow)?;
-        if descriptor_end > buffer.len() {
-            return Err(IpcFormatError::TruncatedDescriptor {
-                offset: cursor,
-                size: descriptor_bytes,
-            });
+        let mut map_descriptors = Vec::new();
+        map_descriptors
+            .try_reserve_exact(map_count)
+            .map_err(|_| IpcFormatError::OffsetOverflow)?;
+        for (kind, count) in [
+            (MapDescriptorKind::Send, send_count),
+            (MapDescriptorKind::Receive, receive_count),
+            (MapDescriptorKind::Exchange, exchange_count),
+        ] {
+            for _ in 0..count {
+                let wire_offset = cursor;
+                let size_low = read_u32(buffer, cursor)?;
+                let address_low = read_u32(buffer, cursor + 4)?;
+                let tag = read_u32(buffer, cursor + 8)?;
+                let reserved = tag & 0x00FF_FFE0;
+                if reserved != 0 {
+                    return Err(IpcFormatError::ReservedDescriptorBits {
+                        offset: wire_offset,
+                        value: reserved,
+                    });
+                }
+                let size = u64::from(size_low) | (u64::from((tag >> 24) & 0xF) << 32);
+                if size == 0 {
+                    return Err(IpcFormatError::InvalidDescriptorSize {
+                        offset: wire_offset,
+                    });
+                }
+                let address = u64::from(address_low)
+                    | (u64::from((tag >> 28) & 0xF) << 32)
+                    | (u64::from((tag >> 2) & 0x7) << 36);
+                map_descriptors.push(MapDescriptor {
+                    kind,
+                    address,
+                    size,
+                    transfer_attributes: (tag & 0x3) as u8,
+                    wire_offset,
+                });
+                cursor = cursor
+                    .checked_add(12)
+                    .ok_or(IpcFormatError::OffsetOverflow)?;
+            }
         }
 
+        let descriptor_end = cursor;
         let raw_data_offset = align_up(descriptor_end, 16)?;
         let raw_size = raw_words
             .checked_mul(4)
@@ -293,19 +435,52 @@ impl<'a> HipcMessage<'a> {
                     size: raw_size,
                 })?;
 
-        if receive_list_count != 0 {
+        let mut receive_list_descriptors = Vec::new();
+        let out_of_line_count = match receive_list_count {
+            0 | 1 => 0,
+            2 => 1,
+            count => usize::from(count - 2),
+        };
+        if out_of_line_count != 0 {
             let offset = (((h1 >> 20) & 0x7FF) as usize)
                 .checked_mul(4)
                 .ok_or(IpcFormatError::OffsetOverflow)?;
-            let size = usize::from(receive_list_count)
+            let size = out_of_line_count
                 .checked_mul(8)
                 .ok_or(IpcFormatError::OffsetOverflow)?;
-            if offset
+            let end = offset
                 .checked_add(size)
-                .ok_or(IpcFormatError::OffsetOverflow)?
-                > buffer.len()
-            {
-                return Err(IpcFormatError::TruncatedDescriptor { offset, size });
+                .ok_or(IpcFormatError::OffsetOverflow)?;
+            let descriptors = buffer
+                .get(offset..end)
+                .ok_or(IpcFormatError::TruncatedDescriptor { offset, size })?;
+            receive_list_descriptors
+                .try_reserve_exact(out_of_line_count)
+                .map_err(|_| IpcFormatError::OffsetOverflow)?;
+            for index in 0..out_of_line_count {
+                let record = index
+                    .checked_mul(8)
+                    .ok_or(IpcFormatError::OffsetOverflow)?;
+                let address_low = read_u32(descriptors, record)?;
+                let tag = read_u32(descriptors, record + 4)?;
+                if tag & 0x0000_FF80 != 0 {
+                    return Err(IpcFormatError::ReservedDescriptorBits {
+                        offset: offset + record,
+                        value: tag & 0x0000_FF80,
+                    });
+                }
+                let address = u64::from(address_low) | (u64::from(tag & 0x7F) << 32);
+                let size = (tag >> 16) as u16;
+                if size == 0 {
+                    return Err(IpcFormatError::InvalidDescriptorSize {
+                        offset: offset + record,
+                    });
+                }
+                receive_list_descriptors.push(ReceiveListDescriptor {
+                    address,
+                    size,
+                    wire_offset: offset + record,
+                });
             }
         }
         Ok(Self {
@@ -322,6 +497,9 @@ impl<'a> HipcMessage<'a> {
             receive_count,
             exchange_count,
             receive_list_count,
+            pointer_descriptors,
+            map_descriptors,
+            receive_list_descriptors,
         })
     }
 
@@ -424,6 +602,53 @@ impl<'a> CmifRequest<'a> {
     }
 }
 
+/// Rewrites the 39-bit virtual address in a validated map descriptor.
+///
+/// The size and transfer-attribute bits are preserved.
+pub fn rewrite_map_descriptor_address(
+    message: &mut [u8],
+    descriptor: &MapDescriptor,
+    address: u64,
+) -> Result<(), IpcFormatError> {
+    if address >= (1_u64 << 39) {
+        return Err(IpcFormatError::InvalidMapAddress { address });
+    }
+    let low_offset = descriptor
+        .wire_offset
+        .checked_add(4)
+        .ok_or(IpcFormatError::OffsetOverflow)?;
+    let tag_offset = descriptor
+        .wire_offset
+        .checked_add(8)
+        .ok_or(IpcFormatError::OffsetOverflow)?;
+    let low_end = low_offset
+        .checked_add(4)
+        .ok_or(IpcFormatError::OffsetOverflow)?;
+    let tag_end = tag_offset
+        .checked_add(4)
+        .ok_or(IpcFormatError::OffsetOverflow)?;
+    let low = message
+        .get_mut(low_offset..low_end)
+        .ok_or(IpcFormatError::TruncatedDescriptor {
+            offset: low_offset,
+            size: 4,
+        })?;
+    low.copy_from_slice(&(address as u32).to_le_bytes());
+    let tag = message
+        .get_mut(tag_offset..tag_end)
+        .ok_or(IpcFormatError::TruncatedDescriptor {
+            offset: tag_offset,
+            size: 4,
+        })?;
+    let old = u32::from_le_bytes([tag[0], tag[1], tag[2], tag[3]]);
+    let address_bits = (0x7 << 2) | (0xF << 28);
+    let updated = (old & !address_bits)
+        | ((((address >> 36) as u32) & 0x7) << 2)
+        | ((((address >> 32) as u32) & 0xF) << 28);
+    tag.copy_from_slice(&updated.to_le_bytes());
+    Ok(())
+}
+
 /// Encodes the fixed CMIF SFCO reply header.
 ///
 /// The returned bytes contain the response version, result code, and interface
@@ -440,7 +665,8 @@ pub fn encode_cmif_reply_header(version: u16, result: u32, interface_id: u32) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        CMIF_REQUEST_SIGNATURE, CmifRequest, HIPC_MESSAGE_BUFFER_SIZE, HipcMessage, IpcFormatError,
+        CMIF_REQUEST_SIGNATURE, CmifRequest, HIPC_MESSAGE_BUFFER_SIZE, HipcMessage,
+        IpcFormatError, MapDescriptorKind, rewrite_map_descriptor_address,
     };
 
     fn request(with_handles: bool) -> Vec<u8> {
@@ -486,6 +712,69 @@ mod tests {
         assert_eq!(hipc.move_handle_offsets, vec![16]);
         assert_eq!(hipc.raw_data_offset, 32);
         assert!(CmifRequest::parse(&hipc).is_ok());
+    }
+
+
+    #[test]
+    fn decodes_send_receive_exchange_map_descriptors_and_round_trips_address() {
+        let mut data = vec![0_u8; 64];
+        let header0 = 1_u32 | (1 << 20) | (1 << 24) | (1 << 28);
+        data[0..4].copy_from_slice(&header0.to_le_bytes());
+        data[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        let source_address = 0x12_3456_7000_u64;
+        let size = 0x1_0000_0020_u64;
+        let encode = |kind_attr: u32, offset: usize, data: &mut [u8]| {
+            let low_size = size as u32;
+            let low_address = source_address as u32;
+            let tag = kind_attr
+                | ((((size >> 32) as u32) & 0xF) << 24)
+                | ((((source_address >> 32) as u32) & 0xF) << 28)
+                | ((((source_address >> 36) as u32) & 0x7) << 2);
+            data[offset..offset + 4].copy_from_slice(&low_size.to_le_bytes());
+            data[offset + 4..offset + 8].copy_from_slice(&low_address.to_le_bytes());
+            data[offset + 8..offset + 12].copy_from_slice(&tag.to_le_bytes());
+        };
+        encode(1, 8, &mut data);
+        encode(2, 20, &mut data);
+        encode(3, 32, &mut data);
+        data[48..52].copy_from_slice(&CMIF_REQUEST_SIGNATURE.to_le_bytes());
+
+        let parsed = HipcMessage::parse(&data).expect("parse HIPC map descriptors");
+        assert_eq!(parsed.map_descriptors.len(), 3);
+        assert_eq!(parsed.map_descriptors[0].kind, MapDescriptorKind::Send);
+        assert_eq!(parsed.map_descriptors[1].kind, MapDescriptorKind::Receive);
+        assert_eq!(parsed.map_descriptors[2].kind, MapDescriptorKind::Exchange);
+        assert_eq!(parsed.map_descriptors[0].address, source_address);
+        assert_eq!(parsed.map_descriptors[1].size, size);
+        assert_eq!(parsed.map_descriptors[2].transfer_attributes, 3);
+
+        let rewritten = 0x0A_1234_5000_u64;
+        rewrite_map_descriptor_address(&mut data, &parsed.map_descriptors[1], rewritten)
+            .expect("rewrite descriptor address");
+        let reparsed = HipcMessage::parse(&data).expect("parse rewritten descriptor");
+        assert_eq!(reparsed.map_descriptors[1].address, rewritten);
+        assert_eq!(reparsed.map_descriptors[1].size, size);
+        assert_eq!(reparsed.map_descriptors[1].transfer_attributes, 2);
+    }
+
+    #[test]
+    fn rejects_map_descriptor_reserved_bits_and_empty_size() {
+        let mut data = vec![0_u8; 32];
+        data[0..4].copy_from_slice(&(1_u32 | (1 << 20)).to_le_bytes());
+        data[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        data[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        data[12..16].copy_from_slice(&0x2000_u32.to_le_bytes());
+        data[16..20].copy_from_slice(&(1_u32 << 5).to_le_bytes());
+        assert!(matches!(
+            HipcMessage::parse(&data),
+            Err(IpcFormatError::ReservedDescriptorBits { .. })
+        ));
+        data[16..20].fill(0);
+        data[8..12].fill(0);
+        assert!(matches!(
+            HipcMessage::parse(&data),
+            Err(IpcFormatError::InvalidDescriptorSize { .. })
+        ));
     }
 
     #[test]

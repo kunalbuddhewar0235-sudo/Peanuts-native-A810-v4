@@ -177,6 +177,11 @@ pub enum MemoryError {
     },
     /// Host allocation for guest-memory metadata or a page failed.
     AllocationFailed,
+    /// No page-aligned free range of the requested length remains.
+    NoFreeRange {
+        /// Requested number of bytes.
+        length: usize,
+    },
     /// An internal page-table invariant was violated.
     BackingStoreInvariant,
     /// The starting address of the requested range is not page aligned.
@@ -250,6 +255,9 @@ impl fmt::Display for MemoryError {
             }
             Self::AllocationFailed => {
                 formatter.write_str("host allocation for guest memory failed")
+            }
+            Self::NoFreeRange { length } => {
+                write!(formatter, "no free guest range of {length:#x} bytes is available")
             }
             Self::BackingStoreInvariant => {
                 formatter.write_str("guest-memory backing-store invariant was violated")
@@ -641,6 +649,11 @@ impl GuestMemory {
         self.layout
     }
 
+    /// Returns the exact byte size of this guest address space.
+    pub const fn guest_size(&self) -> u64 {
+        self.guest_size
+    }
+
     fn release_backing_pages(
         &mut self,
         first_page: usize,
@@ -687,6 +700,70 @@ impl GuestMemory {
         }
         self.active_physical_pages = active_count;
         Ok(())
+    }
+
+    /// Reserves the highest available page-aligned range for a temporary mapping.
+    ///
+    /// The scan validates the complete range before changing any page metadata.
+    /// It excludes committed pages, active mappings, and non-free Horizon states.
+    pub fn reserve_highest_free_range(
+        &mut self,
+        length: usize,
+        memory_state: u32,
+    ) -> Result<u64, MemoryError> {
+        if memory_state == MEMORY_STATE_FREE {
+            return Err(MemoryError::InvalidMemoryState {
+                address: 0,
+                expected: 1,
+                actual: memory_state,
+            });
+        }
+        if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidAlignment {
+                address: 0,
+                length,
+            });
+        }
+        let page_count = length / PAGE_SIZE;
+        let total_pages = usize::try_from(self.guest_size / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        if page_count > total_pages {
+            return Err(MemoryError::NoFreeRange { length });
+        }
+
+        let mut end = total_pages;
+        while end >= page_count {
+            let start = end - page_count;
+            let mut conflict = None;
+            for page in (start..end).rev() {
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                let has_backing = self
+                    .segments
+                    .get(segment_index)
+                    .and_then(Option::as_ref)
+                    .and_then(|segment| segment.get(page_index))
+                    .is_some_and(Option::is_some);
+                if self.page_memory_state[page] != MEMORY_STATE_FREE
+                    || has_backing
+                    || self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    conflict = Some(page);
+                    break;
+                }
+            }
+            if let Some(page) = conflict {
+                end = page;
+            } else {
+                self.page_memory_state[start..end].fill(memory_state);
+                return Ok((start as u64) * PAGE_SIZE as u64);
+            }
+        }
+        Err(MemoryError::NoFreeRange { length })
     }
 
     /// Reserves a free page-aligned range for a specific Horizon memory state.
