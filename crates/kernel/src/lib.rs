@@ -2586,10 +2586,7 @@ impl Kernel {
             .events
             .values()
             .any(|event| event.owner_process_id == id)
-            || self
-                .event_handle_owners
-                .values()
-                .any(|owner| *owner == id);
+            || self.event_handle_owners.values().any(|owner| *owner == id);
         let has_owned_transfer_memory = self
             .transfer_memories
             .iter()
@@ -4488,19 +4485,11 @@ impl Kernel {
                 .iter()
                 .any(|entry| entry.handle.raw() == raw);
             let duplicate = if is_memory_handle {
-                self.duplicate_memory_handle(
-                    source_process,
-                    destination_process,
-                    MemoryHandle(raw),
-                )
-                .map(|handle| IpcTransferredHandle::Memory(handle.raw()))
+                self.duplicate_memory_handle(source_process, destination_process, MemoryHandle(raw))
+                    .map(|handle| IpcTransferredHandle::Memory(handle.raw()))
             } else {
-                self.duplicate_event_handle(
-                    source_process,
-                    destination_process,
-                    EventHandle(raw),
-                )
-                .map(IpcTransferredHandle::Event)
+                self.duplicate_event_handle(source_process, destination_process, EventHandle(raw))
+                    .map(IpcTransferredHandle::Event)
             };
             match duplicate {
                 Ok(created) => {
@@ -4522,10 +4511,8 @@ impl Kernel {
                                 );
                             }
                             IpcTransferredHandle::Event(handle) => {
-                                let _ = self.close_event_handle_for_process(
-                                    destination_process,
-                                    handle,
-                                );
+                                let _ = self
+                                    .close_event_handle_for_process(destination_process, handle);
                             }
                         }
                     }
@@ -4555,10 +4542,8 @@ impl Kernel {
                             );
                         }
                         IpcTransferredHandle::Event(handle) => {
-                            let _ = self.close_event_handle_for_process(
-                                destination_process,
-                                handle,
-                            );
+                            let _ =
+                                self.close_event_handle_for_process(destination_process, handle);
                         }
                     }
                 }
@@ -5642,11 +5627,11 @@ impl Kernel {
                 handle: handle.raw(),
             });
         }
-        let canonical = self
-            .canonical_event_handle(handle)
-            .ok_or(KernelError::InvalidEventHandle {
-                handle: handle.raw(),
-            })?;
+        let canonical =
+            self.canonical_event_handle(handle)
+                .ok_or(KernelError::InvalidEventHandle {
+                    handle: handle.raw(),
+                })?;
         self.process(destination_process)?;
         let duplicate = EventHandle(self.allocate_handle()?);
         self.event_handle_aliases.insert(duplicate, canonical);
@@ -5666,11 +5651,14 @@ impl Kernel {
             .iter()
             .any(|response| response.event_handle == handle)
             || self.sessions.iter().any(|session| {
-                session.active_request.as_ref().is_some_and(|request| {
-                    request.async_event_handle == Some(handle)
-                }) || session.pending_requests.iter().any(|request| {
-                    request.async_event_handle == Some(handle)
-                })
+                session
+                    .active_request
+                    .as_ref()
+                    .is_some_and(|request| request.async_event_handle == Some(handle))
+                    || session
+                        .pending_requests
+                        .iter()
+                        .any(|request| request.async_event_handle == Some(handle))
             })
     }
 
@@ -5684,11 +5672,11 @@ impl Kernel {
                 handle: handle.raw(),
             });
         }
-        let canonical = self
-            .canonical_event_handle(handle)
-            .ok_or(KernelError::InvalidEventHandle {
-                handle: handle.raw(),
-            })?;
+        let canonical =
+            self.canonical_event_handle(handle)
+                .ok_or(KernelError::InvalidEventHandle {
+                    handle: handle.raw(),
+                })?;
         if self.event_handle_is_in_use(handle) {
             return Err(KernelError::EventHandleBusy {
                 handle: handle.raw(),
@@ -5704,28 +5692,25 @@ impl Kernel {
         self.event_handle_owners.remove(&handle);
         self.event_handle_aliases.remove(&handle);
 
-        let another_handle_exists = self.event_handle_owners.keys().any(|other| {
-            self.canonical_event_handle(*other) == Some(canonical)
-        });
+        let another_handle_exists = self
+            .event_handle_owners
+            .keys()
+            .any(|other| self.canonical_event_handle(*other) == Some(canonical));
         if !another_handle_exists {
             self.events.remove(&canonical);
             self.event_handle_aliases
                 .retain(|_, target| *target != canonical);
-            self.adjust_process_resource_limit(
-                owner,
-                LimitableResource::EventCountMax,
-                -1,
-            )?;
+            self.adjust_process_resource_limit(owner, LimitableResource::EventCountMax, -1)?;
         }
         Ok(())
     }
 
     fn signal_event_internal(&mut self, handle: EventHandle) -> Result<(), KernelError> {
-        let canonical = self
-            .canonical_event_handle(handle)
-            .ok_or(KernelError::InvalidEventHandle {
-                handle: handle.raw(),
-            })?;
+        let canonical =
+            self.canonical_event_handle(handle)
+                .ok_or(KernelError::InvalidEventHandle {
+                    handle: handle.raw(),
+                })?;
         let waking = self
             .events
             .get_mut(&canonical)
@@ -5796,11 +5781,11 @@ impl Kernel {
                 handle: handle.raw(),
             });
         }
-        let canonical = self
-            .canonical_event_handle(handle)
-            .ok_or(KernelError::InvalidEventHandle {
-                handle: handle.raw(),
-            })?;
+        let canonical =
+            self.canonical_event_handle(handle)
+                .ok_or(KernelError::InvalidEventHandle {
+                    handle: handle.raw(),
+                })?;
         self.events
             .get_mut(&canonical)
             .ok_or(KernelError::InvalidEventHandle {
@@ -6979,19 +6964,18 @@ impl Kernel {
             }
             SVC_RESET_SIGNAL => {
                 let handle = EventHandle(cpu.register(0).unwrap_or_default() as u32);
-                let result = if self.event_handle_owners.get(&handle)
-                    != Some(&self.current_process_id)
-                {
-                    RESULT_INVALID_HANDLE
-                } else if let Some(canonical) = self.canonical_event_handle(handle) {
-                    match self.events.get_mut(&canonical) {
-                        Some(event) if event.clear_if_signaled() => RESULT_SUCCESS,
-                        Some(_) => RESULT_INVALID_STATE,
-                        None => RESULT_INVALID_HANDLE,
-                    }
-                } else {
-                    RESULT_INVALID_HANDLE
-                };
+                let result =
+                    if self.event_handle_owners.get(&handle) != Some(&self.current_process_id) {
+                        RESULT_INVALID_HANDLE
+                    } else if let Some(canonical) = self.canonical_event_handle(handle) {
+                        match self.events.get_mut(&canonical) {
+                            Some(event) if event.clear_if_signaled() => RESULT_SUCCESS,
+                            Some(_) => RESULT_INVALID_STATE,
+                            None => RESULT_INVALID_HANDLE,
+                        }
+                    } else {
+                        RESULT_INVALID_HANDLE
+                    };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
@@ -10836,8 +10820,7 @@ mod hipc_transport_tests {
         kernel.start_thread(client_thread)?;
         assert_eq!(kernel.schedule_next()?, Some(client_thread));
 
-        let request =
-            cmif_message_with_handles(b"SFCI", 0x72, copy_event.raw(), move_event.raw());
+        let request = cmif_message_with_handles(b"SFCI", 0x72, copy_event.raw(), move_event.raw());
         client_memory.write(0x2000, &request)?;
         client_cpu.set_register(0, u64::from(client_session))?;
         assert_eq!(
@@ -10914,7 +10897,10 @@ mod hipc_transport_tests {
         kernel.set_current_process(client_process)?;
         client_cpu.set_register(0, u64::from(move_event.raw()))?;
         kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
-        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
+        assert_eq!(
+            client_cpu.register(0),
+            Some(u64::from(RESULT_INVALID_HANDLE))
+        );
         client_memory.write_u32(0x3000, copy_event.raw())?;
         client_cpu.set_register(1, 0x3000)?;
         client_cpu.set_register(2, 1)?;
