@@ -2284,9 +2284,44 @@ impl Kernel {
         owner_permissions: MemoryPermissions,
         remote_permissions: MemoryPermissions,
     ) -> Result<MemoryHandle, KernelError> {
+        let process_id = self.current_process_id;
+        let size_u64 = u64::try_from(size).map_err(|_| KernelError::ProcessMemoryLimitExceeded {
+            requested: u64::MAX,
+            limit: 0,
+        })?;
+        let process_index = self.processes.iter().position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        let process = &self.processes[process_index];
+        let new_owned = process.owned_memory_bytes.checked_add(size_u64)
+            .ok_or(KernelError::ProcessMemoryLimitExceeded {
+                requested: u64::MAX,
+                limit: process.memory_limit_bytes,
+            })?;
+        if new_owned.saturating_add(process.mapped_memory_bytes) > process.memory_limit_bytes {
+            return Err(KernelError::ProcessMemoryLimitExceeded {
+                requested: new_owned.saturating_add(process.mapped_memory_bytes),
+                limit: process.memory_limit_bytes,
+            });
+        }
+        self.processes[process_index].handles.try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.shared_memories.try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
         let object = SharedMemory::try_new(size, owner_permissions, remote_permissions)?;
+        let object_id = object.object_id();
         let handle = MemoryHandle(self.allocate_handle()?);
-        self.shared_memories.insert(handle, object);
+        self.processes[process_index].handles.push(ProcessMemoryHandle {
+            handle,
+            object: ProcessMemoryObject::Shared(object_id),
+            rights: MemoryHandleRights::ALL,
+        });
+        self.processes[process_index].owned_memory_bytes = new_owned;
+        self.shared_memories.push(KernelSharedMemoryObject {
+            id: object_id,
+            owner: process_id,
+            memory: object,
+            handle_count: 1,
+        });
         Ok(handle)
     }
 
@@ -2297,11 +2332,131 @@ impl Kernel {
         size: usize,
         permissions: MemoryPermissions,
     ) -> Result<MemoryHandle, KernelError> {
-        // Reserve the kernel handle before changing the source range's state.
+        let process_id = self.current_process_id;
+        let process_index = self.processes.iter().position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        self.processes[process_index].handles.try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.transfer_memories.try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        // Reserve the kernel handle before reprotecting the source pages.
         let handle = MemoryHandle(self.allocate_handle()?);
         let object = memory.create_transfer_memory(address, size, permissions)?;
-        self.transfer_memories.insert(handle, object);
+        let object_id = object.object_id();
+        self.processes[process_index].handles.push(ProcessMemoryHandle {
+            handle,
+            object: ProcessMemoryObject::Transfer(object_id),
+            rights: MemoryHandleRights::ALL,
+        });
+        self.transfer_memories.push(KernelTransferMemoryObject {
+            id: object_id,
+            owner: process_id,
+            memory: object,
+            handle_count: 1,
+        });
         Ok(handle)
+    }
+
+    fn reserve_process_mapping(
+        &mut self,
+        process_id: ProcessId,
+        size: u64,
+    ) -> Result<(), KernelError> {
+        let process = self.processes.iter_mut().find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        let requested = process.owned_memory_bytes
+            .checked_add(process.mapped_memory_bytes)
+            .and_then(|value| value.checked_add(size))
+            .ok_or(KernelError::ProcessMemoryLimitExceeded {
+                requested: u64::MAX,
+                limit: process.memory_limit_bytes,
+            })?;
+        if requested > process.memory_limit_bytes {
+            return Err(KernelError::ProcessMemoryLimitExceeded {
+                requested,
+                limit: process.memory_limit_bytes,
+            });
+        }
+        process.mapped_memory_bytes = process.mapped_memory_bytes
+            .checked_add(size)
+            .ok_or(KernelError::AllocationFailed)?;
+        Ok(())
+    }
+
+    fn release_process_mapping(
+        &mut self,
+        process_id: ProcessId,
+        size: u64,
+    ) -> Result<(), KernelError> {
+        let process = self.processes.iter_mut().find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        process.mapped_memory_bytes = process.mapped_memory_bytes
+            .checked_sub(size)
+            .ok_or(KernelError::AllocationFailed)?;
+        Ok(())
+    }
+
+    fn close_process_memory_handle(
+        &mut self,
+        process_id: ProcessId,
+        handle: MemoryHandle,
+        memory: Option<&mut GuestMemory>,
+    ) -> Result<(), KernelError> {
+        let process_index = self.processes.iter().position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        let handle_index = self.processes[process_index].handles.iter()
+            .position(|entry| entry.handle == handle)
+            .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+        let entry = self.processes[process_index].handles[handle_index];
+        if !entry.rights.contains(MemoryHandleRights::CLOSE) {
+            return Err(KernelError::MemoryHandleRightsViolation { handle: handle.raw() });
+        }
+
+        match entry.object {
+            ProcessMemoryObject::Shared(object_id) => {
+                let object_index = self.shared_memories.iter()
+                    .position(|object| object.id == object_id)
+                    .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+                let object = &self.shared_memories[object_index];
+                if object.handle_count == 1 && object.memory.mapping_count() != 0 {
+                    return Err(KernelError::InvalidThreadState {
+                        handle: handle.raw(),
+                        state: ThreadState::Waiting(WaitReason::Synchronization),
+                    });
+                }
+                self.processes[process_index].handles.remove(handle_index);
+                self.shared_memories[object_index].handle_count -= 1;
+                if self.shared_memories[object_index].handle_count == 0 {
+                    let owner = self.shared_memories[object_index].owner;
+                    let size = self.shared_memories[object_index].memory.size() as u64;
+                    self.shared_memories.remove(object_index);
+                    let owner_process = self.processes.iter_mut()
+                        .find(|process| process.id == owner)
+                        .ok_or(KernelError::InvalidProcessId { id: owner.raw() })?;
+                    owner_process.owned_memory_bytes = owner_process.owned_memory_bytes
+                        .checked_sub(size).ok_or(KernelError::AllocationFailed)?;
+                }
+            }
+            ProcessMemoryObject::Transfer(object_id) => {
+                let object_index = self.transfer_memories.iter()
+                    .position(|object| object.id == object_id)
+                    .ok_or(KernelError::InvalidMemoryHandle { handle: handle.raw() })?;
+                if self.transfer_memories[object_index].handle_count > 1 {
+                    self.processes[process_index].handles.remove(handle_index);
+                    self.transfer_memories[object_index].handle_count -= 1;
+                } else {
+                    let object = self.transfer_memories[object_index].clone();
+                    if object.owner != process_id || object.memory.mapping_count() != 0 {
+                        return Err(KernelError::InvalidMemoryHandle { handle: handle.raw() });
+                    }
+                    let memory = memory.ok_or(KernelError::MemoryUnavailable)?;
+                    memory.release_transfer_memory(&object.memory)?;
+                    self.processes[process_index].handles.remove(handle_index);
+                    self.transfer_memories.remove(object_index);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn allocate_ready_order(&mut self) -> Result<u64, KernelError> {
