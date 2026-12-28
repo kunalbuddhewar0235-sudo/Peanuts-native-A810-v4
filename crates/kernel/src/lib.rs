@@ -12,11 +12,10 @@ use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
 use switch1_memory::{
-    GuestMemory, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_HEAP, MEMORY_STATE_IPC,
-    MEMORY_STATE_NON_DEVICE_IPC, MEMORY_STATE_NON_SECURE_IPC,
-    MEMORY_STATE_FLAG_IPC_SEND_ALLOWED, MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE1,
-    MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE3, MemoryError, MemoryPermissions, PAGE_SIZE,
-    SharedMemory, TransferMemory,
+    GuestMemory, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_FLAG_IPC_SEND_ALLOWED,
+    MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE1, MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE3,
+    MEMORY_STATE_HEAP, MEMORY_STATE_IPC, MEMORY_STATE_NON_DEVICE_IPC, MEMORY_STATE_NON_SECURE_IPC,
+    MemoryError, MemoryPermissions, PAGE_SIZE, SharedMemory, TransferMemory,
 };
 
 /// Horizon SVC number: create a thread.
@@ -3414,17 +3413,15 @@ impl Kernel {
         let mut charge_bytes = 0_u64;
 
         for descriptor in descriptors {
-            let source_state_flag =
-                Self::ipc_source_state_flag(descriptor.transfer_attributes)?;
-            let size = usize::try_from(descriptor.size)
-                .map_err(|_| KernelError::AllocationFailed)?;
-            let end = descriptor
-                .address
-                .checked_add(descriptor.size)
-                .ok_or(KernelError::IpcBufferOutOfRange {
+            let source_state_flag = Self::ipc_source_state_flag(descriptor.transfer_attributes)?;
+            let size =
+                usize::try_from(descriptor.size).map_err(|_| KernelError::AllocationFailed)?;
+            let end = descriptor.address.checked_add(descriptor.size).ok_or(
+                KernelError::IpcBufferOutOfRange {
                     address: descriptor.address,
                     size: descriptor.size,
-                })?;
+                },
+            )?;
             if descriptor.size == 0 || end > memory.guest_size() {
                 return Err(KernelError::IpcBufferOutOfRange {
                     address: descriptor.address,
@@ -3481,18 +3478,17 @@ impl Kernel {
                 if page_address == last_page {
                     break;
                 }
-                page_address = page_address
-                    .checked_add(page_size)
-                    .ok_or(KernelError::IpcBufferOutOfRange {
+                page_address = page_address.checked_add(page_size).ok_or(
+                    KernelError::IpcBufferOutOfRange {
                         address: descriptor.address,
                         size: descriptor.size,
-                    })?;
+                    },
+                )?;
             }
 
             charge_bytes = charge_bytes
                 .checked_add(
-                    u64::try_from(allocation_size)
-                        .map_err(|_| KernelError::AllocationFailed)?,
+                    u64::try_from(allocation_size).map_err(|_| KernelError::AllocationFailed)?,
                 )
                 .ok_or(KernelError::AllocationFailed)?;
             buffers.push(KernelIpcMapBuffer {
@@ -3546,18 +3542,16 @@ impl Kernel {
                 if buffer.server_base.is_some() {
                     continue;
                 }
-                let state = Self::ipc_target_memory_state(
-                    buffer.descriptor.transfer_attributes,
-                )?;
+                let state = Self::ipc_target_memory_state(buffer.descriptor.transfer_attributes)?;
                 let base =
                     server_memory.reserve_highest_free_range(buffer.allocation_size, state)?;
                 allocated.push((index, base, buffer.allocation_size, state));
-                let server_address = base
-                    .checked_add(buffer.client_offset as u64)
-                    .ok_or(KernelError::IpcBufferOutOfRange {
+                let server_address = base.checked_add(buffer.client_offset as u64).ok_or(
+                    KernelError::IpcBufferOutOfRange {
                         address: base,
                         size: buffer.size as u64,
-                    })?;
+                    },
+                )?;
 
                 if let Some(input_data) = buffer.input_data.as_ref() {
                     server_memory.write(server_address, input_data)?;
@@ -3631,11 +3625,7 @@ impl Kernel {
             let server_address = buffer
                 .server_address
                 .ok_or(KernelError::UnsupportedIpcDescriptors)?;
-            server_memory.set_permissions(
-                base,
-                buffer.allocation_size,
-                MemoryPermissions::ALL,
-            )?;
+            server_memory.set_permissions(base, buffer.allocation_size, MemoryPermissions::ALL)?;
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(buffer.size)
@@ -4102,12 +4092,12 @@ impl Kernel {
                 return Err(error);
             }
 
-            let client = self
-                .threads
-                .get_mut(&client_thread)
-                .ok_or(KernelError::InvalidThreadHandle {
-                    handle: client_thread.raw(),
-                })?;
+            let client =
+                self.threads
+                    .get_mut(&client_thread)
+                    .ok_or(KernelError::InvalidThreadHandle {
+                        handle: client_thread.raw(),
+                    })?;
             client.pending_ipc_response = Some(PendingIpcResponse {
                 request_id: request.id,
                 message: response,
