@@ -1076,6 +1076,11 @@ pub enum KernelError {
         /// Rejected numeric resource selector.
         value: u32,
     },
+    /// A configured ResourceLimit value cannot be negative.
+    InvalidResourceLimitValue {
+        /// Rejected signed limit value.
+        value: i64,
+    },
     /// A ResourceLimit cannot be reduced below its current use.
     ResourceLimitBelowCurrent {
         /// Resource whose limit cannot be reduced.
@@ -1255,6 +1260,9 @@ impl fmt::Display for KernelError {
             }
             Self::InvalidLimitableResource { value } => {
                 write!(f, "LimitableResource value {value} is invalid")
+            }
+            Self::InvalidResourceLimitValue { value } => {
+                write!(f, "ResourceLimit value {value} cannot be negative")
             }
             Self::ResourceLimitBelowCurrent {
                 resource,
@@ -1530,6 +1538,239 @@ impl Kernel {
     /// Reconfigures pool ceilings without invalidating existing reservations.
     pub fn set_memory_pool_limits(&mut self, limits: MemoryPoolLimits) -> Result<(), KernelError> {
         self.memory_pools.set_limits(limits)
+    }
+
+    /// Creates a ResourceLimit object owned by the current process.
+    ///
+    /// Physical memory starts at the emulator's 4 GiB ceiling. Other categories
+    /// default to a permissive signed maximum until the creator configures them
+    /// through SetResourceLimitLimitValue.
+    pub fn create_resource_limit(&mut self) -> Result<ResourceLimitHandle, KernelError> {
+        self.resource_limits
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        let handle = ResourceLimitHandle(self.allocate_handle()?);
+        self.resource_limits
+            .push(KernelResourceLimit::new(handle, self.current_process_id));
+        Ok(handle)
+    }
+
+    fn resource_limit_index(
+        &self,
+        handle: ResourceLimitHandle,
+        require_open_handle: bool,
+    ) -> Result<usize, KernelError> {
+        let index = self
+            .resource_limits
+            .iter()
+            .position(|entry| entry.handle == handle)
+            .ok_or(KernelError::InvalidResourceLimitHandle {
+                handle: handle.raw(),
+            })?;
+        let entry = &self.resource_limits[index];
+        if require_open_handle && !entry.handle_open {
+            return Err(KernelError::InvalidResourceLimitHandle {
+                handle: handle.raw(),
+            });
+        }
+        if require_open_handle && entry.owner_process != self.current_process_id {
+            return Err(KernelError::ResourceLimitOwnerMismatch {
+                owner_process_id: entry.owner_process.raw(),
+                caller_process_id: self.current_process_id.raw(),
+            });
+        }
+        Ok(index)
+    }
+
+    /// Sets a ResourceLimit ceiling, rejecting negative values and limits below live use.
+    pub fn set_resource_limit_limit_value(
+        &mut self,
+        handle: ResourceLimitHandle,
+        resource: LimitableResource,
+        limit_value: i64,
+    ) -> Result<(), KernelError> {
+        let index = self.resource_limit_index(handle, true)?;
+        if limit_value < 0 {
+            return Err(KernelError::InvalidResourceLimitValue {
+                value: limit_value,
+            });
+        }
+        let current = self.resource_limits[index].value(resource).current;
+        if limit_value < current {
+            return Err(KernelError::ResourceLimitBelowCurrent {
+                resource,
+                requested: limit_value,
+                current,
+            });
+        }
+        self.resource_limits[index].value_mut(resource).limit = limit_value;
+        Ok(())
+    }
+
+    /// Returns a ResourceLimit object's configured ceiling.
+    pub fn get_resource_limit_limit_value(
+        &self,
+        handle: ResourceLimitHandle,
+        resource: LimitableResource,
+    ) -> Result<i64, KernelError> {
+        let index = self.resource_limit_index(handle, true)?;
+        Ok(self.resource_limits[index].value(resource).limit)
+    }
+
+    /// Returns the aggregate live use of a ResourceLimit category.
+    pub fn get_resource_limit_current_value(
+        &self,
+        handle: ResourceLimitHandle,
+        resource: LimitableResource,
+    ) -> Result<i64, KernelError> {
+        let index = self.resource_limit_index(handle, true)?;
+        Ok(self.resource_limits[index].value(resource).current)
+    }
+
+    /// Returns the largest live use recorded for a ResourceLimit category.
+    pub fn get_resource_limit_peak_value(
+        &self,
+        handle: ResourceLimitHandle,
+        resource: LimitableResource,
+    ) -> Result<i64, KernelError> {
+        let index = self.resource_limit_index(handle, true)?;
+        Ok(self.resource_limits[index].value(resource).peak)
+    }
+
+    /// Attaches a ResourceLimit object to a process and imports its existing use.
+    ///
+    /// The caller must own the ResourceLimit handle. Multiple processes may
+    /// share one object, and their usage is aggregated against the same ceiling.
+    pub fn attach_process_resource_limit(
+        &mut self,
+        process_id: ProcessId,
+        handle: ResourceLimitHandle,
+    ) -> Result<(), KernelError> {
+        let process_index = self
+            .processes
+            .iter()
+            .position(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        if self.processes[process_index].resource_limit.is_some() {
+            return Err(KernelError::ProcessResourceLimitAlreadyAttached {
+                process_id: process_id.raw(),
+            });
+        }
+        let limit_index = self.resource_limit_index(handle, true)?;
+        let thread_count = self
+            .threads
+            .values()
+            .filter(|thread| thread.process_id == process_id && thread.state != ThreadState::Terminated)
+            .count();
+        let event_count = self
+            .events
+            .values()
+            .filter(|event| event.owner_process_id == process_id)
+            .count();
+        let transfer_count = self
+            .transfer_memories
+            .iter()
+            .filter(|transfer| transfer.owner == process_id)
+            .count();
+        let process = &self.processes[process_index];
+        let increments = [
+            (
+                LimitableResource::PhysicalMemoryMax,
+                i64::try_from(process.memory_usage_bytes())
+                    .map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (
+                LimitableResource::ThreadCountMax,
+                i64::try_from(thread_count).map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (
+                LimitableResource::EventCountMax,
+                i64::try_from(event_count).map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (
+                LimitableResource::TransferMemoryCountMax,
+                i64::try_from(transfer_count).map_err(|_| KernelError::AllocationFailed)?,
+            ),
+            (LimitableResource::SessionCountMax, 0),
+        ];
+        for (resource, increment) in increments {
+            let value = self.resource_limits[limit_index].value(resource);
+            let requested = value
+                .current
+                .checked_add(increment)
+                .ok_or(KernelError::AllocationFailed)?;
+            if requested > value.limit {
+                return Err(KernelError::ResourceLimitExceeded {
+                    resource,
+                    requested,
+                    limit: value.limit,
+                });
+            }
+        }
+        for (resource, increment) in increments {
+            let value = self.resource_limits[limit_index].value_mut(resource);
+            value.current += increment;
+            value.peak = value.peak.max(value.current);
+        }
+        self.resource_limits[limit_index].attached_processes = self.resource_limits[limit_index]
+            .attached_processes
+            .checked_add(1)
+            .ok_or(KernelError::AllocationFailed)?;
+        self.processes[process_index].resource_limit = Some(handle);
+        Ok(())
+    }
+
+    fn adjust_process_resource_limit(
+        &mut self,
+        process_id: ProcessId,
+        resource: LimitableResource,
+        delta: i64,
+    ) -> Result<(), KernelError> {
+        let Some(handle) = self
+            .processes
+            .iter()
+            .find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?
+            .resource_limit
+        else {
+            return Ok(());
+        };
+        let index = self
+            .resource_limits
+            .iter()
+            .position(|entry| entry.handle == handle)
+            .ok_or(KernelError::InvalidResourceLimitHandle { handle: handle.raw() })?;
+        let value = self.resource_limits[index].value_mut(resource);
+        let requested = value
+            .current
+            .checked_add(delta)
+            .ok_or(KernelError::AllocationFailed)?;
+        if requested < 0 {
+            return Err(KernelError::AllocationFailed);
+        }
+        if requested > value.limit {
+            return Err(KernelError::ResourceLimitExceeded {
+                resource,
+                requested,
+                limit: value.limit,
+            });
+        }
+        value.current = requested;
+        value.peak = value.peak.max(requested);
+        Ok(())
+    }
+
+    /// Closes a ResourceLimit handle. The object remains alive while processes reference it.
+    fn close_resource_limit_handle(
+        &mut self,
+        handle: ResourceLimitHandle,
+    ) -> Result<(), KernelError> {
+        let index = self.resource_limit_index(handle, true)?;
+        self.resource_limits[index].handle_open = false;
+        if self.resource_limits[index].attached_processes == 0 {
+            self.resource_limits.remove(index);
+        }
+        Ok(())
     }
 
     /// Changes a process's category ceilings if every current use still fits.
