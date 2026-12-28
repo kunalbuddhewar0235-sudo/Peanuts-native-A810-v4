@@ -12,7 +12,10 @@ use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use switch1_cpu::{Aarch64Cpu, CpuError, StepOutcome};
 use switch1_memory::{
-    GuestMemory, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_HEAP, MemoryError, MemoryPermissions,
+    GuestMemory, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_HEAP, MEMORY_STATE_IPC,
+    MEMORY_STATE_NON_DEVICE_IPC, MEMORY_STATE_NON_SECURE_IPC,
+    MEMORY_STATE_FLAG_IPC_SEND_ALLOWED, MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE1,
+    MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE3, MemoryError, MemoryPermissions, PAGE_SIZE,
     SharedMemory, TransferMemory,
 };
 
@@ -917,9 +920,37 @@ struct KernelTransferMemoryObject {
 struct KernelIpcRequest {
     id: u64,
     client_process_id: ProcessId,
+    server_process_id: ProcessId,
     client_thread: Option<ThreadHandle>,
     client_tls_address: u64,
     message: Vec<u8>,
+    map_buffers: Vec<KernelIpcMapBuffer>,
+    ipc_charge_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelIpcMapBuffer {
+    descriptor: ipc::MapDescriptor,
+    client_address: u64,
+    client_offset: usize,
+    size: usize,
+    allocation_size: usize,
+    input_data: Option<Vec<u8>>,
+    server_base: Option<u64>,
+    server_address: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingIpcBufferWrite {
+    client_address: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingIpcResponse {
+    request_id: u64,
+    message: Vec<u8>,
+    buffer_writes: Vec<PendingIpcBufferWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -996,8 +1027,8 @@ pub struct KernelThread {
     pending_svc_result: Option<(u32, u64)>,
     thread_local_region: Option<u64>,
     pending_ipc_wait: Option<PendingIpcWait>,
-    pending_ipc_incoming: Option<(u64, Vec<u8>, u64)>,
-    pending_ipc_response: Option<(u64, Vec<u8>)>,
+    pending_ipc_incoming: Option<(u64, u64)>,
+    pending_ipc_response: Option<PendingIpcResponse>,
     cancel_sync_pending: bool,
 }
 
@@ -1179,8 +1210,33 @@ pub enum KernelError {
     SessionRemoteClosed,
     /// The session has no active request to reply to.
     NoActiveSessionRequest,
-    /// The current transport path cannot process map/pointer/receive-list descriptors.
+    /// The current transport path cannot process pointer or receive-list descriptors.
     UnsupportedIpcDescriptors,
+    /// An IPC map-buffer range is outside the client address space.
+    IpcBufferOutOfRange {
+        /// First byte of the rejected client range.
+        address: u64,
+        /// Requested byte length.
+        size: u64,
+    },
+    /// The source page state does not permit the requested IPC map transfer.
+    IpcBufferStateDenied {
+        /// First rejected client address.
+        address: u64,
+        /// Actual Horizon memory-state flags.
+        actual: u32,
+        /// Required IPC permission flag.
+        required: u32,
+    },
+    /// The source page does not grant the permissions required by its map kind.
+    IpcBufferPermissionDenied {
+        /// First rejected client address.
+        address: u64,
+        /// Actual read/write permission bits.
+        actual: u8,
+        /// Required read/write permission bits.
+        required: u8,
+    },
     /// The current transport path cannot transfer native HIPC copy/move handles.
     UnsupportedIpcHandles,
     /// An IPC response does not contain a valid SFCO CMIF reply header.
@@ -1403,9 +1459,29 @@ impl fmt::Display for KernelError {
             Self::UnsupportedIpcDescriptors => {
                 write!(
                     f,
-                    "HIPC map, pointer, and receive-list descriptors are not supported by this transport path"
+                    "HIPC pointer and receive-list descriptors are not supported by this transport path"
                 )
             }
+            Self::IpcBufferOutOfRange { address, size } => write!(
+                f,
+                "IPC buffer range {address:#x}+{size:#x} is outside the client address space"
+            ),
+            Self::IpcBufferStateDenied {
+                address,
+                actual,
+                required,
+            } => write!(
+                f,
+                "IPC buffer page {address:#x} has memory state {actual:#x}, missing {required:#x}"
+            ),
+            Self::IpcBufferPermissionDenied {
+                address,
+                actual,
+                required,
+            } => write!(
+                f,
+                "IPC buffer page {address:#x} has permissions {actual:#x}, requires {required:#x}"
+            ),
             Self::UnsupportedIpcHandles => {
                 write!(
                     f,
@@ -3296,10 +3372,7 @@ impl Kernel {
             .map_err(|_| KernelError::AllocationFailed)?;
         message.resize(ipc::HIPC_MESSAGE_BUFFER_SIZE, 0);
         memory.read(tls_address, &mut message)?;
-        let parsed = ipc::HipcMessage::parse(&message)?;
-        if !parsed.is_raw_data_only() {
-            return Err(KernelError::UnsupportedIpcDescriptors);
-        }
+        let _parsed = ipc::HipcMessage::parse(&message)?;
         Ok(message)
     }
 
