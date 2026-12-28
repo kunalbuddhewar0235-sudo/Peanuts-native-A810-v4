@@ -10487,6 +10487,15 @@ mod hipc_transport_tests {
         message
     }
 
+    fn cmif_domain_release(object_id: u32) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        message[16] = 2;
+        message[20..24].copy_from_slice(&object_id.to_le_bytes());
+        message
+    }
+
     fn cmif_domain_response(object_id: u32) -> Vec<u8> {
         let mut message = vec![0_u8; 0x100];
         message[0..4].copy_from_slice(&1_u32.to_le_bytes());
@@ -11213,6 +11222,85 @@ mod hipc_transport_tests {
         let mut output = [0_u8; 8];
         client_memory.read(0x2020, &mut output)?;
         assert_eq!(&output, b"server!!");
+        Ok(())
+    }
+
+    #[test]
+    fn domain_release_svc_releases_child_and_root_objects_with_domain_reply()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+        let server_port = kernel.manage_named_port("test:domain-release", 2)?;
+
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:domain-release")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+        assert_eq!(kernel.convert_session_to_domain(server_session)?, 1);
+        let child_object = kernel.register_domain_object(server_session)?;
+        assert_eq!(child_object, 2);
+
+        let mut client_memory = GuestMemory::try_new(0x10000)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let release_child = cmif_domain_release(child_object);
+        client_memory.write(0x2000, &release_child)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(kernel.current_thread, Some(client_thread));
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        let mut response_message = vec![0_u8; 0x100];
+        client_memory.read(0x2000, &mut response_message)?;
+        let response_hipc = super::ipc::HipcMessage::parse(&response_message)?;
+        let response = super::ipc::CmifDomainResponse::parse(response_hipc.raw_data)?;
+        assert_eq!(response.result_code, RESULT_SUCCESS);
+        assert!(response.output_parameters.is_empty());
+        assert!(response.output_objects.is_empty());
+
+        kernel.set_current_process(server_process)?;
+        assert!(kernel.domain_object_exists(server_session, 1));
+        assert!(!kernel.domain_object_exists(server_session, child_object));
+
+        kernel.set_current_process(client_process)?;
+        let release_root = cmif_domain_release(1);
+        client_memory.write(0x2000, &release_root)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        kernel.set_current_process(server_process)?;
+        assert!(!kernel.domain_object_exists(server_session, 1));
+        assert_eq!(
+            kernel
+                .sessions
+                .iter()
+                .find(|session| session.server_handle == server_session)
+                .map(|session| session.domain_enabled),
+            Some(false)
+        );
         Ok(())
     }
 
