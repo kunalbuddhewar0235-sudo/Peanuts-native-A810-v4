@@ -258,11 +258,20 @@ pub enum KernelError {
     /// A guest-memory SVC requires an attached guest address space.
     MemoryUnavailable,
     /// The requested event handle does not exist.
-    InvalidEventHandle { handle: u32 },
+    InvalidEventHandle {
+        /// Rejected guest-visible event handle.
+        handle: u32,
+    },
     /// WaitSynchronization received an invalid handle count.
-    InvalidWaitCount { count: i32 },
+    InvalidWaitCount {
+        /// Number of handles supplied by the guest.
+        count: i32,
+    },
     /// WaitSynchronization received an unsupported negative timeout.
-    InvalidWaitTimeout { timeout_ns: i64 },
+    InvalidWaitTimeout {
+        /// Requested timeout in nanoseconds.
+        timeout_ns: i64,
+    },
     /// Guest memory access failed.
     Memory(MemoryError),
 }
