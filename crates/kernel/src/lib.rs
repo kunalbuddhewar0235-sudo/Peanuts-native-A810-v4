@@ -469,7 +469,9 @@ impl MemoryPoolAccountant {
         }
 
         match target {
-            MemoryPoolKind::Application => unreachable!("validated above"),
+            MemoryPoolKind::Application => {
+                return Err(KernelError::InvalidTemporaryMemoryBorrowTarget { pool: target });
+            }
             MemoryPoolKind::Applet => {
                 self.borrowed.applet_bytes = self
                     .borrowed
@@ -506,7 +508,9 @@ impl MemoryPoolAccountant {
         let base_limit = match target {
             MemoryPoolKind::Applet => self.limits.applet_bytes,
             MemoryPoolKind::System => self.limits.system_bytes,
-            MemoryPoolKind::Application => unreachable!("validated above"),
+            MemoryPoolKind::Application => {
+                return Err(KernelError::InvalidTemporaryMemoryBorrowTarget { pool: target });
+            }
         };
         let restored_limit = base_limit
             .checked_add(remaining_borrow)
@@ -519,7 +523,9 @@ impl MemoryPoolAccountant {
             });
         }
         match target {
-            MemoryPoolKind::Application => unreachable!("validated above"),
+            MemoryPoolKind::Application => {
+                return Err(KernelError::InvalidTemporaryMemoryBorrowTarget { pool: target });
+            }
             MemoryPoolKind::Applet => self.borrowed.applet_bytes = remaining_borrow,
             MemoryPoolKind::System => self.borrowed.system_bytes = remaining_borrow,
         }
@@ -5746,9 +5752,12 @@ mod temporary_pool_borrow_tests {
             ),
             Err(KernelError::InvalidTemporaryMemoryBorrowTarget { .. })
         ));
-        assert!(
-            MAX_APPLICATION_TEMPORARY_BORROW_BYTES
-                == 10 * 1024 * 1024
-        );
+        assert!(matches!(
+            kernel.borrow_temporary_memory_from_application(
+                MemoryPoolKind::System,
+                MAX_APPLICATION_TEMPORARY_BORROW_BYTES + 1
+            ),
+            Err(KernelError::TemporaryMemoryBorrowLimitExceeded { .. })
+        ));
     }
 }
