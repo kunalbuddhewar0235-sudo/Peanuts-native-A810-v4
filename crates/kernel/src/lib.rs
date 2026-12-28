@@ -303,6 +303,12 @@ impl KernelProcess {
     /// Returns the number of process-local memory-object handles.
     pub fn memory_handle_count(&self) -> usize { self.handles.len() }
 
+    /// Returns the process heap base and currently committed size.
+    pub const fn heap(&self) -> (u64, u64) { (self.heap_base, self.heap_size) }
+
+    /// Returns whether this process has exited.
+    pub const fn is_exited(&self) -> bool { self.exited }
+
     /// Returns the number of active memory mappings owned by this process.
     pub fn memory_mapping_count(&self) -> usize { self.mappings.len() }
 }
@@ -3611,6 +3617,104 @@ mod tests {
         assert!(kernel.transfer_memory(MemoryHandle(raw_handle)).is_none());
         Ok(())
     }
+    #[test]
+    fn process_heaps_use_loader_supplied_regions_and_are_accounted_independently() -> Result<(), Box<dyn Error>> {
+        use super::{ProcessId, SVC_SET_HEAP_SIZE};
+        use switch1_memory::{GuestMemoryLayout, MemoryRange, MEMORY_STATE_HEAP};
+
+        let owner = ProcessId::new(1)
+            .ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
+        let receiver = ProcessId::new(2)
+            .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(receiver, 0x20_0000)?;
+
+        let owner_layout = GuestMemoryLayout {
+            heap_region: Some(MemoryRange {
+                base_address: 0x20_0000,
+                size: 0x20_0000,
+            }),
+            stack_region: None,
+            alias_region: None,
+        };
+        let receiver_layout = GuestMemoryLayout {
+            heap_region: Some(MemoryRange {
+                base_address: 0x40_0000,
+                size: 0x20_0000,
+            }),
+            stack_region: None,
+            alias_region: None,
+        };
+        let mut owner_memory = GuestMemory::try_new_with_layout(0x80_0000, owner_layout)?;
+        let mut receiver_memory = GuestMemory::try_new_with_layout(0x80_0000, receiver_layout)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        cpu.set_register(1, 0x20_0000)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_SET_HEAP_SIZE, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(cpu.register(1), Some(0x20_0000));
+        assert_eq!(kernel.process(owner)?.heap(), (0x20_0000, 0x20_0000));
+        assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0x20_0000);
+        assert_eq!(owner_memory.query_region(0x20_0000)?.memory_state, MEMORY_STATE_HEAP);
+
+        cpu.set_register(1, 0x20_0000)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_SET_HEAP_SIZE, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(cpu.register(1), Some(0x40_0000));
+        assert_eq!(kernel.process(receiver)?.heap(), (0x40_0000, 0x20_0000));
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0x20_0000);
+        assert_eq!(receiver_memory.query_region(0x40_0000)?.memory_state, MEMORY_STATE_HEAP);
+
+        // Shrinking one process's heap must not mutate the other process's layout or quota.
+        cpu.set_register(1, 0)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_SET_HEAP_SIZE, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0);
+        assert_eq!(owner_memory.query_region(0x20_0000)?.memory_state, 0);
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0x20_0000);
+        assert_eq!(receiver_memory.query_region(0x40_0000)?.memory_state, MEMORY_STATE_HEAP);
+        Ok(())
+    }
+
+    #[test]
+    fn process_destruction_requires_empty_memory_handles_mappings_and_heap() -> Result<(), Box<dyn Error>> {
+        use super::{ProcessId, SVC_CLOSE_HANDLE, SVC_CREATE_SHARED_MEMORY};
+        use switch1_memory::PAGE_SIZE;
+
+        let process = ProcessId::new(2)
+            .ok_or_else(|| std::io::Error::other("invalid process id"))?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(process, (PAGE_SIZE * 2) as u64)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        cpu.set_register(1, PAGE_SIZE as u64)?;
+        cpu.set_register(2, 3)?;
+        cpu.set_register(3, 1)?;
+        kernel.dispatch_svc_for_process(process, SVC_CREATE_SHARED_MEMORY, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        let handle = cpu.register(1).unwrap_or_default() as u32;
+        assert!(matches!(
+            kernel.destroy_process(process),
+            Err(KernelError::ProcessBusy { .. })
+        ));
+
+        cpu.set_register(0, u64::from(handle))?;
+        kernel.dispatch_svc_for_process(process, SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        kernel.destroy_process(process)?;
+        assert!(matches!(
+            kernel.process(process),
+            Err(KernelError::InvalidProcessId { .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn shared_memory_handles_are_process_scoped_and_enforce_remote_rights() -> Result<(), Box<dyn Error>> {
         use super::{
