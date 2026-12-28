@@ -1368,12 +1368,18 @@ impl fmt::Display for KernelError {
                 write!(f, "session endpoint handle {handle:#x} is invalid")
             }
             Self::InvalidPortHandle { handle } => {
-                write!(f, "port handle {handle:#x} is invalid for the current process")
+                write!(
+                    f,
+                    "port handle {handle:#x} is invalid for the current process"
+                )
             }
             Self::InvalidPortName => write!(f, "named port is missing or has an invalid name"),
             Self::PortNameAlreadyRegistered => write!(f, "named port is already registered"),
             Self::InvalidThreadLocalRegion { address } => {
-                write!(f, "ThreadLocalRegion {address:#x} is not 0x200-byte aligned")
+                write!(
+                    f,
+                    "ThreadLocalRegion {address:#x} is not 0x200-byte aligned"
+                )
             }
             Self::NoPendingSession => write!(f, "server port has no pending session"),
             Self::PortSessionLimitReached { limit } => {
@@ -1392,9 +1398,14 @@ impl fmt::Display for KernelError {
                 )
             }
             Self::UnsupportedIpcHandles => {
-                write!(f, "HIPC native handle transfer is not yet supported by this transport path")
+                write!(
+                    f,
+                    "HIPC native handle transfer is not yet supported by this transport path"
+                )
             }
-            Self::InvalidCmifReply => write!(f, "IPC response does not contain a valid SFCO CMIF header"),
+            Self::InvalidCmifReply => {
+                write!(f, "IPC response does not contain a valid SFCO CMIF header")
+            }
             Self::InvalidResourceLimitHandle { handle } => {
                 write!(f, "ResourceLimit handle {handle:#x} does not exist")
             }
@@ -2960,7 +2971,8 @@ impl Kernel {
         max_length: usize,
     ) -> Result<String, KernelError> {
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(max_length)
+        bytes
+            .try_reserve_exact(max_length)
             .map_err(|_| KernelError::AllocationFailed)?;
         for offset in 0..max_length {
             let current = address
@@ -3027,7 +3039,8 @@ impl Kernel {
         name: &str,
         max_sessions: usize,
     ) -> Result<u32, KernelError> {
-        let (server, _) = self.create_port_object(max_sessions, false, Some(name.to_owned()), false)?;
+        let (server, _) =
+            self.create_port_object(max_sessions, false, Some(name.to_owned()), false)?;
         Ok(server)
     }
 
@@ -3039,17 +3052,25 @@ impl Kernel {
         create_client_handle: bool,
     ) -> Result<(u32, u32), KernelError> {
         if max_sessions == 0 || max_sessions > 0x40 {
-            return Err(KernelError::InvalidWaitCount { count: max_sessions as u32 });
+            return Err(KernelError::InvalidWaitCount {
+                count: max_sessions as u32,
+            });
         }
         if let Some(name) = name.as_deref() {
             if name.is_empty() || name.len() > 0x80 || name.as_bytes().contains(&0) {
                 return Err(KernelError::InvalidPortName);
             }
-            if self.ports.iter().any(|port| port.name.as_deref() == Some(name)) {
+            if self
+                .ports
+                .iter()
+                .any(|port| port.name.as_deref() == Some(name))
+            {
                 return Err(KernelError::PortNameAlreadyRegistered);
             }
         }
-        self.ports.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        self.ports
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
         let id = self.next_port_id;
         let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
         let server_handle = self.allocate_handle()?;
@@ -3075,7 +3096,8 @@ impl Kernel {
 
     /// Creates a client session by connecting through a registered named port.
     pub fn connect_to_named_port(&mut self, name: &str) -> Result<u32, KernelError> {
-        let index = self.ports
+        let index = self
+            .ports
             .iter()
             .position(|port| port.name.as_deref() == Some(name))
             .ok_or(KernelError::InvalidPortName)?;
@@ -3084,20 +3106,25 @@ impl Kernel {
 
     /// Creates a client session through a process-local client-port handle.
     pub fn connect_to_port(&mut self, client_port_handle: u32) -> Result<u32, KernelError> {
-        let index = self.ports
+        let index = self
+            .ports
             .iter()
             .position(|port| {
                 port.owner_process_id == self.current_process_id
                     && port.client_handle == Some(client_port_handle)
             })
-            .ok_or(KernelError::InvalidPortHandle { handle: client_port_handle })?;
+            .ok_or(KernelError::InvalidPortHandle {
+                handle: client_port_handle,
+            })?;
         self.connect_to_port_index(index)
     }
 
     fn connect_to_port_index(&mut self, port_index: usize) -> Result<u32, KernelError> {
         let port = &self.ports[port_index];
         if port.sessions.len() >= port.max_sessions {
-            return Err(KernelError::PortSessionLimitReached { limit: port.max_sessions });
+            return Err(KernelError::PortSessionLimitReached {
+                limit: port.max_sessions,
+            });
         }
         let id = self.next_session_id;
         let next_id = id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
@@ -3105,9 +3132,17 @@ impl Kernel {
         let server_process_id = port.owner_process_id;
         let port_id = port.id;
         let is_light = port.is_light;
-        self.sessions.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
-        self.ports[port_index].sessions.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
-        self.ports[port_index].pending_sessions.try_reserve(1).map_err(|_| KernelError::AllocationFailed)?;
+        self.sessions
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.ports[port_index]
+            .sessions
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        self.ports[port_index]
+            .pending_sessions
+            .try_reserve(1)
+            .map_err(|_| KernelError::AllocationFailed)?;
         let client_handle = self.allocate_handle()?;
         self.adjust_process_resource_limit(
             client_process_id,
@@ -3137,16 +3172,27 @@ impl Kernel {
 
     /// Accepts the oldest pending connection on a server port.
     pub fn accept_session(&mut self, server_port_handle: u32) -> Result<u32, KernelError> {
-        let port_index = self.ports
+        let port_index = self
+            .ports
             .iter()
-            .position(|port| port.owner_process_id == self.current_process_id
-                && port.server_handle == server_port_handle)
-            .ok_or(KernelError::InvalidPortHandle { handle: server_port_handle })?;
-        let session_id = *self.ports[port_index].pending_sessions
-            .front().ok_or(KernelError::NoPendingSession)?;
-        let session_index = self.sessions.iter()
+            .position(|port| {
+                port.owner_process_id == self.current_process_id
+                    && port.server_handle == server_port_handle
+            })
+            .ok_or(KernelError::InvalidPortHandle {
+                handle: server_port_handle,
+            })?;
+        let session_id = *self.ports[port_index]
+            .pending_sessions
+            .front()
+            .ok_or(KernelError::NoPendingSession)?;
+        let session_index = self
+            .sessions
+            .iter()
             .position(|session| session.id == session_id)
-            .ok_or(KernelError::InvalidSessionHandle { handle: session_id as u32 })?;
+            .ok_or(KernelError::InvalidSessionHandle {
+                handle: session_id as u32,
+            })?;
         let server_handle = self.allocate_handle()?;
         let removed = self.ports[port_index].pending_sessions.pop_front();
         if removed != Some(session_id) {
@@ -3169,8 +3215,12 @@ impl Kernel {
         if address & 0x1FF != 0 {
             return Err(KernelError::InvalidThreadLocalRegion { address });
         }
-        let thread = self.threads.get_mut(&handle)
-            .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+        let thread = self
+            .threads
+            .get_mut(&handle)
+            .ok_or(KernelError::InvalidThreadHandle {
+                handle: handle.raw(),
+            })?;
         thread.thread_local_region = Some(address);
         Ok(())
     }
@@ -3184,16 +3234,16 @@ impl Kernel {
                 actual: thread.process_id.raw(),
             });
         }
-        let tls = thread.thread_local_region.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
+        let tls = thread
+            .thread_local_region
+            .ok_or(KernelError::ThreadLocalRegionUnavailable)?;
         Ok((handle, tls))
     }
 
-    fn read_ipc_message(
-        memory: &GuestMemory,
-        tls_address: u64,
-    ) -> Result<Vec<u8>, KernelError> {
+    fn read_ipc_message(memory: &GuestMemory, tls_address: u64) -> Result<Vec<u8>, KernelError> {
         let mut message = Vec::new();
-        message.try_reserve_exact(ipc::HIPC_MESSAGE_BUFFER_SIZE)
+        message
+            .try_reserve_exact(ipc::HIPC_MESSAGE_BUFFER_SIZE)
             .map_err(|_| KernelError::AllocationFailed)?;
         message.resize(ipc::HIPC_MESSAGE_BUFFER_SIZE, 0);
         memory.read(tls_address, &mut message)?;
@@ -3226,21 +3276,28 @@ impl Kernel {
             ));
         }
         let _cmif = ipc::CmifRequest::parse(&hipc)?;
-        let session_index = self.sessions.iter()
+        let session_index = self
+            .sessions
+            .iter()
             .position(|session| {
                 session.client_process_id == self.current_process_id
                     && session.client_handle == session_handle
                     && session.client_open
             })
-            .ok_or(KernelError::InvalidSessionHandle { handle: session_handle })?;
+            .ok_or(KernelError::InvalidSessionHandle {
+                handle: session_handle,
+            })?;
         if !self.sessions[session_index].server_open {
             return Err(KernelError::SessionRemoteClosed);
         }
-        self.sessions[session_index].pending_requests
+        self.sessions[session_index]
+            .pending_requests
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
         let request_id = self.next_ipc_request_id;
-        let next_request_id = request_id.checked_add(1).ok_or(KernelError::AllocationFailed)?;
+        let next_request_id = request_id
+            .checked_add(1)
+            .ok_or(KernelError::AllocationFailed)?;
         let request = KernelIpcRequest {
             id: request_id,
             client_process_id: self.current_process_id,
@@ -3248,24 +3305,40 @@ impl Kernel {
             client_tls_address: tls_address,
             message,
         };
-        self.sessions[session_index].pending_requests.push_back(request.clone());
+        self.sessions[session_index]
+            .pending_requests
+            .push_back(request.clone());
         self.next_ipc_request_id = next_request_id;
 
         let server_process = self.sessions[session_index].server_process_id;
         let server_handle = self.sessions[session_index].server_handle;
-        let waiting_server = self.threads.values()
-            .filter(|thread| thread.process_id == server_process
-                && thread.state == ThreadState::Waiting(WaitReason::Ipc)
-                && thread.pending_ipc_wait.as_ref()
-                    .is_some_and(|wait| wait.handles.contains(&server_handle)))
+        let waiting_server = self
+            .threads
+            .values()
+            .filter(|thread| {
+                thread.process_id == server_process
+                    && thread.state == ThreadState::Waiting(WaitReason::Ipc)
+                    && thread
+                        .pending_ipc_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.handles.contains(&server_handle))
+            })
             .min_by_key(|thread| (thread.priority, thread.ready_order))
             .map(KernelThread::handle);
         if let Some(server_thread) = waiting_server {
-            let index = self.threads.get(&server_thread)
+            let index = self
+                .threads
+                .get(&server_thread)
                 .and_then(|thread| thread.pending_ipc_wait.as_ref())
-                .and_then(|wait| wait.handles.iter().position(|handle| *handle == server_handle))
+                .and_then(|wait| {
+                    wait.handles
+                        .iter()
+                        .position(|handle| *handle == server_handle)
+                })
                 .ok_or(KernelError::AllocationFailed)?;
-            let pending = self.sessions[session_index].pending_requests.pop_front()
+            let pending = self.sessions[session_index]
+                .pending_requests
+                .pop_front()
                 .ok_or(KernelError::AllocationFailed)?;
             self.sessions[session_index].active_request = Some(pending.clone());
             if let Some(thread) = self.threads.get_mut(&server_thread) {
@@ -3274,8 +3347,12 @@ impl Kernel {
             self.wake_thread(server_thread)?;
         }
 
-        let client = self.threads.get_mut(&client_thread)
-            .ok_or(KernelError::InvalidThreadHandle { handle: client_thread.raw() })?;
+        let client =
+            self.threads
+                .get_mut(&client_thread)
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: client_thread.raw(),
+                })?;
         client.state = ThreadState::Waiting(WaitReason::Ipc);
         client.wake_deadline_ns = None;
         self.current_thread = None;
@@ -3296,7 +3373,9 @@ impl Kernel {
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
         if handles.len() > 0x40 {
-            return Err(KernelError::InvalidWaitCount { count: handles.len() as u32 });
+            return Err(KernelError::InvalidWaitCount {
+                count: handles.len() as u32,
+            });
         }
         if timeout_ns < -1 {
             return Err(KernelError::InvalidWaitTimeout { timeout_ns });
@@ -3304,11 +3383,17 @@ impl Kernel {
         let (server_thread, tls_address) = self.current_thread_tls()?;
 
         if reply_target != 0 {
-            let session_index = self.sessions.iter().position(|session| {
-                session.server_process_id == self.current_process_id
-                    && session.server_handle == reply_target
-                    && session.server_open
-            }).ok_or(KernelError::InvalidSessionHandle { handle: reply_target })?;
+            let session_index = self
+                .sessions
+                .iter()
+                .position(|session| {
+                    session.server_process_id == self.current_process_id
+                        && session.server_handle == reply_target
+                        && session.server_open
+                })
+                .ok_or(KernelError::InvalidSessionHandle {
+                    handle: reply_target,
+                })?;
             if self.sessions[session_index].active_request.is_none() {
                 return Err(KernelError::NoActiveSessionRequest);
             }
@@ -3319,11 +3404,19 @@ impl Kernel {
             {
                 return Err(KernelError::InvalidCmifReply);
             }
-            let request = self.sessions[session_index].active_request.take()
+            let request = self.sessions[session_index]
+                .active_request
+                .take()
                 .ok_or(KernelError::NoActiveSessionRequest)?;
-            let client_thread = request.client_thread.ok_or(KernelError::SessionRemoteClosed)?;
-            let client = self.threads.get_mut(&client_thread)
-                .ok_or(KernelError::InvalidThreadHandle { handle: client_thread.raw() })?;
+            let client_thread = request
+                .client_thread
+                .ok_or(KernelError::SessionRemoteClosed)?;
+            let client =
+                self.threads
+                    .get_mut(&client_thread)
+                    .ok_or(KernelError::InvalidThreadHandle {
+                        handle: client_thread.raw(),
+                    })?;
             if client.state != ThreadState::Waiting(WaitReason::Ipc) {
                 return Err(KernelError::InvalidThreadState {
                     handle: client_thread.raw(),
@@ -3341,7 +3434,9 @@ impl Kernel {
                     && session.server_open
                     && !session.pending_requests.is_empty()
             }) {
-                let request = self.sessions[session_index].pending_requests.pop_front()
+                let request = self.sessions[session_index]
+                    .pending_requests
+                    .pop_front()
                     .ok_or(KernelError::AllocationFailed)?;
                 self.sessions[session_index].active_request = Some(request.clone());
                 memory.write(tls_address, &request.message)?;
@@ -3367,17 +3462,25 @@ impl Kernel {
         }
 
         let mut stored_handles = Vec::new();
-        stored_handles.try_reserve_exact(handles.len())
+        stored_handles
+            .try_reserve_exact(handles.len())
             .map_err(|_| KernelError::AllocationFailed)?;
         stored_handles.extend_from_slice(handles);
         let deadline = if timeout_ns == -1 {
             None
         } else {
-            Some(self.clock_ns.checked_add(timeout_ns as u64)
-                .ok_or(KernelError::InvalidWaitTimeout { timeout_ns })?)
+            Some(
+                self.clock_ns
+                    .checked_add(timeout_ns as u64)
+                    .ok_or(KernelError::InvalidWaitTimeout { timeout_ns })?,
+            )
         };
-        let thread = self.threads.get_mut(&server_thread)
-            .ok_or(KernelError::InvalidThreadHandle { handle: server_thread.raw() })?;
+        let thread =
+            self.threads
+                .get_mut(&server_thread)
+                .ok_or(KernelError::InvalidThreadHandle {
+                    handle: server_thread.raw(),
+                })?;
         thread.pending_ipc_wait = Some(PendingIpcWait {
             handles: stored_handles,
             tls_address,
@@ -3396,20 +3499,28 @@ impl Kernel {
             .iter()
             .find(|session| {
                 (session.server_process_id == self.current_process_id
-                    && session.server_handle == raw_handle && session.server_open)
+                    && session.server_handle == raw_handle
+                    && session.server_open)
                     || (session.client_process_id == self.current_process_id
-                        && session.client_handle == raw_handle && session.client_open)
+                        && session.client_handle == raw_handle
+                        && session.client_open)
             })
             .map(|session| (session.is_light, session.name))
     }
 
     fn close_session_handle(&mut self, raw_handle: u32) -> Result<(), KernelError> {
-        let index = self.sessions.iter().position(|session| {
-            (session.server_process_id == self.current_process_id
-                && session.server_handle == raw_handle && session.server_open)
-                || (session.client_process_id == self.current_process_id
-                    && session.client_handle == raw_handle && session.client_open)
-        }).ok_or(KernelError::InvalidSessionHandle { handle: raw_handle })?;
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| {
+                (session.server_process_id == self.current_process_id
+                    && session.server_handle == raw_handle
+                    && session.server_open)
+                    || (session.client_process_id == self.current_process_id
+                        && session.client_handle == raw_handle
+                        && session.client_open)
+            })
+            .ok_or(KernelError::InvalidSessionHandle { handle: raw_handle })?;
         let is_server = self.sessions[index].server_process_id == self.current_process_id
             && self.sessions[index].server_handle == raw_handle;
         let session_id = self.sessions[index].id;
@@ -3654,10 +3765,12 @@ impl Kernel {
     ) -> Result<SvcAction, KernelError> {
         if let Some(handle) = self.current_thread {
             let (incoming, response, tls, wait, pending_result) = {
-                let thread = self
-                    .threads
-                    .get_mut(&handle)
-                    .ok_or(KernelError::InvalidThreadHandle { handle: handle.raw() })?;
+                let thread =
+                    self.threads
+                        .get_mut(&handle)
+                        .ok_or(KernelError::InvalidThreadHandle {
+                            handle: handle.raw(),
+                        })?;
                 (
                     thread.pending_ipc_incoming.take(),
                     thread.pending_ipc_response.take(),
@@ -3758,7 +3871,8 @@ impl Kernel {
                     return Err(KernelError::MemoryUnavailable);
                 };
                 let output = cpu.register(0).unwrap_or_default();
-                let name = Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
+                let name =
+                    Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
                 let result = match name.and_then(|name| self.connect_to_named_port(&name)) {
                     Ok(handle) => {
                         memory.write_u32(output, handle)?;
@@ -3810,7 +3924,9 @@ impl Kernel {
                 let result = if raw_light > 1 {
                     0xD801
                 } else {
-                    match name.and_then(|name| self.create_port(max_sessions, raw_light != 0, name.as_deref())) {
+                    match name.and_then(|name| {
+                        self.create_port(max_sessions, raw_light != 0, name.as_deref())
+                    }) {
                         Ok((server, client)) => {
                             memory.write_u32(server_out, server)?;
                             memory.write_u32(client_out, client)?;
@@ -3827,9 +3943,11 @@ impl Kernel {
                     return Err(KernelError::MemoryUnavailable);
                 };
                 let server_out = cpu.register(0).unwrap_or_default();
-                let name = Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
+                let name =
+                    Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
                 let max_sessions = cpu.register(2).unwrap_or_default() as usize;
-                let result = match name.and_then(|name| self.manage_named_port(&name, max_sessions)) {
+                let result = match name.and_then(|name| self.manage_named_port(&name, max_sessions))
+                {
                     Ok(server) => {
                         memory.write_u32(server_out, server)?;
                         RESULT_SUCCESS
@@ -3886,7 +4004,9 @@ impl Kernel {
                     return Ok(SvcAction::Returned);
                 }
                 let mut handles = Vec::new();
-                handles.try_reserve_exact(count).map_err(|_| KernelError::AllocationFailed)?;
+                handles
+                    .try_reserve_exact(count)
+                    .map_err(|_| KernelError::AllocationFailed)?;
                 for index in 0..count {
                     let offset = u64::try_from(index)
                         .ok()
@@ -3895,7 +4015,14 @@ impl Kernel {
                         .ok_or(KernelError::AllocationFailed)?;
                     handles.push(memory.read_u32(offset)?);
                 }
-                match self.reply_and_receive(&handles, reply_target, timeout, index_out, cpu, memory) {
+                match self.reply_and_receive(
+                    &handles,
+                    reply_target,
+                    timeout,
+                    index_out,
+                    cpu,
+                    memory,
+                ) {
                     Ok(action) => Ok(action),
                     Err(KernelError::InvalidSessionHandle { .. })
                     | Err(KernelError::InvalidPortHandle { .. }) => {
