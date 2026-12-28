@@ -5216,9 +5216,11 @@ mod pool_accounting_tests {
     fn system_resource_heap_uses_system_pool_and_releases_cleanly() -> Result<(), Box<dyn Error>> {
         let mut kernel = Kernel::new(0);
         kernel.set_memory_pool_limits(MemoryPoolLimits {
-            application_bytes: DEFAULT_PROCESS_MEMORY_LIMIT - 0x1000,
+            application_bytes: DEFAULT_PROCESS_MEMORY_LIMIT
+                - DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES
+                - 0x1000,
             applet_bytes: 0,
-            system_bytes: 0x1000,
+            system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES + 0x1000,
         })?;
         let first = process_id(4)?;
         let second = process_id(5)?;
@@ -5261,7 +5263,10 @@ mod pool_accounting_tests {
         assert_eq!(process.system_resource_bytes(), 0x1000);
         assert_eq!(process.memory_usage_bytes(), 0x7000);
         assert_eq!(kernel.memory_pool_usage().application_bytes, 0x6000);
-        assert_eq!(kernel.memory_pool_usage().system_bytes, 0x1000);
+        assert_eq!(
+            kernel.memory_pool_usage().system_bytes,
+            DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES + 0x1000
+        );
         Ok(())
     }
 
