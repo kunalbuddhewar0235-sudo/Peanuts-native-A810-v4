@@ -5,8 +5,8 @@
 mod npdm;
 
 pub use npdm::{
-    Aci0Subsection, AslrSelectedRegions, NPDM_ACI0_HEADER_SIZE, NPDM_META_SIZE,
-    NpdmError, NpdmInfo, NpdmSection, ProcessAddressSpaceLayout, ProcessMemoryCharges,
+    Aci0Subsection, AslrSelectedRegions, NPDM_ACI0_HEADER_SIZE, NPDM_META_SIZE, NpdmError,
+    NpdmInfo, NpdmSection, ProcessAddressSpaceLayout, ProcessMemoryCharges,
 };
 
 /// Returns the subsystem name for diagnostics and workspace smoke tests.
