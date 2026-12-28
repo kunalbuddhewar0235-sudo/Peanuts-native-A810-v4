@@ -9930,10 +9930,10 @@ mod session_resource_limit_tests {
 mod hipc_transport_tests {
     use super::{
         Aarch64Cpu, Kernel, MemoryHandle, ProcessId, RESULT_INTERRUPTED, RESULT_SUCCESS,
-        RESULT_TIMEOUT,
-        SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT,
-        SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER, SVC_SEND_SYNC_REQUEST,
-        SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
+        RESULT_TIMEOUT, SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT,
+        SVC_CREATE_PORT, SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER,
+        SVC_SEND_SYNC_REQUEST, SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION,
+        ThreadCreateInfo,
     };
     use std::error::Error;
     use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
@@ -10862,7 +10862,10 @@ mod hipc_transport_tests {
             super::SvcAction::Reschedule
         );
         assert_eq!(
-            kernel.threads.get(&client_thread).map(|thread| thread.state),
+            kernel
+                .threads
+                .get(&client_thread)
+                .map(|thread| thread.state),
             Some(super::ThreadState::Waiting(super::WaitReason::Ipc))
         );
         assert_eq!(kernel.sessions[0].pending_requests.len(), 1);
@@ -10871,10 +10874,7 @@ mod hipc_transport_tests {
         kernel.cancel_synchronization(client_thread)?;
         assert_eq!(kernel.schedule_next()?, Some(client_thread));
         kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
-        assert_eq!(
-            client_cpu.register(0),
-            Some(u64::from(RESULT_INTERRUPTED))
-        );
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_INTERRUPTED)));
         assert!(kernel.sessions[0].pending_requests.is_empty());
         assert!(kernel.sessions[0].active_request.is_none());
         Ok(())
@@ -10938,7 +10938,10 @@ mod hipc_transport_tests {
 
         kernel.cancel_synchronization(client_thread)?;
         assert_eq!(
-            kernel.threads.get(&client_thread).map(|thread| thread.state),
+            kernel
+                .threads
+                .get(&client_thread)
+                .map(|thread| thread.state),
             Some(super::ThreadState::Runnable)
         );
         server_memory.write(0x2000, &cmif_message(b"SFCO", 0))?;
@@ -10958,10 +10961,7 @@ mod hipc_transport_tests {
         assert!(kernel.sessions[0].active_request.is_none());
         assert_eq!(kernel.schedule_next()?, Some(client_thread));
         kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
-        assert_eq!(
-            client_cpu.register(0),
-            Some(u64::from(RESULT_INTERRUPTED))
-        );
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_INTERRUPTED)));
         let mut client_message = vec![0_u8; 0x100];
         client_memory.read(0x2000, &mut client_message)?;
         assert_eq!(&client_message[16..20], b"SFCI");
