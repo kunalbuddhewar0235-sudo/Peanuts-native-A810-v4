@@ -1796,24 +1796,20 @@ impl Kernel {
             SVC_CLOSE_HANDLE => {
                 let raw_handle = cpu.register(0).unwrap_or_default() as u32;
                 let handle = MemoryHandle(raw_handle);
-                let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
-                    let Some(memory) = memory.as_deref_mut() else {
-                        return Err(KernelError::MemoryUnavailable);
-                    };
-                    match memory.release_transfer_memory(&transfer) {
-                        Ok(()) => {
-                            self.transfer_memories.remove(&handle);
-                            RESULT_SUCCESS
-                        }
-                        Err(MemoryError::MappingConflict { .. }) => RESULT_INVALID_STATE,
-                        Err(error) => Self::memory_result_code(&error),
-                    }
-                } else if let Some(shared) = self.shared_memories.get(&handle) {
-                    if shared.mapping_count() != 0 {
-                        RESULT_INVALID_STATE
-                    } else {
-                        self.shared_memories.remove(&handle);
-                        RESULT_SUCCESS
+                let has_memory_handle = self.processes.iter()
+                    .find(|process| process.id == self.current_process_id)
+                    .is_some_and(|process| process.handles.iter().any(|entry| entry.handle == handle));
+                let result = if has_memory_handle {
+                    match self.close_process_memory_handle(
+                        self.current_process_id,
+                        handle,
+                        memory.as_deref_mut(),
+                    ) {
+                        Ok(()) => RESULT_SUCCESS,
+                        Err(KernelError::MemoryObjectBusy { .. }) => RESULT_INVALID_STATE,
+                        Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                        Err(KernelError::MemoryUnavailable) => RESULT_INVALID_MEMORY_STATE,
+                        Err(_) => RESULT_INVALID_HANDLE,
                     }
                 } else if let Some(event) = self.events.get(&EventHandle(raw_handle)) {
                     if event.waiters.is_empty() {
