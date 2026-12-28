@@ -9854,9 +9854,8 @@ mod hipc_transport_tests {
     use super::{
         Aarch64Cpu, Kernel, MemoryHandle, ProcessId, RESULT_SUCCESS, RESULT_TIMEOUT,
         SVC_ACCEPT_SESSION, SVC_CLOSE_HANDLE, SVC_CONNECT_TO_NAMED_PORT, SVC_CREATE_PORT,
-        SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER,
-        SVC_SEND_SYNC_REQUEST, SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER,
-        SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
+        SVC_REPLY_AND_RECEIVE, SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER, SVC_SEND_SYNC_REQUEST,
+        SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER, SVC_WAIT_SYNCHRONIZATION, ThreadCreateInfo,
     };
     use std::error::Error;
     use switch1_memory::{GuestMemory, MEMORY_STATE_HEAP, MemoryPermissions, PAGE_SIZE};
@@ -10757,5 +10756,4 @@ mod hipc_transport_tests {
         assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
         Ok(())
     }
-
 }
