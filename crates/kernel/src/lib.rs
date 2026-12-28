@@ -155,6 +155,8 @@ impl ThreadHandle {
 pub enum WaitReason {
     /// The thread is waiting for a timer deadline.
     Sleep,
+    /// The thread is blocked on a HIPC session request or reply.
+    Ipc,
     /// The thread is waiting to acquire a kernel mutex.
     Mutex(u32),
     /// The thread is waiting for a kernel event.
@@ -924,6 +926,7 @@ struct KernelIpcRequest {
 struct PendingIpcWait {
     handles: Vec<u32>,
     tls_address: u64,
+    index_address: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2312,10 +2315,10 @@ impl Kernel {
             .transfer_memories
             .iter()
             .any(|transfer| transfer.owner == id);
-        let has_owned_session = self
-            .sessions
-            .iter()
-            .any(|session| session.owner_process_id == id);
+        let has_owned_session = self.sessions.iter().any(|session| {
+            (session.server_process_id == id && session.server_open)
+                || (session.client_process_id == id && session.client_open)
+        });
         let has_open_resource_limit = self
             .resource_limits
             .iter()
