@@ -5375,11 +5375,17 @@ impl Kernel {
                     self.queue_ipc_failure_response(&request, RESULT_INVALID_STATE)?;
                 }
             }
-        } else if let Some(request) = self.sessions[index].active_request.as_mut()
-            && !request.client_cancelled
-        {
-            request.client_cancelled = true;
-            self.queue_ipc_failure_response(request, RESULT_INVALID_STATE)?;
+        } else {
+            let cancelled_request = match self.sessions[index].active_request.as_mut() {
+                Some(request) if !request.client_cancelled => {
+                    request.client_cancelled = true;
+                    Some(request.clone())
+                }
+                _ => None,
+            };
+            if let Some(request) = cancelled_request.as_ref() {
+                self.queue_ipc_failure_response(request, RESULT_INVALID_STATE)?;
+            }
         }
 
         if !self.sessions[index].server_open
