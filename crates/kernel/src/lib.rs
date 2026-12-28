@@ -245,6 +245,13 @@ enum ProcessMemoryObject {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessMemoryMapping {
+    object: ProcessMemoryObject,
+    address: u64,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProcessMemoryHandle {
     handle: MemoryHandle,
     object: ProcessMemoryObject,
@@ -256,6 +263,7 @@ struct ProcessMemoryHandle {
 pub struct KernelProcess {
     id: ProcessId,
     handles: Vec<ProcessMemoryHandle>,
+    mappings: Vec<ProcessMemoryMapping>,
     memory_limit_bytes: u64,
     owned_memory_bytes: u64,
     mapped_memory_bytes: u64,
@@ -268,6 +276,7 @@ impl KernelProcess {
         Self {
             id,
             handles: Vec::new(),
+            mappings: Vec::new(),
             memory_limit_bytes,
             owned_memory_bytes: 0,
             mapped_memory_bytes: 0,
@@ -291,6 +300,9 @@ impl KernelProcess {
 
     /// Returns the number of process-local memory-object handles.
     pub fn memory_handle_count(&self) -> usize { self.handles.len() }
+
+    /// Returns the number of active memory mappings owned by this process.
+    pub fn memory_mapping_count(&self) -> usize { self.mappings.len() }
 }
 
 #[derive(Clone)]
@@ -707,6 +719,59 @@ impl Kernel {
             rights: entry.rights,
         });
         Ok(handle)
+    }
+
+    fn reserve_process_mapping_record(
+        &mut self,
+        process_id: ProcessId,
+    ) -> Result<(), KernelError> {
+        let process = self.processes.iter_mut()
+            .find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        process.mappings.try_reserve(1).map_err(|_| KernelError::AllocationFailed)
+    }
+
+    fn record_process_mapping(
+        &mut self,
+        process_id: ProcessId,
+        object: ProcessMemoryObject,
+        address: u64,
+        size: u64,
+    ) -> Result<(), KernelError> {
+        let process = self.processes.iter_mut()
+            .find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        process.mappings.push(ProcessMemoryMapping { object, address, size });
+        Ok(())
+    }
+
+    fn remove_process_mapping(
+        &mut self,
+        process_id: ProcessId,
+        object: ProcessMemoryObject,
+        address: u64,
+        size: u64,
+    ) -> Result<(), KernelError> {
+        let process = self.processes.iter_mut()
+            .find(|process| process.id == process_id)
+            .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
+        let index = process.mappings.iter()
+            .position(|mapping| {
+                mapping.object == object && mapping.address == address && mapping.size == size
+            })
+            .ok_or(KernelError::MemoryObjectBusy { handle: 0 })?;
+        process.mappings.remove(index);
+        Ok(())
+    }
+
+    fn process_has_object_mapping(
+        &self,
+        process_id: ProcessId,
+        object: ProcessMemoryObject,
+    ) -> bool {
+        self.processes.iter()
+            .find(|process| process.id == process_id)
+            .is_some_and(|process| process.mappings.iter().any(|mapping| mapping.object == object))
     }
 
     fn process_handle_entry(
