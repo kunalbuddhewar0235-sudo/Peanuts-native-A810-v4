@@ -629,6 +629,54 @@ impl GuestMemory {
         self.layout
     }
 
+    fn release_backing_pages(
+        &mut self,
+        first_page: usize,
+        page_count: usize,
+    ) -> Result<(), MemoryError> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            if let Some(frame) = self.segments[segment_index]
+                .as_ref()
+                .and_then(|segment| segment[page_index])
+            {
+                if frame >= self.physical_pages.len() {
+                    return Err(MemoryError::BackingStoreInvariant);
+                }
+                frames.push((page, frame));
+            }
+        }
+        let active_count = self
+            .active_physical_pages
+            .checked_sub(frames.len())
+            .ok_or(MemoryError::BackingStoreInvariant)?;
+        self.free_physical_pages
+            .try_reserve(frames.len())
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for (page, frame) in frames {
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            let Some(segment) = self.segments[segment_index].as_mut() else {
+                return Err(MemoryError::BackingStoreInvariant);
+            };
+            if segment[page_index] != Some(frame) {
+                return Err(MemoryError::BackingStoreInvariant);
+            }
+            segment[page_index] = None;
+            self.physical_pages[frame] = empty_backing_page();
+            self.free_physical_pages.push(frame);
+        }
+        self.active_physical_pages = active_count;
+        Ok(())
+    }
+
     /// Reserves a free page-aligned range for a specific Horizon memory state.
     pub fn reserve_memory_state(
         &mut self,
@@ -656,12 +704,17 @@ impl GuestMemory {
                     actual: self.page_memory_state[page],
                 });
             }
-            if self.page_mapping_source[page] != NO_MAPPING
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            if self.segments[segment_index]
+                .as_ref()
+                .and_then(|segment| segment[page_index])
+                .is_some()
+                || self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
-                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -703,6 +756,7 @@ impl GuestMemory {
                 });
             }
         }
+        self.release_backing_pages(first_page, page_count)?;
         self.page_memory_state[first_page..first_page + page_count].fill(MEMORY_STATE_FREE);
         Ok(())
     }
@@ -745,7 +799,13 @@ impl GuestMemory {
                         actual: self.page_memory_state[page],
                     });
                 }
-                if self.page_mapping_source[page] != NO_MAPPING
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                if self.segments[segment_index]
+                    .as_ref()
+                    .and_then(|segment| segment[page_index])
+                    .is_some()
+                    || self.page_mapping_source[page] != NO_MAPPING
                     || self.page_mapping_destination[page] != NO_MAPPING
                     || self.page_shared_memory[page] != 0
                     || self.page_transfer_memory[page] != 0
@@ -777,6 +837,9 @@ impl GuestMemory {
                     });
                 }
             }
+        }
+        if old_pages > new_pages {
+            self.release_backing_pages(first_page + new_pages, old_pages - new_pages)?;
         }
         for offset in new_pages..old_pages {
             self.page_memory_state[first_page + offset] = MEMORY_STATE_FREE;
