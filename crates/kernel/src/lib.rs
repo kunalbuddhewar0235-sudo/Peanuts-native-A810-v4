@@ -190,7 +190,9 @@ pub struct MemoryHandle(u32);
 
 impl MemoryHandle {
     /// Returns the raw guest-visible handle value.
-    pub const fn raw(self) -> u32 { self.0 }
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
 }
 
 /// A typed handle for a kernel event.
@@ -1106,7 +1108,8 @@ impl Kernel {
             SVC_MAP_SHARED_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
@@ -1114,11 +1117,16 @@ impl Kernel {
                 let result = if let Some(shared) = self.shared_memories.get(&handle).cloned() {
                     if size != shared.size() {
                         RESULT_INVALID_SIZE
-                    } else if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
-                        .filter(|_| raw_permissions <= 7)
+                    } else if let Some(permissions) =
+                        MemoryPermissions::from_bits(raw_permissions as u8)
+                            .filter(|_| raw_permissions <= 7)
                     {
-                        memory.map_shared_memory_as_owner(address, &shared, permissions)
-                            .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                        memory
+                            .map_shared_memory_as_owner(address, &shared, permissions)
+                            .map_or_else(
+                                |error| Self::memory_result_code(&error),
+                                |_| RESULT_SUCCESS,
+                            )
                     } else {
                         0xD801
                     }
@@ -1131,7 +1139,8 @@ impl Kernel {
             SVC_UNMAP_SHARED_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
@@ -1139,8 +1148,10 @@ impl Kernel {
                     if size != shared.size() {
                         RESULT_INVALID_SIZE
                     } else {
-                        memory.unmap_shared_memory(address, &shared)
-                            .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                        memory.unmap_shared_memory(address, &shared).map_or_else(
+                            |error| Self::memory_result_code(&error),
+                            |_| RESULT_SUCCESS,
+                        )
                     }
                 } else {
                     RESULT_INVALID_HANDLE
@@ -1150,13 +1161,15 @@ impl Kernel {
             }
             SVC_CREATE_TRANSFER_MEMORY => {
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
-                let result = if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
-                    .filter(|_| raw_permissions <= 7)
+                let result = if let Some(permissions) =
+                    MemoryPermissions::from_bits(raw_permissions as u8)
+                        .filter(|_| raw_permissions <= 7)
                 {
                     match self.create_transfer_memory(memory, address, size, permissions) {
                         Ok(handle) => {
@@ -1173,16 +1186,18 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_CREATE_SHARED_MEMORY => {
-                let size = usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
                 let owner_raw = cpu.register(2).unwrap_or_default() as u32;
                 let remote_raw = cpu.register(3).unwrap_or_default() as u32;
-                let owner = MemoryPermissions::from_bits(owner_raw as u8)
-                    .filter(|_| owner_raw <= 7);
-                let remote = MemoryPermissions::from_bits(remote_raw as u8)
-                    .filter(|_| remote_raw <= 7);
+                let owner =
+                    MemoryPermissions::from_bits(owner_raw as u8).filter(|_| owner_raw <= 7);
+                let remote =
+                    MemoryPermissions::from_bits(remote_raw as u8).filter(|_| remote_raw <= 7);
                 let result = match (owner, remote) {
                     (Some(owner_permissions), Some(remote_permissions)) => {
-                        match self.create_shared_memory(size, owner_permissions, remote_permissions) {
+                        match self.create_shared_memory(size, owner_permissions, remote_permissions)
+                        {
                             Ok(handle) => {
                                 cpu.set_register(1, u64::from(handle.raw()))?;
                                 RESULT_SUCCESS
@@ -1300,7 +1315,8 @@ impl Kernel {
             SVC_MAP_TRANSFER_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
@@ -1309,8 +1325,12 @@ impl Kernel {
                     if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
                         .filter(|_| raw_permissions <= 7)
                     {
-                        memory.map_transfer_memory(address, &transfer, size, permissions)
-                            .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
+                        memory
+                            .map_transfer_memory(address, &transfer, size, permissions)
+                            .map_or_else(
+                                |error| Self::memory_result_code(&error),
+                                |_| RESULT_SUCCESS,
+                            )
                     } else {
                         0xD801
                     }
@@ -1323,12 +1343,14 @@ impl Kernel {
             SVC_UNMAP_TRANSFER_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size =
+                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
                 let result = if let Some(transfer) = self.transfer_memories.get(&handle).cloned() {
-                    memory.unmap_transfer_memory(address, &transfer, size)
+                    memory
+                        .unmap_transfer_memory(address, &transfer, size)
                         .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS)
                 } else {
                     RESULT_INVALID_HANDLE
@@ -2883,5 +2905,4 @@ mod tests {
         assert!(kernel.transfer_memory(MemoryHandle(raw_handle)).is_none());
         Ok(())
     }
-
 }
