@@ -42,6 +42,17 @@ pub const SVC_MAP_SHARED_MEMORY: u16 = 0x13;
 pub const SVC_UNMAP_SHARED_MEMORY: u16 = 0x14;
 /// Horizon SVC number: create a transfer-memory object.
 pub const SVC_CREATE_TRANSFER_MEMORY: u16 = 0x15;
+
+/// Horizon SVC: read a ResourceLimit object's configured value (0x30).
+pub const SVC_GET_RESOURCE_LIMIT_LIMIT_VALUE: u16 = 0x30;
+/// Horizon SVC: read a ResourceLimit object's current value (0x31).
+pub const SVC_GET_RESOURCE_LIMIT_CURRENT_VALUE: u16 = 0x31;
+/// Horizon SVC: read a ResourceLimit object's peak value (0x37).
+pub const SVC_GET_RESOURCE_LIMIT_PEAK_VALUE: u16 = 0x37;
+/// Horizon SVC: create a ResourceLimit object (0x7D).
+pub const SVC_CREATE_RESOURCE_LIMIT: u16 = 0x7D;
+/// Horizon SVC: set a ResourceLimit object's configured value (0x7E).
+pub const SVC_SET_RESOURCE_LIMIT_LIMIT_VALUE: u16 = 0x7E;
 /// Horizon SVC number: close a kernel object handle.
 pub const SVC_CLOSE_HANDLE: u16 = 0x16;
 /// Horizon SVC number: map transfer memory into an address space.
@@ -187,6 +198,100 @@ struct ProcessWideKeyWaiter {
     key_address: u64,
     mutex_address: u64,
     tag: u32,
+}
+
+/// A typed handle for a kernel-managed memory object.
+
+/// Typed guest-visible handle to a Horizon ResourceLimit object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceLimitHandle(u32);
+
+impl ResourceLimitHandle {
+    /// Returns the raw guest-visible handle value.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Resource categories accepted by Horizon ResourceLimit SVCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LimitableResource {
+    /// Maximum physical memory charge, in bytes.
+    PhysicalMemoryMax = 0,
+    /// Maximum number of process threads.
+    ThreadCountMax = 1,
+    /// Maximum number of process event objects.
+    EventCountMax = 2,
+    /// Maximum number of process transfer-memory objects.
+    TransferMemoryCountMax = 3,
+    /// Maximum number of process sessions.
+    SessionCountMax = 4,
+}
+
+impl TryFrom<u32> for LimitableResource {
+    type Error = KernelError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::PhysicalMemoryMax),
+            1 => Ok(Self::ThreadCountMax),
+            2 => Ok(Self::EventCountMax),
+            3 => Ok(Self::TransferMemoryCountMax),
+            4 => Ok(Self::SessionCountMax),
+            _ => Err(KernelError::InvalidLimitableResource { value }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResourceLimitValue {
+    limit: i64,
+    current: i64,
+    peak: i64,
+}
+
+impl ResourceLimitValue {
+    const fn new(limit: i64) -> Self {
+        Self {
+            limit,
+            current: 0,
+            peak: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KernelResourceLimit {
+    handle: ResourceLimitHandle,
+    owner_process: ProcessId,
+    values: [ResourceLimitValue; 5],
+    attached_processes: usize,
+}
+
+impl KernelResourceLimit {
+    fn new(handle: ResourceLimitHandle, owner_process: ProcessId) -> Self {
+        Self {
+            handle,
+            owner_process,
+            values: [
+                ResourceLimitValue::new(MAX_GUEST_ADDRESS_SPACE as i64),
+                ResourceLimitValue::new(i64::MAX),
+                ResourceLimitValue::new(i64::MAX),
+                ResourceLimitValue::new(i64::MAX),
+                ResourceLimitValue::new(i64::MAX),
+            ],
+            attached_processes: 0,
+        }
+    }
+
+    fn value(&self, resource: LimitableResource) -> &ResourceLimitValue {
+        &self.values[resource as usize]
+    }
+
+    fn value_mut(&mut self, resource: LimitableResource) -> &mut ResourceLimitValue {
+        &mut self.values[resource as usize]
+    }
 }
 
 /// A typed handle for a kernel-managed memory object.
@@ -650,6 +755,7 @@ pub struct KernelProcess {
     ipc_bytes: u64,
     gpu_bytes: u64,
     system_resource_bytes: u64,
+    resource_limit: Option<ResourceLimitHandle>,
     owned_memory_bytes: u64,
     mapped_memory_bytes: u64,
     heap_base: u64,
@@ -672,6 +778,7 @@ impl KernelProcess {
             ipc_bytes: 0,
             gpu_bytes: 0,
             system_resource_bytes: 0,
+            resource_limit: None,
             owned_memory_bytes: 0,
             mapped_memory_bytes: 0,
             heap_base: DEFAULT_HEAP_BASE,
@@ -958,6 +1065,48 @@ pub enum KernelError {
     },
 
     /// A temporary borrow requested an invalid destination pool.
+
+    /// A ResourceLimit handle is not registered with the kernel.
+    InvalidResourceLimitHandle {
+        /// Rejected guest-visible ResourceLimit handle.
+        handle: u32,
+    },
+    /// A LimitableResource numeric value is outside the supported enum.
+    InvalidLimitableResource {
+        /// Rejected numeric resource selector.
+        value: u32,
+    },
+    /// A ResourceLimit cannot be reduced below its current use.
+    ResourceLimitBelowCurrent {
+        /// Resource whose limit cannot be reduced.
+        resource: LimitableResource,
+        /// Requested new limit.
+        requested: i64,
+        /// Current resource use.
+        current: i64,
+    },
+    /// Resource use would exceed its attached ResourceLimit.
+    ResourceLimitExceeded {
+        /// Resource whose limit would be exceeded.
+        resource: LimitableResource,
+        /// Requested resource value after reservation.
+        requested: i64,
+        /// Configured resource limit.
+        limit: i64,
+    },
+    /// A process already has a ResourceLimit object attached.
+    ProcessResourceLimitAlreadyAttached {
+        /// Process receiving the duplicate attachment.
+        process_id: u64,
+    },
+    /// The ResourceLimit object is owned by a different process.
+    ResourceLimitOwnerMismatch {
+        /// Process which owns the ResourceLimit handle.
+        owner_process_id: u64,
+        /// Process requesting access to the handle.
+        caller_process_id: u64,
+    },
+    /// A temporary borrow requested an invalid destination pool.
     InvalidTemporaryMemoryBorrowTarget {
         /// Pool supplied as the borrow destination.
         pool: MemoryPoolKind,
@@ -1101,6 +1250,39 @@ impl fmt::Display for KernelError {
             ),
 
             Self::InvalidTemporaryMemoryBorrowTarget { pool } => {
+            Self::InvalidResourceLimitHandle { handle } => {
+                write!(f, "ResourceLimit handle {handle:#x} does not exist")
+            }
+            Self::InvalidLimitableResource { value } => {
+                write!(f, "LimitableResource value {value} is invalid")
+            }
+            Self::ResourceLimitBelowCurrent {
+                resource,
+                requested,
+                current,
+            } => write!(
+                f,
+                "cannot set {resource:?} limit to {requested}; current use is {current}"
+            ),
+            Self::ResourceLimitExceeded {
+                resource,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "{resource:?} reservation {requested} exceeds its ResourceLimit {limit}"
+            ),
+            Self::ProcessResourceLimitAlreadyAttached { process_id } => {
+                write!(f, "process {process_id} already has a ResourceLimit attached")
+            }
+            Self::ResourceLimitOwnerMismatch {
+                owner_process_id,
+                caller_process_id,
+            } => write!(
+                f,
+                "ResourceLimit belongs to process {owner_process_id}, not caller {caller_process_id}"
+            ),
+            Self::InvalidTemporaryMemoryBorrowTarget { pool } => {
                 write!(
                     f,
                     "{pool:?} cannot be a temporary Application-pool borrow target"
@@ -1186,6 +1368,7 @@ pub struct Kernel {
     events: BTreeMap<EventHandle, KernelEvent>,
     processes: Vec<KernelProcess>,
     memory_pools: MemoryPoolAccountant,
+    resource_limits: Vec<KernelResourceLimit>,
     temporary_memory_borrows: Vec<TemporaryMemoryBorrowRecord>,
     next_temporary_memory_borrow_id: u64,
     shared_memories: Vec<KernelSharedMemoryObject>,
@@ -1218,6 +1401,7 @@ impl Kernel {
                 MemoryPoolKind::Application,
             )],
             memory_pools: MemoryPoolAccountant::four_gib_mode(),
+            resource_limits: Vec::new(),
             temporary_memory_borrows: Vec::new(),
             next_temporary_memory_borrow_id: 1,
             shared_memories: Vec::new(),
