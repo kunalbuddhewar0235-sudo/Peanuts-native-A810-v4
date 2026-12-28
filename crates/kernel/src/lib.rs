@@ -8852,6 +8852,45 @@ mod hipc_transport_tests {
         message
     }
 
+    fn cmif_message_with_map_buffers(
+        signature: &[u8; 4],
+        method_id: u32,
+        send: &[(u64, u64, u8)],
+        receive: &[(u64, u64, u8)],
+        exchange: &[(u64, u64, u8)],
+    ) -> Vec<u8> {
+        let mut message = vec![0_u8; 0x100];
+        let header0 = 1_u32
+            | ((send.len() as u32) << 20)
+            | ((receive.len() as u32) << 24)
+            | ((exchange.len() as u32) << 28);
+        message[0..4].copy_from_slice(&header0.to_le_bytes());
+        message[4..8].copy_from_slice(&4_u32.to_le_bytes());
+
+        let mut cursor = 8_usize;
+        for descriptors in [send, receive, exchange] {
+            for (address, size, attributes) in descriptors {
+                let tag = (u32::try_from(*attributes).unwrap_or(0) & 0x3)
+                    | ((((*size >> 32) as u32) & 0xF) << 24)
+                    | ((((*address >> 32) as u32) & 0xF) << 28)
+                    | ((((*address >> 36) as u32) & 0x7) << 2);
+                message[cursor..cursor + 4]
+                    .copy_from_slice(&(*size as u32).to_le_bytes());
+                message[cursor + 4..cursor + 8]
+                    .copy_from_slice(&(*address as u32).to_le_bytes());
+                message[cursor + 8..cursor + 12].copy_from_slice(&tag.to_le_bytes());
+                cursor += 12;
+            }
+        }
+        let raw_offset = cursor.div_ceil(16) * 16;
+        message[raw_offset..raw_offset + 4].copy_from_slice(signature);
+        message[raw_offset + 4..raw_offset + 6].copy_from_slice(&1_u16.to_le_bytes());
+        message[raw_offset + 8..raw_offset + 12].copy_from_slice(&method_id.to_le_bytes());
+        message[raw_offset + 12..raw_offset + 16]
+            .copy_from_slice(&0xAABB_CCDD_u32.to_le_bytes());
+        message
+    }
+
     fn thread_info(entry_pc: u64, priority: i32) -> ThreadCreateInfo {
         ThreadCreateInfo {
             entry_pc,
@@ -9065,5 +9104,144 @@ mod hipc_transport_tests {
         assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
 
         Ok(())
+    #[test]
+    fn synchronous_ipc_maps_send_receive_and_exchange_buffers_and_cleans_them_up()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+
+        let server_port = kernel.manage_named_port("test:buffers", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:buffers")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut server_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x3000, 0x4000] {
+            server_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        server_memory.write_u32(0x4000, server_session)?;
+
+        let mut client_memory = GuestMemory::try_new(0x20000)?;
+        for address in [0x2000, 0x5000, 0x6000, 0x7000] {
+            client_memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        }
+        client_memory.write(0x5000, b"senddata")?;
+        client_memory.write(0x7000, b"exchange")?;
+
+        let mut server_cpu = Aarch64Cpu::new(0);
+        let mut client_cpu = Aarch64Cpu::new(0);
+        kernel.set_current_process(server_process)?;
+        let server_thread = kernel.create_thread(thread_info(0x100, 20))?;
+        kernel.set_thread_local_region(server_thread, 0x2000)?;
+        kernel.start_thread(server_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(server_thread));
+
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, 0)?;
+        server_cpu.set_register(4, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+
+        let request = cmif_message_with_map_buffers(
+            b"SFCI",
+            0x2B,
+            &[(0x5000, 8, 0)],
+            &[(0x6000, 8, 0)],
+            &[(0x7000, 8, 0)],
+        );
+        client_memory.write(0x2000, &request)?;
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread, Some(server_thread));
+
+        kernel.complete_pending_ipc(&mut server_cpu, &mut server_memory)?;
+        assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let mut received = vec![0_u8; 0x100];
+        server_memory.read(0x2000, &mut received)?;
+        let parsed = super::ipc::HipcMessage::parse(&received)?;
+        assert_eq!(parsed.map_descriptors.len(), 3);
+        let send_address = parsed.map_descriptors[0].address;
+        let receive_address = parsed.map_descriptors[1].address;
+        let exchange_address = parsed.map_descriptors[2].address;
+        assert_ne!(send_address, 0x5000);
+        assert_ne!(receive_address, 0x6000);
+        assert_ne!(exchange_address, 0x7000);
+
+        let mut input = [0_u8; 8];
+        server_memory.read(send_address, &mut input)?;
+        assert_eq!(&input, b"senddata");
+        server_memory.read(exchange_address, &mut input)?;
+        assert_eq!(&input, b"exchange");
+        assert!(server_memory.write(send_address, b"overwrite").is_err());
+        server_memory.write(receive_address, b"recvdata")?;
+        server_memory.write(exchange_address, b"exchanged")?;
+
+        let response = cmif_message_with_map_buffers(b"SFCO", 0, &[], &[], &[]);
+        server_memory.write(0x2000, &response)?;
+        server_cpu.set_register(0, 0x3000)?;
+        server_cpu.set_register(1, 0x4000)?;
+        server_cpu.set_register(2, 1)?;
+        server_cpu.set_register(3, u64::from(server_session))?;
+        server_cpu.set_register(4, 0)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_REPLY_AND_RECEIVE,
+                &mut server_cpu,
+                &mut server_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_TIMEOUT)));
+        assert_eq!(
+            server_memory.query_region(send_address)?.memory_state,
+            0
+        );
+        assert_eq!(
+            server_memory.query_region(receive_address)?.memory_state,
+            0
+        );
+        assert_eq!(
+            server_memory.query_region(exchange_address)?.memory_state,
+            0
+        );
+
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        kernel.complete_pending_ipc(&mut client_cpu, &mut client_memory)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        let mut output = [0_u8; 8];
+        client_memory.read(0x5000, &mut output)?;
+        assert_eq!(&output, b"senddata");
+        client_memory.read(0x6000, &mut output)?;
+        assert_eq!(&output, b"recvdata");
+        client_memory.read(0x7000, &mut output)?;
+        assert_eq!(&output, b"exchanged");
+
+        Ok(())
+    }
+
     }
 }
