@@ -265,8 +265,13 @@ struct ProcessMemoryHandle {
 const MEBIBYTE: u64 = 1024 * 1024;
 /// Default applet-pool ceiling in fixed 4 GiB mode.
 pub const DEFAULT_APPLET_POOL_BYTES: u64 = 40 * MEBIBYTE;
-/// Default system-pool ceiling in fixed 4 GiB mode.
-pub const DEFAULT_SYSTEM_POOL_BYTES: u64 = 44 * MEBIBYTE;
+/// Runtime working-set reservation, rounded to a page boundary and near 11.9 MiB.
+pub const DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES: u64 = 3_046 * 4_096;
+/// Uncommitted base heap budget for system mods and asset redirection.
+pub const DEFAULT_SYSTEM_MOD_HEAP_BYTES: u64 = 32 * MEBIBYTE;
+/// Total System-pool ceiling: runtime reserve plus the bounded base heap.
+pub const DEFAULT_SYSTEM_POOL_BYTES: u64 =
+    DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES + DEFAULT_SYSTEM_MOD_HEAP_BYTES;
 
 /// Global memory pool charged for process-owned allocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +383,7 @@ impl MemoryPoolAccountant {
             usage: MemoryPoolUsage {
                 application_bytes: 0,
                 applet_bytes: 0,
-                system_bytes: 0,
+                system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES,
             },
         }
     }
@@ -1077,6 +1082,13 @@ impl Kernel {
     /// Returns current global memory-pool use.
     pub const fn memory_pool_usage(&self) -> MemoryPoolUsage {
         self.memory_pools.usage
+    }
+
+    /// Returns unused capacity in the System pool for mods and system resources.
+    pub const fn system_pool_available_bytes(&self) -> u64 {
+        self.memory_pools
+            .limit(MemoryPoolKind::System)
+            .saturating_sub(self.memory_pools.used(MemoryPoolKind::System))
     }
 
     /// Reconfigures pool ceilings without invalidating existing reservations.
@@ -5052,9 +5064,10 @@ mod tests {
 #[cfg(test)]
 mod pool_accounting_tests {
     use super::{
-        DEFAULT_APPLET_POOL_BYTES, DEFAULT_PROCESS_MEMORY_LIMIT, DEFAULT_SYSTEM_POOL_BYTES, Kernel,
-        KernelError, MemoryPoolKind, MemoryPoolLimits, MemoryPoolUsage, ProcessId,
-        ProcessMemoryClass, ProcessResourceLimits,
+        DEFAULT_APPLET_POOL_BYTES, DEFAULT_PROCESS_MEMORY_LIMIT, DEFAULT_SYSTEM_MOD_HEAP_BYTES,
+        DEFAULT_SYSTEM_POOL_BYTES, DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES, Kernel, KernelError,
+        MemoryPoolKind, MemoryPoolLimits, MemoryPoolUsage, ProcessId, ProcessMemoryClass,
+        ProcessResourceLimits,
     };
     use std::error::Error;
     use switch1_loader::{AslrSelectedRegions, NpdmInfo, ProcessAddressSpaceLayout};
@@ -5130,6 +5143,15 @@ mod pool_accounting_tests {
             limits.application_bytes + limits.applet_bytes + limits.system_bytes,
             0x1_0000_0000
         );
+        let kernel = Kernel::new(0);
+        assert_eq!(
+            kernel.memory_pool_usage().system_bytes,
+            DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES
+        );
+        assert_eq!(
+            kernel.system_pool_available_bytes(),
+            DEFAULT_SYSTEM_MOD_HEAP_BYTES
+        );
     }
 
     #[test]
@@ -5139,7 +5161,7 @@ mod pool_accounting_tests {
         kernel.set_memory_pool_limits(MemoryPoolLimits {
             application_bytes: 0x1000,
             applet_bytes: 0x1000,
-            system_bytes: 0x1000,
+            system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES + 0x1000,
         })?;
         let first = process_id(2)?;
         let second = process_id(3)?;
@@ -5175,7 +5197,7 @@ mod pool_accounting_tests {
             MemoryPoolUsage {
                 application_bytes: 0x1000,
                 applet_bytes: 0,
-                system_bytes: 0,
+                system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES,
             }
         );
         kernel.release_process_memory(first, ProcessMemoryClass::StaticCode, 0x1000)?;
@@ -5212,7 +5234,10 @@ mod pool_accounting_tests {
         ));
         assert_eq!(kernel.process(first)?.system_resource_bytes(), 0x1000);
         kernel.release_process_system_resources(first, 0x1000)?;
-        assert_eq!(kernel.memory_pool_usage().system_bytes, 0);
+        assert_eq!(
+            kernel.memory_pool_usage().system_bytes,
+            DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES
+        );
         Ok(())
     }
 
@@ -5248,8 +5273,8 @@ mod pool_accounting_tests {
         let mut kernel = Kernel::new(0);
         kernel.set_memory_pool_limits(MemoryPoolLimits {
             application_bytes: 0,
-            applet_bytes: DEFAULT_PROCESS_MEMORY_LIMIT,
-            system_bytes: 0,
+            applet_bytes: DEFAULT_PROCESS_MEMORY_LIMIT - DEFAULT_SYSTEM_POOL_BYTES,
+            system_bytes: DEFAULT_SYSTEM_POOL_BYTES,
         })?;
 
         assert!(matches!(
@@ -5263,7 +5288,14 @@ mod pool_accounting_tests {
             kernel.process(id),
             Err(KernelError::InvalidProcessId { .. })
         ));
-        assert_eq!(kernel.memory_pool_usage(), MemoryPoolUsage::default());
+        assert_eq!(
+            kernel.memory_pool_usage(),
+            MemoryPoolUsage {
+                application_bytes: 0,
+                applet_bytes: 0,
+                system_bytes: DEFAULT_SYSTEM_RUNTIME_RESERVE_BYTES,
+            }
+        );
         Ok(())
     }
 
