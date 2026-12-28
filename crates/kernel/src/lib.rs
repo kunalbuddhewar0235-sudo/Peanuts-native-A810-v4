@@ -5305,7 +5305,7 @@ impl Kernel {
     fn close_session_handle(
         &mut self,
         raw_handle: u32,
-        mut memory: Option<&mut GuestMemory>,
+        memory: Option<&mut GuestMemory>,
     ) -> Result<(), KernelError> {
         let index = self
             .sessions
@@ -5361,7 +5361,7 @@ impl Kernel {
 
         if is_server {
             if let Some(mut request) = self.sessions[index].active_request.take() {
-                if let Some(server_memory) = memory.as_deref_mut() {
+                if let Some(server_memory) = memory {
                     self.release_ipc_buffer_mappings(&mut request, server_memory)?;
                 } else if request.ipc_charge_bytes != 0 {
                     self.release_process_memory(
