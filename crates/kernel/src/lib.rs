@@ -4624,7 +4624,6 @@ impl Kernel {
                     index,
                     memory,
                 ) {
-                    self.release_ipc_buffer_mappings(&mut request, memory)?;
                     self.sessions[session_index]
                         .pending_requests
                         .push_front(request);
