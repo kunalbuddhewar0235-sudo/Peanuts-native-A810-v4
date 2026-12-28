@@ -12,6 +12,20 @@ use switch1_memory::{GuestMemory, MemoryError};
 
 const NOP: u32 = 0xD503_201F;
 
+/// Result of executing one AArch64 instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// One ordinary guest instruction completed.
+    Executed,
+    /// A guest SVC instruction trapped to the Horizon kernel.
+    SupervisorCall {
+        /// The 16-bit immediate supplied by the guest instruction.
+        immediate: u16,
+        /// Address of the SVC instruction, before the PC advanced.
+        instruction_pc: u64,
+    },
+}
+
 /// AArch64 condition flags.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Nzcv {
@@ -162,8 +176,8 @@ impl Aarch64Cpu {
 
         if instruction == NOP {
             // Architectural no-op.
-        } else if is_movz(instruction) {
-            self.execute_movz(instruction)?;
+        } else if is_wide_immediate(instruction) {
+            self.execute_wide_immediate(instruction)?;
         } else if is_add_sub_immediate(instruction) {
             self.execute_add_sub_immediate(instruction);
         } else if is_unconditional_branch(instruction) {
@@ -172,6 +186,12 @@ impl Aarch64Cpu {
             }
             let immediate = sign_extend(instruction & 0x03FF_FFFF, 26);
             next_pc = current_pc.wrapping_add_signed(i64::from(immediate) * 4);
+        } else if is_conditional_branch(instruction) {
+            let condition = (instruction & 0xF) as u8;
+            if self.condition_holds(condition) {
+                let immediate = sign_extend((instruction >> 5) & 0x7_FFFF, 19);
+                next_pc = current_pc.wrapping_add_signed(i64::from(immediate) * 4);
+            }
         } else if is_compare_branch(instruction) {
             let is_64_bit = instruction & (1 << 31) != 0;
             let nonzero = instruction & (1 << 24) != 0;
@@ -196,6 +216,15 @@ impl Aarch64Cpu {
                 }
             }
             next_pc = target;
+        } else if is_logical_shifted_register(instruction) {
+            self.execute_logical_shifted_register(instruction)?;
+        } else if is_svc(instruction) {
+            let immediate = ((instruction >> 5) & 0xFFFF) as u16;
+            self.program_counter = next_pc;
+            return Ok(StepOutcome::SupervisorCall {
+                immediate,
+                instruction_pc: current_pc,
+            });
         } else if is_unsigned_load_store(instruction) {
             self.execute_unsigned_load_store(instruction, memory)?;
         } else {
@@ -206,30 +235,126 @@ impl Aarch64Cpu {
         }
 
         self.program_counter = next_pc;
-        Ok(())
+        Ok(StepOutcome::Executed)
     }
 
-    fn execute_movz(&mut self, instruction: u32) -> Result<(), CpuError> {
+    fn execute_wide_immediate(&mut self, instruction: u32) -> Result<(), CpuError> {
         let is_64_bit = instruction & (1 << 31) != 0;
+        let operation = (instruction >> 29) & 0x3;
         let halfword = (instruction >> 21) & 0x3;
-        if !is_64_bit && halfword > 1 {
+        if (!is_64_bit && halfword > 1) || operation == 1 {
             return Err(CpuError::UnsupportedInstruction {
                 pc: self.program_counter,
                 instruction,
             });
         }
 
-        let immediate = u64::from((instruction >> 5) & 0xFFFF);
-        let value = immediate << (halfword * 16);
+        let shift = halfword * 16;
+        let mask = if is_64_bit { u64::MAX } else { u64::from(u32::MAX) };
+        let immediate = (u64::from((instruction >> 5) & 0xFFFF) << shift) & mask;
         let destination = (instruction & 0x1F) as usize;
-        if destination != 31 {
-            self.registers[destination] = if is_64_bit {
-                value
-            } else {
-                value & u64::from(u32::MAX)
-            };
+        if destination == 31 {
+            return Ok(());
+        }
+
+        self.registers[destination] = match operation {
+            0 => (!immediate) & mask, // MOVN
+            2 => immediate,           // MOVZ
+            3 => (self.registers[destination] & !(0xFFFF_u64 << shift)) | immediate, // MOVK
+            _ => {
+                return Err(CpuError::UnsupportedInstruction {
+                    pc: self.program_counter,
+                    instruction,
+                });
+            }
+        };
+        Ok(())
+    }
+
+    fn execute_logical_shifted_register(
+        &mut self,
+        instruction: u32,
+    ) -> Result<(), CpuError> {
+        let is_64_bit = instruction & (1 << 31) != 0;
+        let operation = (instruction >> 29) & 0x3;
+        let invert = instruction & (1 << 21) != 0;
+        let shift_type = (instruction >> 22) & 0x3;
+        let shift_amount = (instruction >> 10) & 0x3F;
+        if (!is_64_bit && shift_amount >= 32) {
+            return Err(CpuError::UnsupportedInstruction {
+                pc: self.program_counter,
+                instruction,
+            });
+        }
+
+        let width_mask = if is_64_bit { u64::MAX } else { u64::from(u32::MAX) };
+        let rm = ((instruction >> 16) & 0x1F) as usize;
+        let rn = ((instruction >> 5) & 0x1F) as usize;
+        let rd = (instruction & 0x1F) as usize;
+        let lhs = self.read_gpr(rn, is_64_bit, false) & width_mask;
+        let mut rhs = self.read_gpr(rm, is_64_bit, false) & width_mask;
+
+        rhs = match shift_type {
+            0 => rhs.wrapping_shl(shift_amount as u32) & width_mask,
+            1 => rhs.wrapping_shr(shift_amount as u32),
+            2 if is_64_bit => ((rhs as i64) >> shift_amount) as u64,
+            2 => (((rhs as u32 as i32) >> shift_amount) as u32) as u64,
+            3 if is_64_bit => rhs.rotate_right(shift_amount as u32),
+            3 => u64::from((rhs as u32).rotate_right(shift_amount as u32)),
+            _ => rhs,
+        } & width_mask;
+        if invert {
+            rhs = (!rhs) & width_mask;
+        }
+
+        let result = match operation {
+            0 => lhs & rhs, // AND / BIC
+            1 => lhs | rhs, // ORR / ORN
+            2 => lhs ^ rhs, // EOR / EON
+            3 => lhs & rhs, // ANDS / BICS
+            _ => {
+                return Err(CpuError::UnsupportedInstruction {
+                    pc: self.program_counter,
+                    instruction,
+                });
+            }
+        } & width_mask;
+
+        if rd != 31 {
+            self.registers[rd] = result;
+        }
+        if operation == 3 {
+            self.nzcv.negative = result & sign_bit(is_64_bit) != 0;
+            self.nzcv.zero = result == 0;
+            self.nzcv.carry = false;
+            self.nzcv.overflow = false;
         }
         Ok(())
+    }
+
+    fn condition_holds(&self, condition: u8) -> bool {
+        let n = self.nzcv.negative;
+        let z = self.nzcv.zero;
+        let c = self.nzcv.carry;
+        let v = self.nzcv.overflow;
+        match condition & 0xF {
+            0x0 => z,             // EQ
+            0x1 => !z,            // NE
+            0x2 => c,             // CS / HS
+            0x3 => !c,            // CC / LO
+            0x4 => n,             // MI
+            0x5 => !n,            // PL
+            0x6 => v,             // VS
+            0x7 => !v,            // VC
+            0x8 => c && !z,       // HI
+            0x9 => !c || z,       // LS
+            0xA => n == v,        // GE
+            0xB => n != v,        // LT
+            0xC => !z && n == v,  // GT
+            0xD => z || n != v,   // LE
+            0xE => true,          // AL
+            _ => false,           // NV
+        }
     }
 
     fn execute_add_sub_immediate(&mut self, instruction: u32) {
@@ -338,8 +463,8 @@ impl Aarch64Cpu {
     }
 }
 
-const fn is_movz(instruction: u32) -> bool {
-    instruction & 0x1F80_0000 == 0x1280_0000 && (instruction >> 29) & 0x3 == 0x2
+const fn is_wide_immediate(instruction: u32) -> bool {
+    instruction & 0x1F80_0000 == 0x1280_0000
 }
 
 const fn is_add_sub_immediate(instruction: u32) -> bool {
@@ -352,6 +477,18 @@ const fn is_unconditional_branch(instruction: u32) -> bool {
 
 const fn is_compare_branch(instruction: u32) -> bool {
     instruction & 0x7E00_0000 == 0x3400_0000
+}
+
+const fn is_conditional_branch(instruction: u32) -> bool {
+    instruction & 0xFF00_0010 == 0x5400_0000
+}
+
+const fn is_logical_shifted_register(instruction: u32) -> bool {
+    instruction & 0x1F00_0000 == 0x0A00_0000
+}
+
+const fn is_svc(instruction: u32) -> bool {
+    instruction & 0xFFE0_001F == 0xD400_0001
 }
 
 const fn is_branch_register(instruction: u32) -> bool {
@@ -374,7 +511,7 @@ const fn sign_bit(is_64_bit: bool) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Aarch64Cpu, CpuError};
+    use super::{Aarch64Cpu, CpuError, StepOutcome};
     use std::error::Error;
     use switch1_memory::GuestMemory;
 
@@ -424,6 +561,58 @@ mod tests {
         assert!(cpu.nzcv().carry);
         assert!(!cpu.nzcv().negative);
         assert!(!cpu.nzcv().overflow);
+        Ok(())
+    }
+
+
+    #[test]
+    fn executes_movn_movk_and_logical_shifted_register() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0x9280_0000)?; // MOVN X0, #0 -> all ones
+        memory.write_u32(4, 0xF2A0_2460)?; // MOVK X0, #0x123, LSL #16
+        memory.write_u32(8, 0xAA02_0021)?; // ORR X1, X1, X2
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, 0x0F00)?;
+        cpu.set_register(2, 0x00F0)?;
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::MAX));
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.register(0), Some(0xFFFF_FFFF_FFFE_FFFF));
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.register(1), Some(0x0FF0));
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_branch_uses_nzcv_flags() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0x3100_0420)?; // ADDS W0, W1, #1
+        memory.write_u32(4, 0x5400_0040)?; // B.EQ +8
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, u64::from(u32::MAX))?;
+        cpu.step(&mut memory)?;
+        cpu.step(&mut memory)?;
+        assert_eq!(cpu.pc(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn svc_instruction_returns_supervisor_call_trap() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0, 0xD400_0001 | (0x1234 << 5))?;
+
+        let mut cpu = Aarch64Cpu::new(0);
+        let outcome = cpu.step(&mut memory)?;
+        assert_eq!(
+            outcome,
+            StepOutcome::SupervisorCall {
+                immediate: 0x1234,
+                instruction_pc: 0
+            }
+        );
+        assert_eq!(cpu.pc(), 4);
         Ok(())
     }
 
