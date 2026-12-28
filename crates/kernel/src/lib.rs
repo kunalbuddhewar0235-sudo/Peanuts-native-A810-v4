@@ -4316,13 +4316,19 @@ impl Kernel {
                 };
                 let server_out = cpu.register(0).unwrap_or_default();
                 let client_out = cpu.register(1).unwrap_or_default();
-                let result = match self.create_session(false, 0) {
-                    Ok((server, client)) => {
-                        memory.write_u32(server_out, server)?;
-                        memory.write_u32(client_out, client)?;
-                        RESULT_SUCCESS
+                let raw_is_light = cpu.register(2).unwrap_or_default() as u32;
+                let name = cpu.register(3).unwrap_or_default();
+                let result = if raw_is_light > 1 {
+                    0xD801
+                } else {
+                    match self.create_session(raw_is_light != 0, name) {
+                        Ok((server, client)) => {
+                            memory.write_u32(server_out, server)?;
+                            memory.write_u32(client_out, client)?;
+                            RESULT_SUCCESS
+                        }
+                        Err(_) => RESULT_INVALID_STATE,
                     }
-                    Err(_) => RESULT_INVALID_STATE,
                 };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
@@ -8222,6 +8228,8 @@ mod session_resource_limit_tests {
         memory.reserve_memory_state(0x1000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         cpu.set_register(0, 0x1000)?;
         cpu.set_register(1, 0x1004)?;
+        cpu.set_register(2, 0)?;
+        cpu.set_register(3, 0x1234_5678)?;
         kernel.dispatch_svc_with_memory(SVC_CREATE_SESSION, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
         let server = memory.read_u32(0x1000)?;
@@ -8235,6 +8243,8 @@ mod session_resource_limit_tests {
         // A second session exceeds the process's one-session limit.
         cpu.set_register(0, 0x1000)?;
         cpu.set_register(1, 0x1004)?;
+        cpu.set_register(2, 0)?;
+        cpu.set_register(3, 0x8765_4321)?;
         kernel.dispatch_svc_with_memory(SVC_CREATE_SESSION, &mut cpu, &mut memory)?;
         assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
 
