@@ -8870,7 +8870,7 @@ mod hipc_transport_tests {
         let mut cursor = 8_usize;
         for descriptors in [send, receive, exchange] {
             for (address, size, attributes) in descriptors {
-                let tag = (u32::try_from(*attributes).unwrap_or(0) & 0x3)
+                let tag = (u32::from(*attributes) & 0x3)
                     | ((((*size >> 32) as u32) & 0xF) << 24)
                     | ((((*address >> 32) as u32) & 0xF) << 28)
                     | ((((*address >> 36) as u32) & 0x7) << 2);
@@ -9198,7 +9198,7 @@ mod hipc_transport_tests {
         assert_eq!(&input, b"exchange");
         assert!(server_memory.write(send_address, b"overwrite").is_err());
         server_memory.write(receive_address, b"recvdata")?;
-        server_memory.write(exchange_address, b"exchanged")?;
+        server_memory.write(exchange_address, b"changed!")?;
 
         let response = cmif_message_with_map_buffers(b"SFCO", 0, &[], &[], &[]);
         server_memory.write(0x2000, &response)?;
@@ -9238,7 +9238,7 @@ mod hipc_transport_tests {
         client_memory.read(0x6000, &mut output)?;
         assert_eq!(&output, b"recvdata");
         client_memory.read(0x7000, &mut output)?;
-        assert_eq!(&output, b"exchanged");
+        assert_eq!(&output, b"changed!");
 
         Ok(())
     }
