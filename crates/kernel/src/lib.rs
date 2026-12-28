@@ -8540,16 +8540,17 @@ mod hipc_transport_tests {
         assert_eq!(&returned[16..20], b"SFCO");
         assert_eq!(u32::from_le_bytes(returned[24..28].try_into()?), 0);
 
-        cpu.set_register(0, u64::from(receiver_copy.raw()))?;
-        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
-        cpu.set_register(0, u64::from(receiver_move.raw()))?;
-        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        kernel.set_current_process(server_process)?;
+        server_cpu.set_register(0, u64::from(receiver_copy.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut server_cpu)?;
+        assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        server_cpu.set_register(0, u64::from(receiver_move.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut server_cpu)?;
+        assert_eq!(server_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
         kernel.set_current_process(client_process)?;
-        cpu.set_register(0, u64::from(copy_handle.raw()))?;
-        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut cpu)?;
-        assert_eq!(cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+        client_cpu.set_register(0, u64::from(copy_handle.raw()))?;
+        kernel.dispatch_svc(SVC_CLOSE_HANDLE, &mut client_cpu)?;
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
 
         Ok(())
     }
