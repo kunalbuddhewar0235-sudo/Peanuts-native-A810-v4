@@ -1376,13 +1376,13 @@ impl Kernel {
     ) -> Result<SvcAction, KernelError> {
         match immediate {
             SVC_SET_HEAP_SIZE => {
-                let Some(memory) = memory.as_deref() else {
+                let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
                 let result = self.set_heap_size(memory, cpu.register(1).unwrap_or_default());
                 cpu.set_register(0, u64::from(result))?;
                 if result == RESULT_SUCCESS {
-                    cpu.set_register(1, self.heap_base)?;
+                    cpu.set_register(1, self.heap().0)?;
                 }
                 Ok(SvcAction::Returned)
             }
@@ -1398,7 +1398,7 @@ impl Kernel {
                     .filter(|_| raw_permissions <= 7)
                 {
                     Some(permissions) => memory
-                        .set_permissions(address, length, permissions)
+                        .set_permissions_horizon(address, length, permissions)
                         .map_or_else(|error| Self::memory_result_code(&error), |_| RESULT_SUCCESS),
                     None => 0xD801,
                 };
