@@ -9337,7 +9337,7 @@ mod hipc_transport_tests {
         receive_list_count: u8,
     ) -> Vec<u8> {
         let mut message = vec![0_u8; 0x100];
-        message[0..4].copy_from_slice(&(1_u32 << 16).to_le_bytes());
+        message[0..4].copy_from_slice(&(1_u32 | (1_u32 << 16)).to_le_bytes());
         let header1 = 4_u32 | (u32::from(receive_list_count) << 10);
         message[4..8].copy_from_slice(&header1.to_le_bytes());
         let tag = (u32::from(pointer_size) << 16)

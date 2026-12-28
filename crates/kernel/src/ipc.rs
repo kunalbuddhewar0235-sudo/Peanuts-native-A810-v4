@@ -576,6 +576,10 @@ impl<'a> CmifRequest<'a> {
             });
         }
 
+        if raw.len() < 32 {
+            let actual = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            return Err(IpcFormatError::InvalidCmifSignature { actual });
+        }
         let request_kind = match raw[0] {
             1 => CmifDomainRequestKind::InvokeMethod,
             2 => CmifDomainRequestKind::Release,
