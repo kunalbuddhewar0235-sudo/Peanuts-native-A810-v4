@@ -257,7 +257,10 @@ impl fmt::Display for MemoryError {
                 formatter.write_str("host allocation for guest memory failed")
             }
             Self::NoFreeRange { length } => {
-                write!(formatter, "no free guest range of {length:#x} bytes is available")
+                write!(
+                    formatter,
+                    "no free guest range of {length:#x} bytes is available"
+                )
             }
             Self::BackingStoreInvariant => {
                 formatter.write_str("guest-memory backing-store invariant was violated")
@@ -719,10 +722,7 @@ impl GuestMemory {
             });
         }
         if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
-            return Err(MemoryError::InvalidAlignment {
-                address: 0,
-                length,
-            });
+            return Err(MemoryError::InvalidAlignment { address: 0, length });
         }
         let page_count = length / PAGE_SIZE;
         let total_pages = usize::try_from(self.guest_size / PAGE_SIZE as u64)

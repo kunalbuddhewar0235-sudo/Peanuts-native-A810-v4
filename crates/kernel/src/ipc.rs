@@ -458,9 +458,7 @@ impl<'a> HipcMessage<'a> {
                 .try_reserve_exact(out_of_line_count)
                 .map_err(|_| IpcFormatError::OffsetOverflow)?;
             for index in 0..out_of_line_count {
-                let record = index
-                    .checked_mul(8)
-                    .ok_or(IpcFormatError::OffsetOverflow)?;
+                let record = index.checked_mul(8).ok_or(IpcFormatError::OffsetOverflow)?;
                 let address_low = read_u32(descriptors, record)?;
                 let tag = read_u32(descriptors, record + 4)?;
                 if tag & 0x0000_FF80 != 0 {
@@ -665,8 +663,8 @@ pub fn encode_cmif_reply_header(version: u16, result: u32, interface_id: u32) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        CMIF_REQUEST_SIGNATURE, CmifRequest, HIPC_MESSAGE_BUFFER_SIZE, HipcMessage,
-        IpcFormatError, MapDescriptorKind, rewrite_map_descriptor_address,
+        CMIF_REQUEST_SIGNATURE, CmifRequest, HIPC_MESSAGE_BUFFER_SIZE, HipcMessage, IpcFormatError,
+        MapDescriptorKind, rewrite_map_descriptor_address,
     };
 
     fn request(with_handles: bool) -> Vec<u8> {
@@ -713,7 +711,6 @@ mod tests {
         assert_eq!(hipc.raw_data_offset, 32);
         assert!(CmifRequest::parse(&hipc).is_ok());
     }
-
 
     #[test]
     fn decodes_send_receive_exchange_map_descriptors_and_round_trips_address() {
