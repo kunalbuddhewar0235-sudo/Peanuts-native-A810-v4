@@ -49,7 +49,10 @@ impl fmt::Display for CpuError {
             Self::Memory(error) => write!(formatter, "guest-memory error: {error}"),
             Self::AddressOverflow => formatter.write_str("AArch64 effective address overflowed"),
             Self::InvalidRegister { index } => {
-                write!(formatter, "invalid AArch64 general-purpose register: {index}")
+                write!(
+                    formatter,
+                    "invalid AArch64 general-purpose register: {index}"
+                )
             }
             Self::UnsupportedInstruction { pc, instruction } => write!(
                 formatter,
@@ -274,10 +277,7 @@ impl Aarch64Cpu {
         memory: &mut GuestMemory,
     ) -> Result<(), CpuError> {
         let size_encoding = (instruction >> 30) & 0x3;
-        if size_encoding < 2
-            || instruction & (1 << 26) != 0
-            || instruction & (1 << 23) != 0
-        {
+        if size_encoding < 2 || instruction & (1 << 26) != 0 || instruction & (1 << 23) != 0 {
             return Err(CpuError::UnsupportedInstruction {
                 pc: self.program_counter,
                 instruction,
@@ -358,11 +358,7 @@ const fn sign_extend(value: u32, bits: u32) -> i32 {
 }
 
 const fn sign_bit(is_64_bit: bool) -> u64 {
-    if is_64_bit {
-        1_u64 << 63
-    } else {
-        1_u64 << 31
-    }
+    if is_64_bit { 1_u64 << 63 } else { 1_u64 << 31 }
 }
 
 #[cfg(test)]
@@ -402,7 +398,6 @@ mod tests {
         assert_eq!(cpu.register(2), Some(0x0123_4567_89AB_CDEF));
         Ok(())
     }
-
 
     #[test]
     fn adds_32_bit_value_and_sets_carry_and_zero_flags() -> Result<(), Box<dyn Error>> {
