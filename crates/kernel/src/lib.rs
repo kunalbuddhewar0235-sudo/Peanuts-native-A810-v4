@@ -485,6 +485,8 @@ pub enum KernelError {
     ProcessMemoryLimitExceeded { requested: u64, limit: u64 },
     /// A memory-object handle is not present in the calling process table.
     InvalidMemoryHandle { handle: u32 },
+    /// The supplied guest address space belongs to a different process.
+    AddressSpaceProcessMismatch { expected: u64, actual: u64 },
     /// A process-local memory-object handle does not grant the requested right.
     MemoryHandleRightsViolation { handle: u32 },
     /// A memory object cannot be released while mappings or handles remain.
@@ -574,6 +576,10 @@ impl fmt::Display for KernelError {
                     "memory handle {handle:#x} does not grant the requested right"
                 )
             }
+            Self::AddressSpaceProcessMismatch { expected, actual } => write!(
+                f,
+                "address space belongs to process {actual}, not active process {expected}"
+            ),
             Self::MemoryObjectBusy { handle } => {
                 write!(f, "memory object handle {handle:#x} is still in use")
             }
@@ -895,6 +901,21 @@ impl Kernel {
                     .iter()
                     .any(|mapping| mapping.object == object)
             })
+    }
+
+    fn validate_memory_owner(
+        process_id: ProcessId,
+        memory: &GuestMemory,
+    ) -> Result<(), KernelError> {
+        if let Some(actual) = memory.layout().process_id
+            && actual != process_id.raw()
+        {
+            return Err(KernelError::AddressSpaceProcessMismatch {
+                expected: process_id.raw(),
+                actual,
+            });
+        }
+        Ok(())
     }
 
     fn process_handle_entry(
@@ -1482,6 +1503,7 @@ impl Kernel {
         cpu: &mut Aarch64Cpu,
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
+        Self::validate_memory_owner(self.current_process_id, memory)?;
         self.dispatch_svc_inner(immediate, cpu, Some(memory))
     }
 
@@ -1509,6 +1531,7 @@ impl Kernel {
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
         self.process(process_id)?;
+        Self::validate_memory_owner(process_id, memory)?;
         let previous = self.current_process_id;
         self.current_process_id = process_id;
         let result = self.dispatch_svc_inner(immediate, cpu, Some(memory));
@@ -3492,6 +3515,7 @@ mod tests {
 
         let mut kernel = Kernel::new(0);
         let layout = GuestMemoryLayout {
+            process_id: None,
             heap_region: Some(MemoryRange {
                 base_address: super::DEFAULT_HEAP_BASE,
                 size: 0x20_0000,
@@ -3864,6 +3888,7 @@ mod tests {
         kernel.create_process(receiver, 0x20_0000)?;
 
         let owner_layout = GuestMemoryLayout {
+            process_id: Some(owner.raw()),
             heap_region: Some(MemoryRange {
                 base_address: 0x20_0000,
                 size: 0x20_0000,
@@ -3872,6 +3897,7 @@ mod tests {
             alias_region: None,
         };
         let receiver_layout = GuestMemoryLayout {
+            process_id: Some(receiver.raw()),
             heap_region: Some(MemoryRange {
                 base_address: 0x40_0000,
                 size: 0x20_0000,
@@ -4015,6 +4041,47 @@ mod tests {
             kernel.process(owner),
             Err(KernelError::InvalidProcessId { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn process_scoped_memory_svc_rejects_another_process_address_space()
+    -> Result<(), Box<dyn Error>> {
+        use super::{KernelError, ProcessId, SVC_SET_HEAP_SIZE};
+        use switch1_memory::{GuestMemoryLayout, MemoryRange};
+
+        let active =
+            ProcessId::new(1).ok_or_else(|| std::io::Error::other("invalid active process id"))?;
+        let actual =
+            ProcessId::new(2).ok_or_else(|| std::io::Error::other("invalid actual process id"))?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(actual, 0x20_0000)?;
+        let layout = GuestMemoryLayout {
+            process_id: Some(actual.raw()),
+            heap_region: Some(MemoryRange {
+                base_address: 0x4000,
+                size: 0x20_0000,
+            }),
+            stack_region: None,
+            alias_region: None,
+        };
+        let mut memory = GuestMemory::try_new_with_layout(0x40_0000, layout)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, 0x20_0000)?;
+        assert!(matches!(
+            kernel.dispatch_svc_with_memory_for_process(
+                active,
+                SVC_SET_HEAP_SIZE,
+                &mut cpu,
+                &mut memory,
+            ),
+            Err(KernelError::AddressSpaceProcessMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        assert_eq!(kernel.process(active)?.heap().1, 0);
+        assert_eq!(kernel.process(actual)?.heap().1, 0);
         Ok(())
     }
 
