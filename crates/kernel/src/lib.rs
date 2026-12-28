@@ -1404,25 +1404,62 @@ impl Kernel {
             SVC_MAP_SHARED_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size =
-                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
-                let Some(memory) = memory.as_deref_mut() else {
-                    return Err(KernelError::MemoryUnavailable);
-                };
-                let result = if let Some(shared) = self.shared_memories.get(&handle).cloned() {
-                    if size != shared.size() {
+                let pid = self.current_process_id;
+                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::MAP)
+                    .ok()
+                    .and_then(|kind| match kind {
+                        ProcessMemoryObject::Shared(id) => self.shared_memories.iter()
+                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Transfer(_) => None,
+                    });
+                let result = if let Some(shared) = object {
+                    if size != shared.memory.size() {
                         RESULT_INVALID_SIZE
                     } else if let Some(permissions) =
                         MemoryPermissions::from_bits(raw_permissions as u8)
                             .filter(|_| raw_permissions <= 7)
                     {
-                        memory
-                            .map_shared_memory_as_owner(address, &shared, permissions)
-                            .map_or_else(
-                                |error| Self::memory_result_code(&error),
-                                |_| RESULT_SUCCESS,
-                            )
+                        let is_remote = shared.owner != pid;
+                        let reserve = if is_remote {
+                            self.reserve_process_mapping(pid, size as u64)
+                        } else {
+                            Ok(())
+                        };
+                        match reserve {
+                            Err(_) => RESULT_INVALID_MEMORY_STATE,
+                            Ok(()) => {
+                                let mapped = if is_remote {
+                                    memory.as_deref_mut()
+                                        .ok_or(KernelError::MemoryUnavailable)
+                                        .and_then(|guest| guest.map_shared_memory(
+                                            address, &shared.memory, permissions
+                                        ))
+                                } else {
+                                    memory.as_deref_mut()
+                                        .ok_or(KernelError::MemoryUnavailable)
+                                        .and_then(|guest| guest.map_shared_memory_as_owner(
+                                            address, &shared.memory, permissions
+                                        ))
+                                };
+                                match mapped {
+                                    Ok(()) => RESULT_SUCCESS,
+                                    Err(KernelError::Memory(error)) => {
+                                        if is_remote {
+                                            let _ = self.release_process_mapping(pid, size as u64);
+                                        }
+                                        Self::memory_result_code(&error)
+                                    }
+                                    Err(_) => {
+                                        if is_remote {
+                                            let _ = self.release_process_mapping(pid, size as u64);
+                                        }
+                                        RESULT_INVALID_MEMORY_STATE
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         0xD801
                     }
@@ -1435,19 +1472,32 @@ impl Kernel {
             SVC_UNMAP_SHARED_MEMORY => {
                 let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
                 let address = cpu.register(1).unwrap_or_default();
-                let size =
-                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
-                let Some(memory) = memory.as_deref_mut() else {
-                    return Err(KernelError::MemoryUnavailable);
-                };
-                let result = if let Some(shared) = self.shared_memories.get(&handle).cloned() {
-                    if size != shared.size() {
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let pid = self.current_process_id;
+                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::UNMAP)
+                    .ok()
+                    .and_then(|kind| match kind {
+                        ProcessMemoryObject::Shared(id) => self.shared_memories.iter()
+                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Transfer(_) => None,
+                    });
+                let result = if let Some(shared) = object {
+                    if size != shared.memory.size() {
                         RESULT_INVALID_SIZE
                     } else {
-                        memory.unmap_shared_memory(address, &shared).map_or_else(
-                            |error| Self::memory_result_code(&error),
-                            |_| RESULT_SUCCESS,
-                        )
+                        let unmap = memory.as_deref_mut()
+                            .ok_or(KernelError::MemoryUnavailable)
+                            .and_then(|guest| guest.unmap_shared_memory(address, &shared.memory));
+                        match unmap {
+                            Ok(()) => {
+                                if shared.owner != pid {
+                                    let _ = self.release_process_mapping(pid, size as u64);
+                                }
+                                RESULT_SUCCESS
+                            }
+                            Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                            Err(_) => RESULT_INVALID_MEMORY_STATE,
+                        }
                     }
                 } else {
                     RESULT_INVALID_HANDLE
@@ -1457,8 +1507,7 @@ impl Kernel {
             }
             SVC_CREATE_TRANSFER_MEMORY => {
                 let address = cpu.register(1).unwrap_or_default();
-                let size =
-                    usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
                 let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
@@ -1473,6 +1522,7 @@ impl Kernel {
                             RESULT_SUCCESS
                         }
                         Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                        Err(KernelError::ProcessMemoryLimitExceeded { .. }) => RESULT_INVALID_MEMORY_STATE,
                         Err(_) => RESULT_INVALID_MEMORY_STATE,
                     }
                 } else {
@@ -1482,18 +1532,16 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_CREATE_SHARED_MEMORY => {
-                let size =
-                    usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
+                let size = usize::try_from(cpu.register(1).unwrap_or_default()).unwrap_or(usize::MAX);
                 let owner_raw = cpu.register(2).unwrap_or_default() as u32;
                 let remote_raw = cpu.register(3).unwrap_or_default() as u32;
-                let owner =
-                    MemoryPermissions::from_bits(owner_raw as u8).filter(|_| owner_raw <= 7);
-                let remote =
-                    MemoryPermissions::from_bits(remote_raw as u8).filter(|_| remote_raw <= 7);
+                let owner = MemoryPermissions::from_bits(owner_raw as u8)
+                    .filter(|_| owner_raw <= 7);
+                let remote = MemoryPermissions::from_bits(remote_raw as u8)
+                    .filter(|_| remote_raw <= 7);
                 let result = match (owner, remote) {
                     (Some(owner_permissions), Some(remote_permissions)) => {
-                        match self.create_shared_memory(size, owner_permissions, remote_permissions)
-                        {
+                        match self.create_shared_memory(size, owner_permissions, remote_permissions) {
                             Ok(handle) => {
                                 cpu.set_register(1, u64::from(handle.raw()))?;
                                 RESULT_SUCCESS
@@ -1503,6 +1551,97 @@ impl Kernel {
                         }
                     }
                     _ => 0xD801,
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_MAP_TRANSFER_MEMORY => {
+                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let raw_permissions = cpu.register(3).unwrap_or_default() as u32;
+                let pid = self.current_process_id;
+                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::MAP)
+                    .ok()
+                    .and_then(|kind| match kind {
+                        ProcessMemoryObject::Transfer(id) => self.transfer_memories.iter()
+                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Shared(_) => None,
+                    });
+                let result = if let Some(transfer) = object {
+                    if let Some(permissions) = MemoryPermissions::from_bits(raw_permissions as u8)
+                        .filter(|_| raw_permissions <= 7)
+                    {
+                        let is_remote = transfer.owner != pid;
+                        let reserve = if is_remote {
+                            self.reserve_process_mapping(pid, size as u64)
+                        } else {
+                            Ok(())
+                        };
+                        match reserve {
+                            Err(_) => RESULT_INVALID_MEMORY_STATE,
+                            Ok(()) => {
+                                let mapped = memory.as_deref_mut()
+                                    .ok_or(KernelError::MemoryUnavailable)
+                                    .and_then(|guest| guest.map_transfer_memory(
+                                        address, &transfer.memory, size, permissions
+                                    ));
+                                match mapped {
+                                    Ok(()) => RESULT_SUCCESS,
+                                    Err(KernelError::Memory(error)) => {
+                                        if is_remote {
+                                            let _ = self.release_process_mapping(pid, size as u64);
+                                        }
+                                        Self::memory_result_code(&error)
+                                    }
+                                    Err(_) => {
+                                        if is_remote {
+                                            let _ = self.release_process_mapping(pid, size as u64);
+                                        }
+                                        RESULT_INVALID_MEMORY_STATE
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        0xD801
+                    }
+                } else {
+                    RESULT_INVALID_HANDLE
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
+            SVC_UNMAP_TRANSFER_MEMORY => {
+                let handle = MemoryHandle(cpu.register(0).unwrap_or_default() as u32);
+                let address = cpu.register(1).unwrap_or_default();
+                let size = usize::try_from(cpu.register(2).unwrap_or_default()).unwrap_or(usize::MAX);
+                let pid = self.current_process_id;
+                let object = self.process_handle_entry(pid, handle, MemoryHandleRights::UNMAP)
+                    .ok()
+                    .and_then(|kind| match kind {
+                        ProcessMemoryObject::Transfer(id) => self.transfer_memories.iter()
+                            .find(|entry| entry.id == id).cloned(),
+                        ProcessMemoryObject::Shared(_) => None,
+                    });
+                let result = if let Some(transfer) = object {
+                    let unmap = memory.as_deref_mut()
+                        .ok_or(KernelError::MemoryUnavailable)
+                        .and_then(|guest| guest.unmap_transfer_memory(
+                            address, &transfer.memory, size
+                        ));
+                    match unmap {
+                        Ok(()) => {
+                            if transfer.owner != pid {
+                                let _ = self.release_process_mapping(pid, size as u64);
+                            }
+                            RESULT_SUCCESS
+                        }
+                        Err(KernelError::Memory(error)) => Self::memory_result_code(&error),
+                        Err(_) => RESULT_INVALID_MEMORY_STATE,
+                    }
+                } else {
+                    RESULT_INVALID_HANDLE
                 };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
