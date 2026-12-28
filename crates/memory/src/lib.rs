@@ -1501,14 +1501,24 @@ mod tests {
         assert_eq!(transfer.backing_pages(), 1);
         assert_eq!(transfer.permissions(), MemoryPermissions::READ);
 
+        let protected = memory.query_region(address)?;
+        assert!(protected.is_transfer_memory);
+        assert_eq!(protected.permissions, MemoryPermissions::READ);
+        assert_eq!(protected.attributes & 1, 1);
         assert!(matches!(
-            memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::ALL),
+            memory.set_permissions(address, PAGE_SIZE, MemoryPermissions::ALL),
             Err(MemoryError::MappingConflict { .. })
         ));
         assert!(matches!(
             memory.create_transfer_memory(0x4000, PAGE_SIZE, MemoryPermissions::READ),
             Err(MemoryError::UnbackedPage { .. })
         ));
+
+        memory.release_transfer_memory(&transfer)?;
+        let restored = memory.query_region(address)?;
+        assert!(!restored.is_transfer_memory);
+        assert_eq!(restored.permissions, MemoryPermissions::READ);
+        assert_eq!(restored.attributes & 1, 0);
         Ok(())
     }
 
