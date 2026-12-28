@@ -4854,97 +4854,97 @@ impl Kernel {
             } else {
                 let client_thread = request.client_thread;
                 if let Some(client_thread) = client_thread {
-                let client_valid = self.threads.get(&client_thread).is_some_and(|client| {
-                    client.state == ThreadState::Waiting(WaitReason::Ipc)
-                        && client.process_id == request.client_process_id
-                        && client.thread_local_region == Some(request.client_tls_address)
-                });
-                if !client_valid {
+                    let client_valid = self.threads.get(&client_thread).is_some_and(|client| {
+                        client.state == ThreadState::Waiting(WaitReason::Ipc)
+                            && client.process_id == request.client_process_id
+                            && client.thread_local_region == Some(request.client_tls_address)
+                    });
+                    if !client_valid {
+                        self.sessions[session_index].active_request = Some(request);
+                        return Err(KernelError::SessionRemoteClosed);
+                    }
+                } else if let Some(event) = request.async_event_handle {
+                    if !self
+                        .events
+                        .get(&event)
+                        .is_some_and(|entry| entry.owner_process_id == request.client_process_id)
+                    {
+                        self.sessions[session_index].active_request = Some(request);
+                        return Err(KernelError::SessionRemoteClosed);
+                    }
+                } else {
                     self.sessions[session_index].active_request = Some(request);
                     return Err(KernelError::SessionRemoteClosed);
                 }
-            } else if let Some(event) = request.async_event_handle {
-                if !self
-                    .events
-                    .get(&event)
-                    .is_some_and(|entry| entry.owner_process_id == request.client_process_id)
-                {
-                    self.sessions[session_index].active_request = Some(request);
-                    return Err(KernelError::SessionRemoteClosed);
-                }
-            } else {
-                self.sessions[session_index].active_request = Some(request);
-                return Err(KernelError::SessionRemoteClosed);
-            }
 
-            let mut buffer_writes = match Self::collect_ipc_buffer_outputs(&request, memory) {
-                Ok(writes) => writes,
-                Err(error) => {
-                    self.sessions[session_index].active_request = Some(request);
-                    return Err(error);
-                }
-            };
-            let mut pointer_writes =
-                match Self::collect_ipc_pointer_outputs(&request, &mut response, memory) {
+                let mut buffer_writes = match Self::collect_ipc_buffer_outputs(&request, memory) {
                     Ok(writes) => writes,
                     Err(error) => {
                         self.sessions[session_index].active_request = Some(request);
                         return Err(error);
                     }
                 };
-            buffer_writes
-                .try_reserve(pointer_writes.len())
-                .map_err(|_| KernelError::AllocationFailed)?;
-            buffer_writes.append(&mut pointer_writes);
-            if let Err(error) = self.transfer_ipc_handles(
-                self.current_process_id,
-                request.client_process_id,
-                &mut response,
-                IpcHandleTransfer {
-                    copy_handles: &copy_handles,
-                    copy_offsets: &copy_offsets,
-                    move_handles: &move_handles,
-                    move_offsets: &move_offsets,
-                },
-            ) {
-                self.sessions[session_index].active_request = Some(request);
-                return Err(error);
-            }
-            if let Err(error) = self.release_ipc_buffer_mappings(&mut request, memory) {
-                self.sessions[session_index].active_request = Some(request);
-                return Err(error);
-            }
-
-            if let Some(client_thread) = client_thread {
-                let client = self.threads.get_mut(&client_thread).ok_or(
-                    KernelError::InvalidThreadHandle {
-                        handle: client_thread.raw(),
-                    },
-                )?;
-                client.pending_ipc_response = Some(PendingIpcResponse {
-                    request_id: request.id,
-                    message_address: request.client_buffer_address,
-                    message: response,
-                    buffer_writes,
-                });
-                self.wake_thread(client_thread)?;
-            } else {
-                let event = request
-                    .async_event_handle
-                    .ok_or(KernelError::SessionRemoteClosed)?;
-                self.pending_async_ipc_responses
-                    .try_reserve(1)
+                let mut pointer_writes =
+                    match Self::collect_ipc_pointer_outputs(&request, &mut response, memory) {
+                        Ok(writes) => writes,
+                        Err(error) => {
+                            self.sessions[session_index].active_request = Some(request);
+                            return Err(error);
+                        }
+                    };
+                buffer_writes
+                    .try_reserve(pointer_writes.len())
                     .map_err(|_| KernelError::AllocationFailed)?;
-                self.pending_async_ipc_responses
-                    .push(PendingAsyncIpcResponse {
-                        client_process_id: request.client_process_id,
+                buffer_writes.append(&mut pointer_writes);
+                if let Err(error) = self.transfer_ipc_handles(
+                    self.current_process_id,
+                    request.client_process_id,
+                    &mut response,
+                    IpcHandleTransfer {
+                        copy_handles: &copy_handles,
+                        copy_offsets: &copy_offsets,
+                        move_handles: &move_handles,
+                        move_offsets: &move_offsets,
+                    },
+                ) {
+                    self.sessions[session_index].active_request = Some(request);
+                    return Err(error);
+                }
+                if let Err(error) = self.release_ipc_buffer_mappings(&mut request, memory) {
+                    self.sessions[session_index].active_request = Some(request);
+                    return Err(error);
+                }
+
+                if let Some(client_thread) = client_thread {
+                    let client = self.threads.get_mut(&client_thread).ok_or(
+                        KernelError::InvalidThreadHandle {
+                            handle: client_thread.raw(),
+                        },
+                    )?;
+                    client.pending_ipc_response = Some(PendingIpcResponse {
+                        request_id: request.id,
                         message_address: request.client_buffer_address,
                         message: response,
                         buffer_writes,
-                        event_handle: event,
                     });
-                self.signal_event(event)?;
-            }
+                    self.wake_thread(client_thread)?;
+                } else {
+                    let event = request
+                        .async_event_handle
+                        .ok_or(KernelError::SessionRemoteClosed)?;
+                    self.pending_async_ipc_responses
+                        .try_reserve(1)
+                        .map_err(|_| KernelError::AllocationFailed)?;
+                    self.pending_async_ipc_responses
+                        .push(PendingAsyncIpcResponse {
+                            client_process_id: request.client_process_id,
+                            message_address: request.client_buffer_address,
+                            message: response,
+                            buffer_writes,
+                            event_handle: event,
+                        });
+                    self.signal_event(event)?;
+                }
             }
         }
 
@@ -7155,11 +7155,7 @@ impl Kernel {
         }
     }
 
-    fn interrupt_ipc_wait(
-        &mut self,
-        handle: ThreadHandle,
-        result: u32,
-    ) -> Result<(), KernelError> {
+    fn interrupt_ipc_wait(&mut self, handle: ThreadHandle, result: u32) -> Result<(), KernelError> {
         let server_waiting = self
             .threads
             .get(&handle)
