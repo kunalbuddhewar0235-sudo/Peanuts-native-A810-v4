@@ -5253,7 +5253,6 @@ impl Kernel {
             }
             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
         } else if let Some(response) = response {
-            let tls = tls.ok_or(KernelError::ThreadLocalRegionUnavailable)?;
             let write_result = (|| -> Result<(), KernelError> {
                 memory.write(response.message_address, &response.message)?;
                 for buffer in &response.buffer_writes {
