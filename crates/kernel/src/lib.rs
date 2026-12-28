@@ -1216,77 +1216,17 @@ impl Kernel {
         &self,
         address: u64,
         memory: &GuestMemory,
-    ) -> Result<[u8; 0x28], MemoryError> {
+    ) -> Result<([u8; 0x28], [u8; 4]), MemoryError> {
         let region = memory.query_region(address)?;
-        let mut bytes = [0_u8; 0x28];
-        bytes[0..8].copy_from_slice(&region.base_address.to_le_bytes());
-        bytes[8..16].copy_from_slice(&region.size.to_le_bytes());
-        bytes[16..20].copy_from_slice(&region.memory_state.to_le_bytes());
-        bytes[20..24].copy_from_slice(&region.attributes.to_le_bytes());
-        bytes[24..28].copy_from_slice(&u32::from(region.permissions.bits()).to_le_bytes());
-        // IPC reference count, device reference count, and padding are zero until
-        // those subsystems publish reference accounting.
-        Ok(bytes)
-    }
-
-    fn memory_result_code(error: &MemoryError) -> u32 {
-        match error {
-            MemoryError::OutOfBounds { .. } | MemoryError::PermissionDenied { .. } => {
-                RESULT_INVALID_ADDRESS
-            }
-            MemoryError::UnalignedAddress { .. } => 0xCC01,
-            MemoryError::InvalidAlignment { .. } | MemoryError::InvalidGuestSize { .. } => {
-                RESULT_INVALID_SIZE
-            }
-            MemoryError::AllocationFailed => 0xCE01,
-            MemoryError::UnbackedPage { .. }
-            | MemoryError::MappingConflict { .. }
-            | MemoryError::OverlappingMapping { .. } => RESULT_INVALID_MEMORY_STATE,
-            MemoryError::InvalidPermission { .. } => 0xD801,
-            _ => RESULT_INVALID_MEMORY_STATE,
-        }
-    }
-
-    fn query_memory(&self, address: u64, memory: &GuestMemory) -> Result<[u8; 0x28], MemoryError> {
-        let region = memory.query_region(address)?;
-        let heap_end = self.heap_base.saturating_add(self.heap_size);
-        let (base, size, memory_type) = if region.is_mapped_alias {
-            // Switch 2.0.0+ MapMemory targets the stack region (MemoryType 0x0B).
-            (region.base_address, region.size, 0x0000_000B_u32)
-        } else if self.heap_size != 0 && address >= self.heap_base && address < heap_end {
-            (
-                region.base_address.max(self.heap_base),
-                region
-                    .size
-                    .min(heap_end.saturating_sub(region.base_address.max(self.heap_base))),
-                0x037E_BD05_u32,
-            )
-        } else {
-            let (base, end) = if address < self.heap_base {
-                (
-                    region.base_address,
-                    region
-                        .base_address
-                        .saturating_add(region.size)
-                        .min(self.heap_base),
-                )
-            } else {
-                (
-                    region.base_address.max(heap_end),
-                    region.base_address.saturating_add(region.size),
-                )
-            };
-            (base, end.saturating_sub(base), 0)
-        };
-
-        let mut bytes = [0_u8; 0x28];
-        bytes[0..8].copy_from_slice(&base.to_le_bytes());
-        bytes[8..16].copy_from_slice(&size.to_le_bytes());
-        bytes[16..20].copy_from_slice(&memory_type.to_le_bytes());
-        bytes[20..24].copy_from_slice(&region.attributes.to_le_bytes());
-        bytes[24..28].copy_from_slice(&u32::from(region.permissions.bits()).to_le_bytes());
-        // IPC refcount, device refcount, and padding are zero in this model.
-        Ok(bytes)
+        let memory_type = region.memory_state & 0xFF;
+        let mut info = [0_u8; 0x28];
+        info[0..8].copy_from_slice(&region.base_address.to_le_bytes());
+        info[8..16].copy_from_slice(&region.size.to_le_bytes());
+        info[16..20].copy_from_slice(&memory_type.to_le_bytes());
+        info[20..24].copy_from_slice(&region.attributes.to_le_bytes());
+        info[24..28].copy_from_slice(&u32::from(region.permissions.bits()).to_le_bytes());
+        // PageInfo currently has no physical-page/PTE flags in this sparse model.
+        Ok((info, [0; 4]))
     }
 
     /// Executes one guest instruction and routes SVC traps through the Horizon dispatcher.
