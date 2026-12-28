@@ -18,8 +18,8 @@ The workspace has executable guest-memory, AArch64 interpreter, and early Horizo
 - Per-page read, write, and execute permissions; instruction fetch checks execute permission.
 - Modeled Uncached and PermissionLocked attributes, and a contiguous region query over matching page metadata.
 - Shared physical-frame backing: MapMemory/UnmapMemory creates coherent virtual aliases without copying page contents; partial unmapping is supported.
-- Handle-backed SharedMemory objects can be mapped into separate guest address spaces with shared physical-page coherence and remote-permission enforcement. Backing bytes remain sparse until first write.
-- CreateTransferMemory captures references to an existing backed guest range and retains those pages for the lifetime of its handle; source pages remain mapped.
+- Handle-backed SharedMemory objects can be mapped into separate guest address spaces with shared physical-page coherence and separate creator/remote permission masks. Backing bytes remain sparse until first write; mappings hold object references until unmap/address-space teardown.
+- CreateTransferMemory (0x15) retains existing physical pages, reprotects the source range to the requested non-executable permission, and sets the borrowed-memory attribute. CloseHandle (0x16) restores original permissions and clears that attribute when the transfer-memory handle is closed.
 - Little-endian byte, halfword, word, and doubleword access.
 
 ### AArch64 interpreter
@@ -30,7 +30,7 @@ The workspace has executable guest-memory, AArch64 interpreter, and early Horizo
 ### Horizon kernel foundation
 Implemented SVC dispatch currently includes:
 - Process/memory: SetHeapSize (0x01), SetMemoryPermission (0x02), SetMemoryAttribute (0x03), MapMemory (0x04), UnmapMemory (0x05), QueryMemory (0x06), ExitProcess (0x07).
-- Memory objects: MapSharedMemory (0x13), UnmapSharedMemory (0x14), CreateTransferMemory (0x15), CreateSharedMemory (0x50).
+- Memory objects: MapSharedMemory (0x13), UnmapSharedMemory (0x14), CreateTransferMemory (0x15), CloseHandle (0x16), CreateSharedMemory (0x50). CreateSharedMemory and CreateTransferMemory return handles in W1.
 - Threads: CreateThread (0x08), StartThread (0x09), ExitThread (0x0A), SleepThread (0x0B), GetThreadPriority (0x0C), SetThreadPriority (0x0D), GetThreadCoreMask (0x0E), SetThreadCoreMask (0x0F), GetCurrentProcessorNumber (0x10).
 - Events/synchronization: SignalEvent (0x11), ClearEvent (0x12), ResetSignal (0x17), WaitSynchronization (0x18), CancelSynchronization (0x19), ArbitrateLock (0x1A), ArbitrateUnlock (0x1B), WaitProcessWideKeyAtomic (0x1C), SignalProcessWideKey (0x1D).
 - Priority/FIFO runnable-thread scheduling with core-affinity filtering, monotonic sleep deadlines, thread lifecycle states, manual/auto-reset events, FIFO/priority mutex hand-off, address-arbitration wait queues, process-wide condition-key wait queues, mutex reacquisition on signal/timeout, and event cancellation.
@@ -39,7 +39,7 @@ Implemented SVC dispatch currently includes:
 
 - This is not a complete Horizon ABI. HIPC/CMIF, service-manager sessions, the process/handle table, full context switching, multi-core preemption, and many other kernel calls are not implemented.
 - MapMemory/UnmapMemory currently model page-aligned shared-frame aliases with matching source/destination pairs and partial unmapping. The source is made inaccessible while borrowed and its original permissions are restored on unmap. This is not yet a complete Horizon address-space manager: the 2.0.0+ stack-region address bounds and region-state transitions are not enforced, and older firmware-specific Alias Region behavior is not modeled.
-- SharedMemory creation, handle registration, remote-rights checks, and mapping/unmapping of shared pages are implemented. TransferMemory creation retains existing physical frames, but MapTransferMemory/UnmapTransferMemory (0x51/0x52), transfer-memory ownership/state transitions, cross-process handle delivery, and process-specific handle tables remain unimplemented.
+- SharedMemory creation, handle registration, creator/remote-rights checks, mapping/unmapping, mapping reference counts, and address-space teardown release are implemented. TransferMemory creation retains physical frames, reprotects its source pages, and restores the previous permissions/attribute when its handle is closed. MapTransferMemory/UnmapTransferMemory (0x51/0x52), transfer-memory mapping state, cross-process handle delivery, and process-specific handle tables remain unimplemented.
 - SharedMemory objects currently allocate a sparse page-reference table for the object and commit page contents lazily on first write. The model does not yet enforce process resource limits or the full Horizon memory-state transition matrix.
 - ArbitrateLock/ArbitrateUnlock use the W0 wait-tag, X1 tag-location, W2 self-tag convention. WaitProcessWideKeyAtomic uses X0 key address, X1 mutex/tag address, W2 self-tag, and X3 timeout. The model queues by key address and reacquires the mutex before returning after a signal or timeout.
 - SetHeapSize currently tracks a bounded synthetic heap at a fixed base. It does not yet reproduce Horizon's ASLR-selected heap region, physical allocation, resource-limit accounting, or full memory-state transitions.
