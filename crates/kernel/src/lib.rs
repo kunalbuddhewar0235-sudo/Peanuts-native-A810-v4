@@ -10231,6 +10231,4 @@ mod hipc_transport_tests {
         assert!(kernel.domain_object_exists(server_session, 1));
         Ok(())
     }
-
-    }
 }
