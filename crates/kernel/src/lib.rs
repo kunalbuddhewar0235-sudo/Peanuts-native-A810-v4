@@ -45,6 +45,8 @@ pub const SVC_CLEAR_EVENT: u16 = 0x12;
 pub const SVC_RESET_SIGNAL: u16 = 0x17;
 /// Horizon SVC number: wait for one or more synchronization handles.
 pub const SVC_WAIT_SYNCHRONIZATION: u16 = 0x18;
+/// Horizon SVC number: cancel a thread's synchronization wait.
+pub const SVC_CANCEL_SYNCHRONIZATION: u16 = 0x19;
 /// Deterministic synthetic heap base used by this early process-layout model.
 pub const DEFAULT_HEAP_BASE: u64 = 0x1000_0000;
 /// Horizon heap allocation granularity (2 MiB).
@@ -63,6 +65,8 @@ pub const RESULT_INVALID_ADDRESS: u32 = 0xE601;
 pub const RESULT_INVALID_HANDLE: u32 = 0xE401;
 /// Horizon result: timed out.
 pub const RESULT_TIMEOUT: u32 = 0xEA01;
+/// Horizon result: synchronization wait was interrupted.
+pub const RESULT_INTERRUPTED: u32 = 0xEC01;
 /// Horizon result: invalid event state.
 pub const RESULT_INVALID_STATE: u32 = 0xFA01;
 /// Horizon result: too many synchronization handles.
@@ -156,6 +160,7 @@ pub struct KernelThread {
     wake_deadline_ns: Option<u64>,
     pending_wait: Option<PendingWait>,
     pending_svc_result: Option<(u32, u64)>,
+    cancel_sync_pending: bool,
 }
 
 impl KernelThread {
@@ -455,6 +460,7 @@ impl Kernel {
                 wake_deadline_ns: None,
                 pending_wait: None,
                 pending_svc_result: None,
+                cancel_sync_pending: false,
             },
         );
         Ok(handle)
@@ -608,11 +614,18 @@ impl Kernel {
             .map(KernelThread::handle)
             .collect();
         for handle in &expired {
-            if let Some(thread) = self.threads.get_mut(handle)
-                && thread.state == ThreadState::Waiting(WaitReason::Synchronization)
-            {
-                thread.pending_wait = None;
-                thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
+            let synchronization_timed_out = self
+                .threads
+                .get(handle)
+                .is_some_and(|thread| {
+                    thread.state == ThreadState::Waiting(WaitReason::Synchronization)
+                });
+            if synchronization_timed_out {
+                self.remove_thread_from_event_waiters(*handle);
+                if let Some(thread) = self.threads.get_mut(handle) {
+                    thread.pending_wait = None;
+                    thread.pending_svc_result = Some((RESULT_TIMEOUT, 0));
+                }
             }
             self.wake_thread(*handle)?;
         }
@@ -1066,6 +1079,16 @@ impl Kernel {
                 };
                 self.dispatch_wait_synchronization(cpu, memory)
             }
+            SVC_CANCEL_SYNCHRONIZATION => {
+                let handle = ThreadHandle(cpu.register(0).unwrap_or_default() as u32);
+                let result = match self.cancel_synchronization(handle) {
+                    Ok(()) => RESULT_SUCCESS,
+                    Err(KernelError::InvalidThreadHandle { .. }) => RESULT_INVALID_HANDLE,
+                    Err(error) => return Err(error),
+                };
+                cpu.set_register(0, u64::from(result))?;
+                Ok(SvcAction::Returned)
+            }
             SVC_GET_CURRENT_PROCESSOR_NUMBER => {
                 cpu.set_register(0, u64::from(self.current_processor))?;
                 Ok(SvcAction::Returned)
@@ -1079,6 +1102,16 @@ impl Kernel {
         cpu: &mut Aarch64Cpu,
         memory: &mut GuestMemory,
     ) -> Result<SvcAction, KernelError> {
+        let current = self.current_thread.ok_or(KernelError::NoCurrentThread)?;
+        let cancel_pending = self
+            .threads
+            .get_mut(&current)
+            .is_some_and(|thread| std::mem::take(&mut thread.cancel_sync_pending));
+        if cancel_pending {
+            cpu.set_register(0, u64::from(RESULT_INTERRUPTED))?;
+            return Ok(SvcAction::Returned);
+        }
+
         let count = cpu.register(2).unwrap_or_default() as u32 as i32;
         if count < 0 {
             cpu.set_register(0, u64::from(RESULT_INVALID_SIZE))?;
@@ -1127,7 +1160,6 @@ impl Kernel {
             }
         }
 
-        let current = self.current_thread.ok_or(KernelError::NoCurrentThread)?;
         for (index, raw) in handles.iter().copied().enumerate() {
             if let Some(event) = self.events.get_mut(&EventHandle(raw)) {
                 if event.is_signaled() {
@@ -1227,6 +1259,7 @@ impl Kernel {
             let _ = event.wait(waiter)?;
         }
 
+        self.remove_thread_from_event_waiters(waiter);
         if let Some(thread) = self.threads.get_mut(&waiter) {
             thread.pending_wait = None;
             thread.pending_svc_result = Some((RESULT_SUCCESS, index as u64));
@@ -1255,6 +1288,38 @@ impl Kernel {
         for waiter in waiters {
             self.complete_wait_for_signal(waiter, raw)?;
         }
+        Ok(())
+    }
+
+    fn remove_thread_from_event_waiters(&mut self, thread: ThreadHandle) {
+        for event in self.events.values_mut() {
+            event.remove_waiter(thread);
+        }
+    }
+
+    fn cancel_synchronization(&mut self, handle: ThreadHandle) -> Result<(), KernelError> {
+        let state = self.thread(handle)?.state;
+        let is_waiting = self
+            .threads
+            .get(&handle)
+            .is_some_and(|thread| thread.pending_wait.is_some());
+
+        if is_waiting {
+            self.remove_thread_from_event_waiters(handle);
+            if let Some(thread) = self.threads.get_mut(&handle) {
+                thread.pending_wait = None;
+                thread.pending_svc_result = Some((RESULT_INTERRUPTED, 0));
+                thread.wake_deadline_ns = None;
+            }
+            if state == ThreadState::Waiting(WaitReason::Synchronization) {
+                self.wake_thread(handle)?;
+            } else if let Some(thread) = self.threads.get_mut(&handle) {
+                thread.cancel_sync_pending = true;
+            }
+        } else if let Some(thread) = self.threads.get_mut(&handle) {
+            thread.cancel_sync_pending = true;
+        }
+
         Ok(())
     }
 
@@ -1435,6 +1500,11 @@ impl KernelEvent {
     /// Clears the signal state without changing queued waiters.
     pub fn clear(&mut self) {
         self.signaled = false;
+    }
+
+    /// Removes a thread from this event's wait queue.
+    pub fn remove_waiter(&mut self, thread: ThreadHandle) {
+        self.waiters.retain(|waiter| *waiter != thread);
     }
 
     /// Clears a signal and reports whether it had been set.
@@ -1714,6 +1784,85 @@ mod tests {
         assert_eq!(event.signal()?, vec![a]);
         assert!(!event.is_signaled());
         assert_eq!(event.signal()?, vec![b]);
+        Ok(())
+    }
+
+
+    #[test]
+    fn cancel_synchronization_interrupts_a_blocked_waiter(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{
+            EventResetMode, Kernel, KernelEvent, SVC_CANCEL_SYNCHRONIZATION,
+            SVC_WAIT_SYNCHRONIZATION, RESULT_INTERRUPTED, SvcAction,
+        };
+
+        let mut kernel = Kernel::new(0);
+        let waiter = kernel.create_thread(thread_info(5, -2))?;
+        let canceller = kernel.create_thread(thread_info(10, -2))?;
+        let event = kernel.create_event(EventResetMode::Auto)?;
+        kernel.start_thread(waiter)?;
+        kernel.start_thread(canceller)?;
+        assert_eq!(kernel.schedule_next()?, Some(waiter));
+
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        memory.write_u32(0x100, event.raw())?;
+        memory.write_u32(0, 0xD503_201F)?;
+        let mut waiter_cpu = Aarch64Cpu::new(0);
+        waiter_cpu.set_register(1, 0x100)?;
+        waiter_cpu.set_register(2, 1)?;
+        waiter_cpu.set_register(3, u64::MAX)?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_WAIT_SYNCHRONIZATION,
+                &mut waiter_cpu,
+                &mut memory,
+            )?,
+            SvcAction::Reschedule
+        );
+        assert_eq!(kernel.current_thread(), Some(canceller));
+
+        let mut cancel_cpu = Aarch64Cpu::new(0);
+        cancel_cpu.set_register(0, u64::from(waiter.raw()))?;
+        kernel.dispatch_svc(SVC_CANCEL_SYNCHRONIZATION, &mut cancel_cpu)?;
+        assert_eq!(cancel_cpu.register(0), Some(0));
+        assert_eq!(kernel.thread(waiter)?.state(), ThreadState::Runnable);
+
+        assert_eq!(kernel.schedule_next()?, Some(waiter));
+        kernel.step_guest(&mut waiter_cpu, &mut memory)?;
+        assert_eq!(waiter_cpu.register(0), Some(u64::from(RESULT_INTERRUPTED)));
+
+        // Cancellation must also remove stale entries from event wait queues.
+        let mut event_object = KernelEvent::new(EventResetMode::Auto);
+        event_object.wait(waiter)?;
+        event_object.remove_waiter(waiter);
+        assert!(!event_object.waiters.contains(&waiter));
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_synchronization_sets_a_flag_for_the_next_wait(
+    ) -> Result<(), Box<dyn Error>> {
+        use super::{
+            SVC_CANCEL_SYNCHRONIZATION, SVC_WAIT_SYNCHRONIZATION, RESULT_INTERRUPTED,
+        };
+
+        let mut kernel = Kernel::new(0);
+        let thread = kernel.create_thread(thread_info(5, -2))?;
+        kernel.start_thread(thread)?;
+        kernel.schedule_next()?;
+
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(0, u64::from(thread.raw()))?;
+        kernel.dispatch_svc(SVC_CANCEL_SYNCHRONIZATION, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+
+        let mut memory = GuestMemory::try_new(0x1000)?;
+        cpu.set_register(1, 0)?;
+        cpu.set_register(2, 0)?;
+        cpu.set_register(3, u64::MAX)?;
+        kernel.dispatch_svc_with_memory(SVC_WAIT_SYNCHRONIZATION, &mut cpu, &mut memory)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INTERRUPTED)));
+        assert_eq!(kernel.current_thread(), Some(thread));
         Ok(())
     }
 
