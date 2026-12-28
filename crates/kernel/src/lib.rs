@@ -3488,8 +3488,18 @@ mod tests {
             SVC_SET_MEMORY_PERMISSION,
         };
 
+        use switch1_memory::{GuestMemoryLayout, MemoryRange};
+
         let mut kernel = Kernel::new(0);
-        let mut memory = GuestMemory::try_new(0x2000_0000)?;
+        let layout = GuestMemoryLayout {
+            heap_region: Some(MemoryRange {
+                base_address: super::DEFAULT_HEAP_BASE,
+                size: 0x20_0000,
+            }),
+            stack_region: None,
+            alias_region: None,
+        };
+        let mut memory = GuestMemory::try_new_with_layout(0x2000_0000, layout)?;
         let mut cpu = Aarch64Cpu::new(0);
 
         cpu.set_register(1, 0x20_0000)?;
