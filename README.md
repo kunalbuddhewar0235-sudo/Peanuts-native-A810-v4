@@ -1,0 +1,53 @@
+# Switch 1 Emulator (Rust)
+
+A clean Rust-first Nintendo Switch 1 emulator research and implementation workspace.
+
+## Language policy
+- Rust is the implementation language for CPU, Horizon OS HLE, memory, GPU, shaders, audio, frontend, and tools.
+- C#/.NET 8+ is an explicitly permitted alternative for a separately approved implementation.
+- C++ and Kotlin are prohibited. Do not add C++, Kotlin, Java, JNI, or CMake dependencies.
+
+## Project status
+This repository starts as an architecture and implementation scaffold. It is not yet a functioning emulator and does not claim commercial-game compatibility.
+
+## Architecture
+- **CPU:** ARMv8-A/AArch64 interpreter first; later AArch64 host JIT using Cranelift or a custom IR where supported.
+- **Horizon HLE:** SVC dispatch, threads, synchronization, HIPC/CMIF, and services including sm, fssrv, nvdrv, nvnflinger, hid, audren, and hwopus.
+- **GPU:** Tegra X1 / Maxwell GPFIFO, DMA, engine registers, and shader decoding through typed SSA IR to SPIR-V for Vulkan.
+- **Memory:** guest virtual address spaces, page tables, R/W/X permissions, shared memory, and transfer memory.
+- **Loading and crypto:** NRO, NSO, NCA, NSP, and XCI parsing; AES-128 CTR/XTS using keys supplied by the user from their own console.
+- **Frontend/audio:** Rust UI and input, Vulkan presentation, audio backend and Opus decoding.
+
+## Workspace plan
+The workspace will be split into focused crates:
+1. cpu
+2. kernel
+3. memory
+4. gpu
+5. loader
+6. crypto
+7. audio
+8. frontend
+9. common
+10. test-support
+
+## Build prerequisites
+- Rust toolchain 1.101.0 (or a compatible newer stable toolchain when explicitly adopted)
+- Vulkan SDK / loader and SPIR-V tools for graphics development
+- Platform-appropriate Rust windowing, input, and audio dependencies
+
+## Development sequence
+1. Establish workspace, error types, logging, and deterministic tests.
+2. Implement guest memory and CPU interpreter foundations.
+3. Add SVC, scheduler, synchronization, and IPC primitives.
+4. Implement filesystem and content-container parsing.
+5. Build Maxwell command decoding and shader translation incrementally.
+6. Integrate Vulkan resource management and presentation.
+7. Add audio and frontend integration.
+8. Validate on host and Android ARM64 with reproducible CI.
+
+## Legal and security notes
+Use only firmware, keys, and game data that you are legally entitled to use. Never commit console keys, firmware dumps, copyrighted game content, decrypted executables, or personal secrets. See [SECURITY.md](SECURITY.md).
+
+## License
+No license has been selected yet. All rights reserved by default until a license is added.
