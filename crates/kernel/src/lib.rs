@@ -686,6 +686,7 @@ impl Kernel {
         self.processes[destination_index].handles
             .try_reserve(1)
             .map_err(|_| KernelError::AllocationFailed)?;
+        let handle = MemoryHandle(self.allocate_handle()?);
         match entry.object {
             ProcessMemoryObject::Shared(id) => {
                 let object = self.shared_memories.iter_mut().find(|object| object.id == id)
@@ -700,7 +701,6 @@ impl Kernel {
                     .ok_or(KernelError::HandleSpaceExhausted)?;
             }
         }
-        let handle = MemoryHandle(self.allocate_handle()?);
         self.processes[destination_index].handles.push(ProcessMemoryHandle {
             handle,
             object: entry.object,
@@ -2489,9 +2489,14 @@ impl Kernel {
                 requested: u64::MAX,
                 limit: process.memory_limit_bytes,
             })?;
-        if new_owned.saturating_add(process.mapped_memory_bytes) > process.memory_limit_bytes {
+        if new_owned
+            .saturating_add(process.mapped_memory_bytes)
+            .saturating_add(process.heap_size) > process.memory_limit_bytes
+        {
             return Err(KernelError::ProcessMemoryLimitExceeded {
-                requested: new_owned.saturating_add(process.mapped_memory_bytes),
+                requested: new_owned
+                    .saturating_add(process.mapped_memory_bytes)
+                    .saturating_add(process.heap_size),
                 limit: process.memory_limit_bytes,
             });
         }
@@ -2558,6 +2563,7 @@ impl Kernel {
             .ok_or(KernelError::InvalidProcessId { id: process_id.raw() })?;
         let requested = process.owned_memory_bytes
             .checked_add(process.mapped_memory_bytes)
+            .and_then(|value| value.checked_add(process.heap_size))
             .and_then(|value| value.checked_add(size))
             .ok_or(KernelError::ProcessMemoryLimitExceeded {
                 requested: u64::MAX,
@@ -2635,7 +2641,10 @@ impl Kernel {
                     self.transfer_memories[object_index].handle_count -= 1;
                 } else {
                     let object = self.transfer_memories[object_index].clone();
-                    if object.owner != process_id || object.memory.mapping_count() != 0 {
+                    if (object.owner == process_id && object.handle_count > 1)
+                        || object.owner != process_id
+                        || object.memory.mapping_count() != 0
+                    {
                         return Err(KernelError::MemoryObjectBusy { handle: handle.raw() });
                     }
                     let memory = memory.ok_or(KernelError::MemoryUnavailable)?;
