@@ -57,6 +57,18 @@ pub const MEMORY_STATE_FLAG_CAN_REPROTECT: u32 = 1 << 8;
 pub const MEMORY_STATE_FLAG_CAN_ALIAS: u32 = 1 << 15;
 /// State flag permitting CreateTransferMemory to borrow source pages.
 pub const MEMORY_STATE_FLAG_CAN_TRANSFER: u32 = 1 << 17;
+/// State flag permitting IPC map transfers with no special security attributes.
+pub const MEMORY_STATE_FLAG_IPC_SEND_ALLOWED: u32 = 1 << 10;
+/// State flag permitting IPC map transfers with both non-secure and non-device attributes.
+pub const MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE3: u32 = 1 << 11;
+/// State flag permitting IPC map transfers with the non-secure attribute.
+pub const MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE1: u32 = 1 << 12;
+/// Temporary IPC mapping state for standard buffers.
+pub const MEMORY_STATE_IPC: u32 = 0x005C_3C0A;
+/// Temporary IPC mapping state for non-secure buffers.
+pub const MEMORY_STATE_NON_SECURE_IPC: u32 = 0x005C_3811;
+/// Temporary IPC mapping state for non-device buffers.
+pub const MEMORY_STATE_NON_DEVICE_IPC: u32 = 0x004C_2812;
 /// State flag permitting SetMemoryAttribute.
 pub const MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
 /// State flag permitting MapMemory source use.
@@ -2230,10 +2242,28 @@ impl GuestMemory {
 mod tests {
     use super::{
         GuestMemory, GuestMemoryLayout, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_ALIAS,
-        MEMORY_STATE_FREE, MEMORY_STATE_HEAP, MEMORY_STATE_SHARED, MEMORY_STATE_STACK, MemoryError,
-        MemoryPermissions, MemoryRange, PAGE_SIZE, SharedMemory,
+        MEMORY_STATE_FREE, MEMORY_STATE_HEAP, MEMORY_STATE_IPC, MEMORY_STATE_SHARED,
+        MEMORY_STATE_STACK, MemoryError, MemoryPermissions, MemoryRange, PAGE_SIZE, SharedMemory,
     };
     use std::error::Error;
+
+    #[test]
+    fn highest_free_range_reserves_from_top_and_rejects_exhaustion_atomically()
+    -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 8) as u64)?;
+        let first = memory.reserve_highest_free_range(PAGE_SIZE * 2, MEMORY_STATE_IPC)?;
+        assert_eq!(first, (PAGE_SIZE * 6) as u64);
+        let second = memory.reserve_highest_free_range(PAGE_SIZE * 2, MEMORY_STATE_IPC)?;
+        assert_eq!(second, (PAGE_SIZE * 4) as u64);
+        let third = memory.reserve_highest_free_range(PAGE_SIZE * 4, MEMORY_STATE_IPC)?;
+        assert_eq!(third, 0);
+        assert!(matches!(
+            memory.reserve_highest_free_range(PAGE_SIZE, MEMORY_STATE_IPC),
+            Err(MemoryError::NoFreeRange { length: PAGE_SIZE })
+        ));
+        assert_eq!(memory.query_region(0)?.memory_state, MEMORY_STATE_IPC);
+        Ok(())
+    }
 
     #[test]
     fn sparse_reads_are_zero_and_writes_allocate_only_touched_pages() -> Result<(), Box<dyn Error>>
