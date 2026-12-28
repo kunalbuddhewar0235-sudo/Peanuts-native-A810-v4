@@ -3757,10 +3757,11 @@ impl Kernel {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
+                let output = cpu.register(0).unwrap_or_default();
                 let name = Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
                 let result = match name.and_then(|name| self.connect_to_named_port(&name)) {
                     Ok(handle) => {
-                        cpu.set_register(1, u64::from(handle))?;
+                        memory.write_u32(output, handle)?;
                         RESULT_SUCCESS
                     }
                     Err(_) => RESULT_INVALID_HANDLE,
@@ -3768,10 +3769,36 @@ impl Kernel {
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
+            SVC_SEND_SYNC_REQUEST => {
+                let handle = cpu.register(0).unwrap_or_default() as u32;
+                match memory.as_deref_mut() {
+                    Some(memory) => match self.send_sync_request(handle, cpu, memory) {
+                        Ok(action) => Ok(action),
+                        Err(KernelError::InvalidSessionHandle { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::SessionRemoteClosed) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::IpcFormat(_))
+                        | Err(KernelError::UnsupportedIpcDescriptors)
+                        | Err(KernelError::UnsupportedIpcHandles) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_SIZE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => Err(KernelError::MemoryUnavailable),
+                }
+            }
             SVC_CREATE_PORT => {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
+                let server_out = cpu.register(0).unwrap_or_default();
+                let client_out = cpu.register(1).unwrap_or_default();
                 let max_sessions = cpu.register(2).unwrap_or_default() as usize;
                 let raw_light = cpu.register(3).unwrap_or_default();
                 let name_address = cpu.register(4).unwrap_or_default();
@@ -3785,8 +3812,8 @@ impl Kernel {
                 } else {
                     match name.and_then(|name| self.create_port(max_sessions, raw_light != 0, name.as_deref())) {
                         Ok((server, client)) => {
-                            cpu.set_register(1, u64::from(server))?;
-                            cpu.set_register(2, u64::from(client))?;
+                            memory.write_u32(server_out, server)?;
+                            memory.write_u32(client_out, client)?;
                             RESULT_SUCCESS
                         }
                         Err(_) => RESULT_INVALID_STATE,
@@ -3799,11 +3826,12 @@ impl Kernel {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
                 };
+                let server_out = cpu.register(0).unwrap_or_default();
                 let name = Self::read_guest_c_string(memory, cpu.register(1).unwrap_or_default(), 0x80);
                 let max_sessions = cpu.register(2).unwrap_or_default() as usize;
                 let result = match name.and_then(|name| self.manage_named_port(&name, max_sessions)) {
                     Ok(server) => {
-                        cpu.set_register(1, u64::from(server))?;
+                        memory.write_u32(server_out, server)?;
                         RESULT_SUCCESS
                     }
                     Err(_) => RESULT_INVALID_STATE,
@@ -3812,9 +3840,14 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_CONNECT_TO_PORT => {
-                let result = match self.connect_to_port(cpu.register(1).unwrap_or_default() as u32) {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let session_out = cpu.register(0).unwrap_or_default();
+                let port = cpu.register(1).unwrap_or_default() as u32;
+                let result = match self.connect_to_port(port) {
                     Ok(session) => {
-                        cpu.set_register(1, u64::from(session))?;
+                        memory.write_u32(session_out, session)?;
                         RESULT_SUCCESS
                     }
                     Err(_) => RESULT_INVALID_HANDLE,
@@ -3823,9 +3856,14 @@ impl Kernel {
                 Ok(SvcAction::Returned)
             }
             SVC_ACCEPT_SESSION => {
-                let result = match self.accept_session(cpu.register(1).unwrap_or_default() as u32) {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let session_out = cpu.register(0).unwrap_or_default();
+                let port = cpu.register(1).unwrap_or_default() as u32;
+                let result = match self.accept_session(port) {
                     Ok(session) => {
-                        cpu.set_register(1, u64::from(session))?;
+                        memory.write_u32(session_out, session)?;
                         RESULT_SUCCESS
                     }
                     Err(KernelError::NoPendingSession) => 0xF201,
@@ -3834,20 +3872,59 @@ impl Kernel {
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
             }
-            SVC_CREATE_SESSION => {
-                let raw_is_light = cpu.register(2).unwrap_or_default() as u32;
-                let name = cpu.register(3).unwrap_or_default();
-                let result = if raw_is_light > 1 {
-                    0xD801
-                } else {
-                    match self.create_session(raw_is_light != 0, name) {
-                        Ok((server_handle, client_handle)) => {
-                            cpu.set_register(1, u64::from(server_handle))?;
-                            cpu.set_register(2, u64::from(client_handle))?;
-                            RESULT_SUCCESS
-                        }
-                        Err(_) => RESULT_INVALID_STATE,
+            SVC_REPLY_AND_RECEIVE => {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let index_out = cpu.register(0).unwrap_or_default();
+                let handles_address = cpu.register(1).unwrap_or_default();
+                let count = cpu.register(2).unwrap_or_default() as usize;
+                let reply_target = cpu.register(3).unwrap_or_default() as u32;
+                let timeout = cpu.register(4).unwrap_or_default() as i64;
+                if count > 0x40 {
+                    cpu.set_register(0, u64::from(RESULT_TOO_MANY_HANDLES))?;
+                    return Ok(SvcAction::Returned);
+                }
+                let mut handles = Vec::new();
+                handles.try_reserve_exact(count).map_err(|_| KernelError::AllocationFailed)?;
+                for index in 0..count {
+                    let offset = u64::try_from(index)
+                        .ok()
+                        .and_then(|index| index.checked_mul(4))
+                        .and_then(|offset| handles_address.checked_add(offset))
+                        .ok_or(KernelError::AllocationFailed)?;
+                    handles.push(memory.read_u32(offset)?);
+                }
+                match self.reply_and_receive(&handles, reply_target, timeout, index_out, cpu, memory) {
+                    Ok(action) => Ok(action),
+                    Err(KernelError::InvalidSessionHandle { .. })
+                    | Err(KernelError::InvalidPortHandle { .. }) => {
+                        cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                        Ok(SvcAction::Returned)
                     }
+                    Err(KernelError::IpcFormat(_))
+                    | Err(KernelError::UnsupportedIpcDescriptors)
+                    | Err(KernelError::UnsupportedIpcHandles)
+                    | Err(KernelError::InvalidCmifReply) => {
+                        cpu.set_register(0, u64::from(RESULT_INVALID_SIZE))?;
+                        Ok(SvcAction::Returned)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            SVC_CREATE_SESSION => {
+                let Some(memory) = memory.as_deref_mut() else {
+                    return Err(KernelError::MemoryUnavailable);
+                };
+                let server_out = cpu.register(0).unwrap_or_default();
+                let client_out = cpu.register(1).unwrap_or_default();
+                let result = match self.create_session(false, 0) {
+                    Ok((server, client)) => {
+                        memory.write_u32(server_out, server)?;
+                        memory.write_u32(client_out, client)?;
+                        RESULT_SUCCESS
+                    }
+                    Err(_) => RESULT_INVALID_STATE,
                 };
                 cpu.set_register(0, u64::from(result))?;
                 Ok(SvcAction::Returned)
