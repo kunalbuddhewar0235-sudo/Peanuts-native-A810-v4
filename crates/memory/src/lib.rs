@@ -582,8 +582,14 @@ impl GuestMemory {
             .try_reserve_exact(last_destination_segment - first_destination_segment + 1)
             .map_err(|_| MemoryError::AllocationFailed)?;
 
-        for segment_index in first_destination_segment..=last_destination_segment {
-            if self.segments[segment_index].is_none() {
+        for (segment_index, segment_slot) in self
+            .segments
+            .iter()
+            .enumerate()
+            .take(last_destination_segment + 1)
+            .skip(first_destination_segment)
+        {
+            if segment_slot.is_none() {
                 let mut segment = Vec::new();
                 segment
                     .try_reserve_exact(PAGES_PER_SEGMENT)
