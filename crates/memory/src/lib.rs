@@ -968,8 +968,11 @@ mod tests {
             PAGE_SIZE,
         )?;
         assert_eq!(memory.mapped_alias_pages(), 1);
+        assert!(matches!(
+            memory.read_u32(source),
+            Err(MemoryError::PermissionDenied { .. })
+        ));
         assert_eq!(memory.read_u32(destination)?, 0x1111_1111);
-        assert_eq!(memory.read_u32(source)?, 0x1111_1111);
         assert_eq!(memory.read_u32(source + PAGE_SIZE as u64)?, 0x2222_2222);
         assert_eq!(memory.read_u32(destination + PAGE_SIZE as u64)?, 0);
         assert!(
@@ -982,7 +985,7 @@ mod tests {
 
     #[test]
     fn failed_map_memory_does_not_protect_any_source_page() -> Result<(), Box<dyn Error>> {
-        let mut memory = GuestMemory::try_new((PAGE_SIZE * 4) as u64)?;
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 5) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 3) as u64;
         memory.write_u32(source, 0xAABB_CCDD)?;
