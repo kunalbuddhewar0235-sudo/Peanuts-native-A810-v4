@@ -3573,4 +3573,220 @@ mod tests {
         assert!(kernel.transfer_memory(MemoryHandle(raw_handle)).is_none());
         Ok(())
     }
+    #[test]
+    fn shared_memory_handles_are_process_scoped_and_enforce_remote_rights() -> Result<(), Box<dyn Error>> {
+        use super::{
+            MemoryHandle, ProcessId, RESULT_INVALID_HANDLE, RESULT_INVALID_STATE,
+            SVC_CLOSE_HANDLE, SVC_CREATE_SHARED_MEMORY, SVC_MAP_SHARED_MEMORY,
+            SVC_UNMAP_SHARED_MEMORY,
+        };
+        use switch1_memory::{MemoryPermissions, PAGE_SIZE, MEMORY_STATE_SHARED};
+
+        let owner = ProcessId::new(1)
+            .ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
+        let receiver = ProcessId::new(2)
+            .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(receiver, PAGE_SIZE as u64)?;
+        let mut owner_memory = GuestMemory::try_new(0x20_000)?;
+        let mut receiver_memory = GuestMemory::try_new(0x20_000)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        // Owner has RW rights; duplicated remote handles are restricted to R.
+        cpu.set_register(1, PAGE_SIZE as u64)?;
+        cpu.set_register(2, u64::from(MemoryPermissions::from_bits(3)
+            .ok_or_else(|| std::io::Error::other("invalid RW permissions"))?.bits()))?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_for_process(owner, SVC_CREATE_SHARED_MEMORY, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        let owner_handle = MemoryHandle(cpu.register(1).unwrap_or_default() as u32);
+        assert_ne!(owner_handle.raw(), 0);
+        assert_eq!(kernel.process(owner)?.memory_usage_bytes(), PAGE_SIZE as u64);
+
+        let receiver_handle = kernel.duplicate_memory_handle(owner, receiver, owner_handle)?;
+        assert_ne!(owner_handle, receiver_handle);
+        assert_eq!(kernel.process(receiver)?.memory_handle_count(), 1);
+
+        cpu.set_register(0, u64::from(owner_handle.raw()))?;
+        cpu.set_register(1, 0x8000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, 3)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(owner_memory.query_region(0x8000)?.memory_state, MEMORY_STATE_SHARED);
+        owner_memory.write_u32(0x8000, 0x1234_5678)?;
+
+        // The sender's handle is not valid in the receiver's table.
+        cpu.set_register(0, u64::from(owner_handle.raw()))?;
+        cpu.set_register(1, 0xA000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, 1)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_HANDLE)));
+
+        // A remote mapping cannot request rights omitted from the remote mask.
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        cpu.set_register(1, 0xA000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, 3)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0xD801));
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
+
+        // Mapping exactly the quota succeeds; a second mapping is rejected.
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        cpu.set_register(1, 0xA000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, 1)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(receiver_memory.read_u32(0xA000)?, 0x1234_5678);
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), PAGE_SIZE as u64);
+        assert_eq!(kernel.process(receiver)?.memory_mapping_count(), 1);
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        cpu.set_register(1, 0xC000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, 1)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_MAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+
+        // A mapped process cannot close the only local handle needed to unmap.
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        cpu.set_register(1, 0xA000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.process(receiver)?.memory_handle_count(), 0);
+
+        cpu.set_register(0, u64::from(owner_handle.raw()))?;
+        cpu.set_register(1, 0x8000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_UNMAP_SHARED_MEMORY, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        cpu.set_register(0, u64::from(owner_handle.raw()))?;
+        kernel.dispatch_svc_for_process(owner, SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.process(owner)?.memory_usage_bytes(), 0);
+        assert!(kernel.shared_memory(owner_handle).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn transfer_memory_handle_duplication_preserves_owner_until_remote_unmaps() -> Result<(), Box<dyn Error>> {
+        use super::{
+            MemoryHandle, ProcessId, RESULT_INVALID_STATE, SVC_CLOSE_HANDLE,
+            SVC_CREATE_TRANSFER_MEMORY, SVC_MAP_TRANSFER_MEMORY, SVC_UNMAP_TRANSFER_MEMORY,
+        };
+        use switch1_memory::{MemoryPermissions, PAGE_SIZE};
+
+        let owner = ProcessId::new(1)
+            .ok_or_else(|| std::io::Error::other("invalid owner process id"))?;
+        let receiver = ProcessId::new(2)
+            .ok_or_else(|| std::io::Error::other("invalid receiver process id"))?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(receiver, PAGE_SIZE as u64)?;
+        let mut owner_memory = GuestMemory::try_new(0x20_000)?;
+        let mut receiver_memory = GuestMemory::try_new(0x20_000)?;
+        owner_memory.write_u32(0x2000, 0xCAFE_BABE)?;
+        let mut cpu = Aarch64Cpu::new(0);
+
+        cpu.set_register(1, 0x2000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_CREATE_TRANSFER_MEMORY, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        let owner_handle = MemoryHandle(cpu.register(1).unwrap_or_default() as u32);
+        let receiver_handle = kernel.duplicate_memory_handle(owner, receiver, owner_handle)?;
+
+        // The owner must retain a source-restoration handle while duplicates exist.
+        cpu.set_register(0, u64::from(owner_handle.raw()))?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_CLOSE_HANDLE, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        cpu.set_register(1, 0x8000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        cpu.set_register(3, u64::from(MemoryPermissions::READ.bits()))?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_MAP_TRANSFER_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(receiver_memory.read_u32(0x8000)?, 0xCAFE_BABE);
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), PAGE_SIZE as u64);
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_STATE)));
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        cpu.set_register(1, 0x8000)?;
+        cpu.set_register(2, PAGE_SIZE as u64)?;
+        kernel.dispatch_svc_with_memory_for_process(
+            receiver, SVC_UNMAP_TRANSFER_MEMORY, &mut cpu, &mut receiver_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(kernel.process(receiver)?.memory_usage_bytes(), 0);
+
+        cpu.set_register(0, u64::from(receiver_handle.raw()))?;
+        kernel.dispatch_svc_for_process(receiver, SVC_CLOSE_HANDLE, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(0));
+
+        cpu.set_register(0, u64::from(owner_handle.raw()))?;
+        kernel.dispatch_svc_with_memory_for_process(
+            owner, SVC_CLOSE_HANDLE, &mut cpu, &mut owner_memory
+        )?;
+        assert_eq!(cpu.register(0), Some(0));
+        assert_eq!(owner_memory.query_region(0x2000)?.permissions, MemoryPermissions::ALL);
+        assert_eq!(owner_memory.query_region(0x2000)?.attributes & 1, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_memory_creation_obeys_per_process_resource_limit() -> Result<(), Box<dyn Error>> {
+        use super::{ProcessId, RESULT_INVALID_MEMORY_STATE, SVC_CREATE_SHARED_MEMORY};
+        use switch1_memory::PAGE_SIZE;
+
+        let process = ProcessId::new(2)
+            .ok_or_else(|| std::io::Error::other("invalid process id"))?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(process, PAGE_SIZE as u64)?;
+        let mut cpu = Aarch64Cpu::new(0);
+        cpu.set_register(1, (PAGE_SIZE * 2) as u64)?;
+        cpu.set_register(2, 3)?;
+        cpu.set_register(3, 1)?;
+        kernel.dispatch_svc_for_process(process, SVC_CREATE_SHARED_MEMORY, &mut cpu)?;
+        assert_eq!(cpu.register(0), Some(u64::from(RESULT_INVALID_MEMORY_STATE)));
+        assert_eq!(kernel.process(process)?.memory_usage_bytes(), 0);
+        assert_eq!(kernel.process(process)?.memory_handle_count(), 0);
+        Ok(())
+    }
+
 }
