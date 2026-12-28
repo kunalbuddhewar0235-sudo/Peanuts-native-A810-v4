@@ -5626,6 +5626,90 @@ impl Kernel {
                     None => Err(KernelError::MemoryUnavailable),
                 }
             }
+            SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER => {
+                let address = cpu.register(0).unwrap_or_default();
+                let size = cpu.register(1).unwrap_or_default();
+                let handle = cpu.register(2).unwrap_or_default() as u32;
+                match memory.as_deref_mut() {
+                    Some(memory) => match self.send_sync_request_with_user_buffer(
+                        address,
+                        size,
+                        handle,
+                        cpu,
+                        memory,
+                    ) {
+                        Ok(action) => Ok(action),
+                        Err(KernelError::InvalidIpcUserBufferAddress { .. }) => {
+                            cpu.set_register(0, 0xCC01)?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidIpcUserBufferSize { .. }) => {
+                            cpu.set_register(0, 0xCA01)?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidSessionHandle { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::SessionRemoteClosed) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::IpcFormat(_))
+                        | Err(KernelError::UnsupportedIpcDescriptors)
+                        | Err(KernelError::UnsupportedIpcHandles) => {
+                            cpu.set_register(0, 0xCE01)?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => Err(KernelError::MemoryUnavailable),
+                }
+            }
+            SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER => {
+                let address = cpu.register(1).unwrap_or_default();
+                let size = cpu.register(2).unwrap_or_default();
+                let handle = cpu.register(3).unwrap_or_default() as u32;
+                match memory.as_deref_mut() {
+                    Some(memory) => match self.send_async_request_with_user_buffer(
+                        address,
+                        size,
+                        handle,
+                        cpu,
+                        memory,
+                    ) {
+                        Ok((action, event)) => {
+                            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+                            cpu.set_register(1, u64::from(event.raw()))?;
+                            Ok(action)
+                        }
+                        Err(KernelError::InvalidIpcUserBufferAddress { .. }) => {
+                            cpu.set_register(0, 0xCC01)?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidIpcUserBufferSize { .. }) => {
+                            cpu.set_register(0, 0xCA01)?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::InvalidSessionHandle { .. }) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_HANDLE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::SessionRemoteClosed) => {
+                            cpu.set_register(0, u64::from(RESULT_INVALID_STATE))?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(KernelError::IpcFormat(_))
+                        | Err(KernelError::UnsupportedIpcDescriptors)
+                        | Err(KernelError::UnsupportedIpcHandles) => {
+                            cpu.set_register(0, 0xCE01)?;
+                            Ok(SvcAction::Returned)
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => Err(KernelError::MemoryUnavailable),
+                }
+            }
             SVC_CREATE_PORT => {
                 let Some(memory) = memory.as_deref_mut() else {
                     return Err(KernelError::MemoryUnavailable);
