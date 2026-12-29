@@ -1260,6 +1260,11 @@ pub enum KernelError {
         /// Rejected object identifier.
         object_id: u32,
     },
+    /// The HIPC manager command is not implemented by this kernel.
+    UnsupportedIpcManagerCommand {
+        /// Rejected manager command identifier.
+        command_id: u32,
+    },
     /// A port handle is invalid for the calling process or endpoint role.
     InvalidPortHandle {
         /// Rejected port handle.
@@ -1562,6 +1567,9 @@ impl fmt::Display for KernelError {
                 f,
                 "domain object {object_id:#x} is not live in session {session_handle:#x}"
             ),
+            Self::UnsupportedIpcManagerCommand { command_id } => {
+                write!(f, "HIPC manager command {command_id} is not supported")
+            }
             Self::InvalidPortHandle { handle } => {
                 write!(
                     f,
@@ -4693,9 +4701,10 @@ impl Kernel {
             pointer_descriptors,
             client_receive_list,
             domain,
+            manager_command,
         ) = {
             let hipc = ipc::HipcMessage::parse(&message)?;
-            if !matches!(hipc.message_type, 1 | 6) {
+            if !matches!(hipc.message_type, 1 | 3 | 4 | 6 | 7) {
                 return Err(KernelError::IpcFormat(
                     ipc::IpcFormatError::InvalidHipcMessageType {
                         value: hipc.message_type,
@@ -4703,6 +4712,11 @@ impl Kernel {
                 ));
             }
             let cmif = ipc::CmifRequest::parse(&hipc)?;
+            let manager_command = if matches!(hipc.message_type, 3 | 7) {
+                Some((cmif.method_id, cmif.parameters.len()))
+            } else {
+                None
+            };
             let domain = if cmif.is_domain {
                 Some(KernelIpcDomainRequest {
                     target_object_id: cmif
@@ -4725,6 +4739,7 @@ impl Kernel {
                 hipc.pointer_descriptors.clone(),
                 Self::ipc_receive_list_spec(&hipc)?,
                 domain,
+                manager_command,
             )
         };
         let session_index = self
@@ -4743,6 +4758,42 @@ impl Kernel {
         }
         let server_process = self.sessions[session_index].server_process_id;
         let server_handle = self.sessions[session_index].server_handle;
+        if let Some((command_id, parameter_size)) = manager_command {
+            if command_id != 0 {
+                return Err(KernelError::UnsupportedIpcManagerCommand { command_id });
+            }
+            if parameter_size != 0
+                || domain.is_some()
+                || !copy_handles.is_empty()
+                || !move_handles.is_empty()
+                || !map_descriptors.is_empty()
+                || !pointer_descriptors.is_empty()
+                || client_receive_list.count != 0
+            {
+                return Err(KernelError::UnsupportedIpcDescriptors);
+            }
+            let root_object_id =
+                self.convert_session_to_domain_for_process(server_process, server_handle)?;
+            let response = Self::encode_cmif_manager_domain_reply(root_object_id)?;
+            if client_thread.is_some() {
+                memory.write(client_buffer_address, &response)?;
+            } else {
+                let event = async_event_handle.ok_or(KernelError::SessionRemoteClosed)?;
+                self.pending_async_ipc_responses
+                    .try_reserve(1)
+                    .map_err(|_| KernelError::AllocationFailed)?;
+                self.pending_async_ipc_responses.push(PendingAsyncIpcResponse {
+                    client_process_id: self.current_process_id,
+                    message_address: client_buffer_address,
+                    message: response,
+                    buffer_writes: Vec::new(),
+                    event_handle: event,
+                });
+                self.signal_event_internal(event)?;
+            }
+            cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
+            return Ok(SvcAction::Returned);
+        }
         if let Some(domain_request) = domain.as_ref() {
             let session = &self.sessions[session_index];
             if !session.domain_enabled {
@@ -5223,11 +5274,19 @@ impl Kernel {
     /// Object ID 1 is reserved for the root service object. Repeated conversion
     /// returns the existing root object ID.
     pub fn convert_session_to_domain(&mut self, server_handle: u32) -> Result<u32, KernelError> {
+        self.convert_session_to_domain_for_process(self.current_process_id, server_handle)
+    }
+
+    fn convert_session_to_domain_for_process(
+        &mut self,
+        server_process_id: ProcessId,
+        server_handle: u32,
+    ) -> Result<u32, KernelError> {
         let index = self
             .sessions
             .iter()
             .position(|session| {
-                session.server_process_id == self.current_process_id
+                session.server_process_id == server_process_id
                     && session.server_handle == server_handle
                     && session.server_open
             })
@@ -5326,6 +5385,19 @@ impl Kernel {
                 .retain(|registered| *registered != object_id);
         }
         Ok(())
+    }
+
+    fn encode_cmif_manager_domain_reply(object_id: u32) -> Result<Vec<u8>, KernelError> {
+        let mut message = Vec::new();
+        message
+            .try_reserve_exact(ipc::HIPC_MESSAGE_BUFFER_SIZE)
+            .map_err(|_| KernelError::AllocationFailed)?;
+        message.resize(ipc::HIPC_MESSAGE_BUFFER_SIZE, 0);
+        message[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        message[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        message[16..32].copy_from_slice(&ipc::encode_cmif_reply_header(1, RESULT_SUCCESS, 0));
+        message[32..36].copy_from_slice(&object_id.to_le_bytes());
+        Ok(message)
     }
 
     fn encode_cmif_domain_release_reply() -> Result<Vec<u8>, KernelError> {
@@ -11241,6 +11313,57 @@ mod hipc_transport_tests {
         let mut output = [0_u8; 8];
         client_memory.read(0x2020, &mut output)?;
         assert_eq!(&output, b"server!!");
+        Ok(())
+    }
+
+    #[test]
+    fn hipc_manager_convert_current_object_to_domain_transitions_session()
+    -> Result<(), Box<dyn Error>> {
+        let server_process = process_id(1)?;
+        let client_process = process_id(2)?;
+        let mut kernel = Kernel::new(0);
+        kernel.create_process(client_process, 0x10000)?;
+        let server_port = kernel.manage_named_port("test:manager-domain", 2)?;
+        kernel.set_current_process(client_process)?;
+        let client_session = kernel.connect_to_named_port("test:manager-domain")?;
+        kernel.set_current_process(server_process)?;
+        let server_session = kernel.accept_session(server_port)?;
+
+        let mut client_memory = GuestMemory::try_new(0x10000)?;
+        client_memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        let mut manager_request = cmif_message(b"SFCI", 0);
+        manager_request[0..2].copy_from_slice(&3_u16.to_le_bytes());
+        client_memory.write(0x2000, &manager_request)?;
+        let mut client_cpu = Aarch64Cpu::new(0);
+
+        kernel.set_current_process(client_process)?;
+        let client_thread = kernel.create_thread(thread_info(0x100, 10))?;
+        kernel.set_thread_local_region(client_thread, 0x2000)?;
+        kernel.start_thread(client_thread)?;
+        assert_eq!(kernel.schedule_next()?, Some(client_thread));
+        client_cpu.set_register(0, u64::from(client_session))?;
+        assert_eq!(
+            kernel.dispatch_svc_with_memory(
+                SVC_SEND_SYNC_REQUEST,
+                &mut client_cpu,
+                &mut client_memory,
+            )?,
+            super::SvcAction::Returned
+        );
+        assert_eq!(client_cpu.register(0), Some(u64::from(RESULT_SUCCESS)));
+
+        let mut response = vec![0_u8; 0x100];
+        client_memory.read(0x2000, &mut response)?;
+        let hipc = super::ipc::HipcMessage::parse(&response)?;
+        assert_eq!(hipc.message_type, 1);
+        assert_eq!(&hipc.raw_data[0..4], b"SFCO");
+        assert_eq!(
+            u32::from_le_bytes(hipc.raw_data[16..20].try_into()?),
+            1
+        );
+        kernel.set_current_process(server_process)?;
+        assert!(kernel.domain_object_exists(server_session, 1));
+        assert_eq!(kernel.convert_session_to_domain(server_session)?, 1);
         Ok(())
     }
 
