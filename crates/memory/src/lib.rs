@@ -37,6 +37,83 @@ fn allocate_memory_object_id() -> Result<u64, MemoryError> {
         .map_err(|_| MemoryError::AllocationFailed)
 }
 
+/// Modern Horizon memory-state values used by QueryMemory and page-table transitions.
+pub const MEMORY_STATE_FREE: u32 = 0x0000_0000;
+/// Normal heap pages (4.0.0+ state flags).
+pub const MEMORY_STATE_HEAP: u32 = 0x037E_BD05;
+/// Shared-memory mappings.
+pub const MEMORY_STATE_SHARED: u32 = 0x0040_2006;
+/// Legacy alias-region mapping state used by MapMemory on firmware 1.0.0.
+pub const MEMORY_STATE_ALIAS: u32 = 0x0048_2907;
+/// Modern stack mapping target for MapMemory (2.0.0+).
+pub const MEMORY_STATE_STACK: u32 = 0x005C_3C0B;
+/// Transfer-memory mapping for owner permissions equal to zero.
+pub const MEMORY_STATE_TRANSFER_ISOLATED: u32 = 0x015C_3C0D;
+/// Transfer-memory mapping for non-zero owner permissions.
+pub const MEMORY_STATE_SHARED_TRANSFERRED: u32 = 0x005C_380E;
+/// State flag permitting SetMemoryPermission.
+pub const MEMORY_STATE_FLAG_CAN_REPROTECT: u32 = 1 << 8;
+/// State flag permitting MapMemory to alias source pages.
+pub const MEMORY_STATE_FLAG_CAN_ALIAS: u32 = 1 << 15;
+/// State flag permitting CreateTransferMemory to borrow source pages.
+pub const MEMORY_STATE_FLAG_CAN_TRANSFER: u32 = 1 << 17;
+/// State flag permitting IPC map transfers with no special security attributes.
+pub const MEMORY_STATE_FLAG_IPC_SEND_ALLOWED: u32 = 1 << 10;
+/// State flag permitting IPC map transfers with both non-secure and non-device attributes.
+pub const MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE3: u32 = 1 << 11;
+/// State flag permitting IPC map transfers with the non-secure attribute.
+pub const MEMORY_STATE_FLAG_IPC_SEND_ALLOWED_TYPE1: u32 = 1 << 12;
+/// Temporary IPC mapping state for standard buffers.
+pub const MEMORY_STATE_IPC: u32 = 0x005C_3C0A;
+/// Temporary IPC mapping state for non-secure buffers.
+pub const MEMORY_STATE_NON_SECURE_IPC: u32 = 0x005C_3811;
+/// Temporary IPC mapping state for non-device buffers.
+pub const MEMORY_STATE_NON_DEVICE_IPC: u32 = 0x004C_2812;
+/// State flag permitting SetMemoryAttribute.
+pub const MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
+/// State flag permitting MapMemory source use.
+pub const MEMORY_STATE_FLAG_MAP_ALLOWED: u32 = 1 << 15;
+/// State flag permitting CreateTransferMemory source use.
+pub const MEMORY_STATE_FLAG_TRANSFER_ALLOWED: u32 = 1 << 17;
+
+/// A half-open guest virtual-address range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRange {
+    /// First address in the range.
+    pub base_address: u64,
+    /// Number of bytes in the range.
+    pub size: u64,
+}
+
+impl MemoryRange {
+    /// Returns true when the requested half-open range is entirely contained.
+    pub fn contains(&self, address: u64, length: u64) -> bool {
+        let Some(end) = address.checked_add(length) else {
+            return false;
+        };
+        let Some(range_end) = self.base_address.checked_add(self.size) else {
+            return false;
+        };
+        address >= self.base_address && end <= range_end
+    }
+}
+
+/// Process-provided virtual-address regions used to validate memory SVC targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestMemoryLayout {
+    /// Owning Horizon process ID, when the loader has assigned one.
+    ///
+    /// The memory crate treats this as an opaque non-zero identifier; the
+    /// kernel checks it against the active process when dispatching SVCs.
+    pub process_id: Option<u64>,
+    /// Heap reservation, when supplied by the process loader/NPDM.
+    pub heap_region: Option<MemoryRange>,
+    /// Stack region in which modern MapMemory destinations must reside.
+    pub stack_region: Option<MemoryRange>,
+    /// Legacy alias region, used only by pre-2.0.0 compatibility profiles.
+    pub alias_region: Option<MemoryRange>,
+}
+
 /// Guest page access permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPermissions(u8);
@@ -89,6 +166,8 @@ pub struct MemoryRegionInfo {
     pub is_shared_memory: bool,
     /// True when this region is reserved by a live transfer-memory object.
     pub is_transfer_memory: bool,
+    /// Full Horizon memory-state flags for this region.
+    pub memory_state: u32,
 }
 
 /// Errors returned by guest-memory operations.
@@ -110,6 +189,11 @@ pub enum MemoryError {
     },
     /// Host allocation for guest-memory metadata or a page failed.
     AllocationFailed,
+    /// No page-aligned free range of the requested length remains.
+    NoFreeRange {
+        /// Requested number of bytes.
+        length: usize,
+    },
     /// An internal page-table invariant was violated.
     BackingStoreInvariant,
     /// The starting address of the requested range is not page aligned.
@@ -143,6 +227,15 @@ pub enum MemoryError {
         /// Address of the page without backing.
         address: u64,
     },
+    /// The requested region transition does not match its current state.
+    InvalidMemoryState {
+        /// First address with a mismatched state.
+        address: u64,
+        /// Expected full Horizon memory-state value.
+        expected: u32,
+        /// Actual full Horizon memory-state value.
+        actual: u32,
+    },
     /// A mapping would replace an existing mapping or alias relationship.
     MappingConflict {
         /// Address at which the mapping conflict was detected.
@@ -174,6 +267,12 @@ impl fmt::Display for MemoryError {
             }
             Self::AllocationFailed => {
                 formatter.write_str("host allocation for guest memory failed")
+            }
+            Self::NoFreeRange { length } => {
+                write!(
+                    formatter,
+                    "no free guest range of {length:#x} bytes is available"
+                )
             }
             Self::BackingStoreInvariant => {
                 formatter.write_str("guest-memory backing-store invariant was violated")
@@ -209,6 +308,14 @@ impl fmt::Display for MemoryError {
                     "MapMemory source page {address:#x} has no backing"
                 )
             }
+            Self::InvalidMemoryState {
+                address,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "guest memory state at {address:#x} is {actual:#x}, expected {expected:#x}"
+            ),
             Self::MappingConflict { address } => {
                 write!(formatter, "guest mapping conflict at {address:#x}")
             }
@@ -245,6 +352,7 @@ struct TransferMapping {
 /// first written. Reads from uncommitted pages return zeroes.
 pub struct GuestMemory {
     guest_size: u64,
+    layout: GuestMemoryLayout,
     segments: Vec<Option<Segment>>,
     physical_pages: Vec<Page>,
     free_physical_pages: Vec<usize>,
@@ -257,6 +365,7 @@ pub struct GuestMemory {
     page_shared_memory: Vec<u64>,
     page_transfer_memory: Vec<u64>,
     page_transfer_mapping: Vec<u64>,
+    page_memory_state: Vec<u32>,
     shared_mappings: Vec<SharedMapping>,
     transfer_mappings: Vec<TransferMapping>,
 }
@@ -402,11 +511,23 @@ impl GuestMemory {
     /// The size must be non-zero and no greater than 4 GiB. It need not be
     /// page-aligned.
     pub fn try_new(guest_size: u64) -> Result<Self, MemoryError> {
+        Self::try_new_with_layout(guest_size, GuestMemoryLayout::default())
+    }
+
+    /// Creates a sparse address space with explicitly supplied process virtual regions.
+    ///
+    /// Region bounds are supplied by the loader/NPDM; no synthetic stack or heap
+    /// addresses are inferred by the memory subsystem.
+    pub fn try_new_with_layout(
+        guest_size: u64,
+        layout: GuestMemoryLayout,
+    ) -> Result<Self, MemoryError> {
         if guest_size == 0 || guest_size > MAX_GUEST_ADDRESS_SPACE {
             return Err(MemoryError::InvalidGuestSize {
                 requested: guest_size,
             });
         }
+        Self::validate_layout(guest_size, layout)?;
 
         let page_count = guest_size.div_ceil(PAGE_SIZE as u64);
         let segment_count_u64 = page_count.div_ceil(PAGES_PER_SEGMENT as u64);
@@ -469,8 +590,15 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         page_transfer_mapping.resize(page_count_usize, 0);
 
+        let mut page_memory_state = Vec::new();
+        page_memory_state
+            .try_reserve_exact(page_count_usize)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        page_memory_state.resize(page_count_usize, MEMORY_STATE_FREE);
+
         Ok(Self {
             guest_size,
+            layout,
             segments,
             physical_pages: Vec::new(),
             free_physical_pages: Vec::new(),
@@ -483,9 +611,456 @@ impl GuestMemory {
             page_shared_memory,
             page_transfer_memory,
             page_transfer_mapping,
+            page_memory_state,
             shared_mappings: Vec::new(),
             transfer_mappings: Vec::new(),
         })
+    }
+
+    fn validate_layout(guest_size: u64, layout: GuestMemoryLayout) -> Result<(), MemoryError> {
+        if layout.process_id == Some(0) {
+            return Err(MemoryError::InvalidMemoryState {
+                address: 0,
+                expected: 1,
+                actual: 0,
+            });
+        }
+        let ranges = [layout.heap_region, layout.stack_region, layout.alias_region];
+        for (index, range) in ranges.iter().enumerate() {
+            let Some(range) = range else {
+                continue;
+            };
+            let end = range
+                .base_address
+                .checked_add(range.size)
+                .ok_or(MemoryError::AddressOverflow)?;
+            if range.size == 0
+                || !range.base_address.is_multiple_of(PAGE_SIZE as u64)
+                || !range.size.is_multiple_of(PAGE_SIZE as u64)
+                || end > guest_size
+            {
+                return Err(MemoryError::InvalidAlignment {
+                    address: range.base_address,
+                    length: usize::try_from(range.size).unwrap_or(usize::MAX),
+                });
+            }
+            for other in ranges.iter().skip(index + 1).flatten() {
+                let other_end = other
+                    .base_address
+                    .checked_add(other.size)
+                    .ok_or(MemoryError::AddressOverflow)?;
+                if range.base_address < other_end && other.base_address < end {
+                    return Err(MemoryError::MappingConflict {
+                        address: other.base_address.max(range.base_address),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the process-supplied address-space layout.
+    pub const fn layout(&self) -> GuestMemoryLayout {
+        self.layout
+    }
+
+    fn release_backing_pages(
+        &mut self,
+        first_page: usize,
+        page_count: usize,
+    ) -> Result<(), MemoryError> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            if let Some(frame) = self.segments[segment_index]
+                .as_ref()
+                .and_then(|segment| segment[page_index])
+            {
+                if frame >= self.physical_pages.len() {
+                    return Err(MemoryError::BackingStoreInvariant);
+                }
+                frames.push((page, frame));
+            }
+        }
+        let active_count = self
+            .active_physical_pages
+            .checked_sub(frames.len())
+            .ok_or(MemoryError::BackingStoreInvariant)?;
+        self.free_physical_pages
+            .try_reserve(frames.len())
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for (page, frame) in frames {
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            let Some(segment) = self.segments[segment_index].as_mut() else {
+                return Err(MemoryError::BackingStoreInvariant);
+            };
+            if segment[page_index] != Some(frame) {
+                return Err(MemoryError::BackingStoreInvariant);
+            }
+            segment[page_index] = None;
+            self.physical_pages[frame] = empty_backing_page();
+            self.free_physical_pages.push(frame);
+        }
+        self.active_physical_pages = active_count;
+        Ok(())
+    }
+
+    /// Reserves the highest available page-aligned range for a temporary mapping.
+    ///
+    /// The scan validates the complete range before changing any page metadata.
+    /// It excludes committed pages, active mappings, and non-free Horizon states.
+    pub fn reserve_highest_free_range(
+        &mut self,
+        length: usize,
+        memory_state: u32,
+    ) -> Result<u64, MemoryError> {
+        if memory_state == MEMORY_STATE_FREE {
+            return Err(MemoryError::InvalidMemoryState {
+                address: 0,
+                expected: 1,
+                actual: memory_state,
+            });
+        }
+        if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidAlignment { address: 0, length });
+        }
+        let page_count = length / PAGE_SIZE;
+        let total_pages = usize::try_from(self.guest_size / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        if page_count > total_pages {
+            return Err(MemoryError::NoFreeRange { length });
+        }
+
+        let mut end = total_pages;
+        while end >= page_count {
+            let start = end - page_count;
+            let mut conflict = None;
+            for page in (start..end).rev() {
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                let has_backing = self
+                    .segments
+                    .get(segment_index)
+                    .and_then(Option::as_ref)
+                    .and_then(|segment| segment.get(page_index))
+                    .is_some_and(Option::is_some);
+                if self.page_memory_state[page] != MEMORY_STATE_FREE
+                    || has_backing
+                    || self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    conflict = Some(page);
+                    break;
+                }
+            }
+            if let Some(page) = conflict {
+                end = page;
+            } else {
+                self.page_memory_state[start..end].fill(memory_state);
+                return Ok((start as u64) * PAGE_SIZE as u64);
+            }
+        }
+        Err(MemoryError::NoFreeRange { length })
+    }
+
+    /// Reserves a free page-aligned range for a specific Horizon memory state.
+    pub fn reserve_memory_state(
+        &mut self,
+        address: u64,
+        length: usize,
+        memory_state: u32,
+    ) -> Result<(), MemoryError> {
+        if memory_state == MEMORY_STATE_FREE {
+            return Err(MemoryError::InvalidMemoryState {
+                address,
+                expected: MEMORY_STATE_FREE,
+                actual: memory_state,
+            });
+        }
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            if self.page_memory_state[page] != MEMORY_STATE_FREE {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FREE,
+                    actual: self.page_memory_state[page],
+                });
+            }
+            let segment_index = page / PAGES_PER_SEGMENT;
+            let page_index = page % PAGES_PER_SEGMENT;
+            if self.segments[segment_index]
+                .as_ref()
+                .and_then(|segment| segment[page_index])
+                .is_some()
+                || self.page_mapping_source[page] != NO_MAPPING
+                || self.page_mapping_destination[page] != NO_MAPPING
+                || self.page_shared_memory[page] != 0
+                || self.page_transfer_memory[page] != 0
+                || self.page_transfer_mapping[page] != 0
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                });
+            }
+        }
+        self.page_memory_state[first_page..first_page + page_count].fill(memory_state);
+        Ok(())
+    }
+
+    /// Releases several reserved ranges as one metadata transaction.
+    ///
+    /// Every range is validated and all host metadata capacity is reserved
+    /// before any page-table entry or accounting field is changed.
+    pub fn release_memory_states_atomic(
+        &mut self,
+        ranges: &[(u64, usize, u32)],
+    ) -> Result<(), MemoryError> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+
+        let mut frame_count = 0_usize;
+        for (index, (address, length, expected_state)) in ranges.iter().copied().enumerate() {
+            if expected_state == MEMORY_STATE_FREE {
+                return Err(MemoryError::InvalidMemoryState {
+                    address,
+                    expected: 1,
+                    actual: expected_state,
+                });
+            }
+            self.validate_page_range(address, length)?;
+            let end = address
+                .checked_add(length as u64)
+                .ok_or(MemoryError::AddressOverflow)?;
+            for (other_address, other_length, _) in ranges.iter().take(index).copied() {
+                let other_end = other_address
+                    .checked_add(other_length as u64)
+                    .ok_or(MemoryError::AddressOverflow)?;
+                if address < other_end && other_address < end {
+                    return Err(MemoryError::MappingConflict {
+                        address: address.max(other_address),
+                    });
+                }
+            }
+
+            let mut page_address = address;
+            while page_address < end {
+                let page = usize::try_from(page_address / PAGE_SIZE as u64)
+                    .map_err(|_| MemoryError::AddressOverflow)?;
+                if self.page_memory_state[page] != expected_state {
+                    return Err(MemoryError::InvalidMemoryState {
+                        address: page_address,
+                        expected: expected_state,
+                        actual: self.page_memory_state[page],
+                    });
+                }
+                if self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    return Err(MemoryError::MappingConflict {
+                        address: page_address,
+                    });
+                }
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                if let Some(frame) = self.segments[segment_index]
+                    .as_ref()
+                    .and_then(|segment| segment[page_index])
+                {
+                    if frame >= self.physical_pages.len() {
+                        return Err(MemoryError::BackingStoreInvariant);
+                    }
+                    frame_count = frame_count
+                        .checked_add(1)
+                        .ok_or(MemoryError::BackingStoreInvariant)?;
+                }
+                page_address = page_address
+                    .checked_add(PAGE_SIZE as u64)
+                    .ok_or(MemoryError::AddressOverflow)?;
+            }
+        }
+
+        let new_active_count = self
+            .active_physical_pages
+            .checked_sub(frame_count)
+            .ok_or(MemoryError::BackingStoreInvariant)?;
+        self.free_physical_pages
+            .try_reserve(frame_count)
+            .map_err(|_| MemoryError::AllocationFailed)?;
+
+        for (address, length, _) in ranges.iter().copied() {
+            let end = address + length as u64;
+            let mut page_address = address;
+            while page_address < end {
+                let page = (page_address / PAGE_SIZE as u64) as usize;
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                if let Some(segment) = self.segments[segment_index].as_mut()
+                    && let Some(frame) = segment[page_index]
+                {
+                    segment[page_index] = None;
+                    self.physical_pages[frame] = empty_backing_page();
+                    self.free_physical_pages.push(frame);
+                }
+                self.page_permissions[page] = MemoryPermissions::ALL.bits();
+                self.page_attributes[page] = 0;
+                self.page_saved_permissions[page] = 0;
+                self.page_memory_state[page] = MEMORY_STATE_FREE;
+                page_address += PAGE_SIZE as u64;
+            }
+        }
+        self.active_physical_pages = new_active_count;
+        Ok(())
+    }
+
+    /// Releases a range only when all pages still have the expected memory state.
+    pub fn release_memory_state(
+        &mut self,
+        address: u64,
+        length: usize,
+        expected_state: u32,
+    ) -> Result<(), MemoryError> {
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            if self.page_memory_state[page] != expected_state {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: expected_state,
+                    actual: self.page_memory_state[page],
+                });
+            }
+            if self.page_mapping_source[page] != NO_MAPPING
+                || self.page_mapping_destination[page] != NO_MAPPING
+                || self.page_shared_memory[page] != 0
+                || self.page_transfer_memory[page] != 0
+                || self.page_transfer_mapping[page] != 0
+            {
+                return Err(MemoryError::MappingConflict {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                });
+            }
+        }
+        self.release_backing_pages(first_page, page_count)?;
+        self.page_memory_state[first_page..first_page + page_count].fill(MEMORY_STATE_FREE);
+        self.page_permissions[first_page..first_page + page_count]
+            .fill(MemoryPermissions::ALL.bits());
+        self.page_attributes[first_page..first_page + page_count].fill(0);
+        self.page_saved_permissions[first_page..first_page + page_count].fill(0);
+        Ok(())
+    }
+
+    /// Resizes a reserved range atomically, releasing its tail or reserving new free pages.
+    pub fn resize_memory_state(
+        &mut self,
+        address: u64,
+        old_length: usize,
+        new_length: usize,
+        memory_state: u32,
+    ) -> Result<(), MemoryError> {
+        if !old_length.is_multiple_of(PAGE_SIZE) || !new_length.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidAlignment {
+                address,
+                length: new_length,
+            });
+        }
+        if old_length == 0 {
+            self.checked_end(address, 0)?;
+        } else {
+            self.validate_page_range(address, old_length)?;
+        }
+        if new_length == 0 {
+            self.checked_end(address, 0)?;
+        } else {
+            self.validate_page_range(address, new_length)?;
+        }
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let old_pages = old_length / PAGE_SIZE;
+        let new_pages = new_length / PAGE_SIZE;
+        if new_pages > old_pages {
+            for offset in old_pages..new_pages {
+                let page = first_page + offset;
+                if self.page_memory_state[page] != MEMORY_STATE_FREE {
+                    return Err(MemoryError::InvalidMemoryState {
+                        address: address + (offset * PAGE_SIZE) as u64,
+                        expected: MEMORY_STATE_FREE,
+                        actual: self.page_memory_state[page],
+                    });
+                }
+                let segment_index = page / PAGES_PER_SEGMENT;
+                let page_index = page % PAGES_PER_SEGMENT;
+                if self.segments[segment_index]
+                    .as_ref()
+                    .and_then(|segment| segment[page_index])
+                    .is_some()
+                    || self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    return Err(MemoryError::MappingConflict {
+                        address: address + (offset * PAGE_SIZE) as u64,
+                    });
+                }
+            }
+        } else if old_pages > new_pages {
+            for offset in new_pages..old_pages {
+                let page = first_page + offset;
+                if self.page_memory_state[page] != memory_state {
+                    return Err(MemoryError::InvalidMemoryState {
+                        address: address + (offset * PAGE_SIZE) as u64,
+                        expected: memory_state,
+                        actual: self.page_memory_state[page],
+                    });
+                }
+                if self.page_mapping_source[page] != NO_MAPPING
+                    || self.page_mapping_destination[page] != NO_MAPPING
+                    || self.page_shared_memory[page] != 0
+                    || self.page_transfer_memory[page] != 0
+                    || self.page_transfer_mapping[page] != 0
+                {
+                    return Err(MemoryError::MappingConflict {
+                        address: address + (offset * PAGE_SIZE) as u64,
+                    });
+                }
+            }
+        }
+        if old_pages > new_pages {
+            self.release_backing_pages(first_page + new_pages, old_pages - new_pages)?;
+        }
+        for offset in new_pages..old_pages {
+            let page = first_page + offset;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
+            self.page_permissions[page] = MemoryPermissions::ALL.bits();
+            self.page_attributes[page] = 0;
+            self.page_saved_permissions[page] = 0;
+        }
+        for offset in old_pages..new_pages {
+            self.page_memory_state[first_page + offset] = memory_state;
+        }
+        Ok(())
     }
 
     /// Returns the configured guest address-space size in bytes.
@@ -793,6 +1368,27 @@ impl GuestMemory {
             });
         }
 
+        let mapping_state = if let Some(stack_region) = self.layout.stack_region {
+            if !stack_region.contains(destination, length as u64) {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: destination,
+                    expected: MEMORY_STATE_STACK,
+                    actual: MEMORY_STATE_FREE,
+                });
+            }
+            MEMORY_STATE_STACK
+        } else if let Some(alias_region) = self.layout.alias_region {
+            if !alias_region.contains(destination, length as u64) {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: destination,
+                    expected: MEMORY_STATE_ALIAS,
+                    actual: MEMORY_STATE_FREE,
+                });
+            }
+            MEMORY_STATE_ALIAS
+        } else {
+            MEMORY_STATE_STACK
+        };
         let page_count = length / PAGE_SIZE;
         let source_first =
             usize::try_from(source / PAGE_SIZE as u64).map_err(|_| MemoryError::AddressOverflow)?;
@@ -817,6 +1413,15 @@ impl GuestMemory {
             if frame >= self.physical_pages.len() {
                 return Err(MemoryError::BackingStoreInvariant);
             }
+            if self.page_memory_state[source_page] & MEMORY_STATE_FLAG_CAN_ALIAS == 0
+                || self.page_memory_state[source_page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0
+            {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: source + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_ALIAS | MEMORY_STATE_FLAG_CAN_REPROTECT,
+                    actual: self.page_memory_state[source_page],
+                });
+            }
             if self.page_mapping_source[source_page] != NO_MAPPING
                 || self.page_mapping_destination[source_page] != NO_MAPPING
                 || self.page_mapping_source[destination_page] != NO_MAPPING
@@ -835,7 +1440,9 @@ impl GuestMemory {
             let destination_frame = self.segments[destination_segment]
                 .as_ref()
                 .and_then(|segment| segment[destination_index]);
-            if destination_frame.is_some() {
+            if destination_frame.is_some()
+                || self.page_memory_state[destination_page] != MEMORY_STATE_FREE
+            {
                 return Err(MemoryError::MappingConflict {
                     address: destination + (offset * PAGE_SIZE) as u64,
                 });
@@ -891,6 +1498,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = Some(frame);
             self.page_permissions[destination_page] = source_permissions;
             self.page_attributes[destination_page] = source_attributes;
+            self.page_memory_state[destination_page] = mapping_state;
             self.page_mapping_source[destination_page] = source_page as u32;
             self.page_mapping_destination[source_page] = destination_page as u32;
             self.page_saved_permissions[source_page] = source_permissions;
@@ -933,7 +1541,10 @@ impl GuestMemory {
         for offset in 0..page_count {
             let source_page = source_first + offset;
             let destination_page = destination_first + offset;
-            if self.page_mapping_source[destination_page]
+            if !matches!(
+                self.page_memory_state[destination_page],
+                MEMORY_STATE_STACK | MEMORY_STATE_ALIAS
+            ) || self.page_mapping_source[destination_page]
                 != u32::try_from(source_page).map_err(|_| MemoryError::AddressOverflow)?
                 || self.page_mapping_destination[source_page]
                     != u32::try_from(destination_page).map_err(|_| MemoryError::AddressOverflow)?
@@ -969,6 +1580,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[destination_index] = None;
             self.page_permissions[destination_page] = MemoryPermissions::ALL.bits();
             self.page_attributes[destination_page] = 0;
+            self.page_memory_state[destination_page] = MEMORY_STATE_FREE;
             self.page_mapping_source[destination_page] = NO_MAPPING;
 
             self.page_permissions[source_page] = self.page_saved_permissions[source_page];
@@ -1034,6 +1646,7 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
+                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -1105,6 +1718,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = Some(frame);
             self.page_permissions[page] = permissions.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_SHARED;
             self.page_shared_memory[page] = shared.id;
         }
         self.active_physical_pages = new_active_count;
@@ -1131,7 +1745,9 @@ impl GuestMemory {
             let page = first_page + offset;
             let segment_index = page / PAGES_PER_SEGMENT;
             let page_index = page % PAGES_PER_SEGMENT;
-            if self.page_shared_memory[page] != shared.id {
+            if self.page_memory_state[page] != MEMORY_STATE_SHARED
+                || self.page_shared_memory[page] != shared.id
+            {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
                 });
@@ -1173,6 +1789,7 @@ impl GuestMemory {
             self.free_physical_pages.push(frame);
             self.page_permissions[page] = MemoryPermissions::ALL.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
             self.page_shared_memory[page] = 0;
         }
         self.active_physical_pages = new_active_count;
@@ -1218,6 +1835,7 @@ impl GuestMemory {
                 || self.page_shared_memory[page] != 0
                 || self.page_transfer_memory[page] != 0
                 || self.page_transfer_mapping[page] != 0
+                || self.page_memory_state[page] != MEMORY_STATE_FREE
             {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
@@ -1290,6 +1908,11 @@ impl GuestMemory {
                 .ok_or(MemoryError::BackingStoreInvariant)?[page_index] = Some(frame);
             self.page_permissions[page] = permissions.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = if transfer.permissions.bits() == 0 {
+                MEMORY_STATE_TRANSFER_ISOLATED
+            } else {
+                MEMORY_STATE_SHARED_TRANSFERRED
+            };
             self.page_transfer_mapping[page] = transfer.id;
         }
         self.active_physical_pages = new_active_count;
@@ -1325,7 +1948,14 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailed)?;
         for offset in 0..page_count {
             let page = first_page + offset;
-            if self.page_transfer_mapping[page] != transfer.id {
+            let expected_state = if transfer.permissions.bits() == 0 {
+                MEMORY_STATE_TRANSFER_ISOLATED
+            } else {
+                MEMORY_STATE_SHARED_TRANSFERRED
+            };
+            if self.page_memory_state[page] != expected_state
+                || self.page_transfer_mapping[page] != transfer.id
+            {
                 return Err(MemoryError::MappingConflict {
                     address: address + (offset * PAGE_SIZE) as u64,
                 });
@@ -1363,6 +1993,7 @@ impl GuestMemory {
             self.free_physical_pages.push(frame);
             self.page_permissions[page] = MemoryPermissions::ALL.bits();
             self.page_attributes[page] = 0;
+            self.page_memory_state[page] = MEMORY_STATE_FREE;
             self.page_transfer_mapping[page] = 0;
         }
         self.active_physical_pages = new_active_count;
@@ -1400,6 +2031,15 @@ impl GuestMemory {
 
         for offset in 0..page_count {
             let page = first_page + offset;
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_TRANSFER == 0
+                || self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0
+            {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_TRANSFER | MEMORY_STATE_FLAG_CAN_REPROTECT,
+                    actual: self.page_memory_state[page],
+                });
+            }
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
@@ -1487,6 +2127,37 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Applies R/W/X permissions while enforcing Horizon's CanReprotect state flag.
+    pub fn set_permissions_horizon(
+        &mut self,
+        address: u64,
+        length: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), MemoryError> {
+        if !matches!(permissions.bits(), 0 | 1 | 3) {
+            return Err(MemoryError::InvalidPermission {
+                bits: u32::from(permissions.bits()),
+            });
+        }
+        self.validate_page_range(address, length)?;
+        let first_page = usize::try_from(address / PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let page_count = length / PAGE_SIZE;
+        for offset in 0..page_count {
+            let page = first_page + offset;
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_REPROTECT == 0
+                || self.page_attributes[page] & 0x18 != 0
+            {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: address + (offset * PAGE_SIZE) as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_REPROTECT,
+                    actual: self.page_memory_state[page],
+                });
+            }
+        }
+        self.set_permissions(address, length, permissions)
+    }
+
     /// Applies R/W/X permissions to a page-aligned range.
     pub fn set_permissions(
         &mut self,
@@ -1531,6 +2202,13 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let page_count = length / PAGE_SIZE;
         for page in first_page..first_page + page_count {
+            if self.page_memory_state[page] & MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE == 0 {
+                return Err(MemoryError::InvalidMemoryState {
+                    address: (page as u64) * PAGE_SIZE as u64,
+                    expected: MEMORY_STATE_FLAG_CAN_CHANGE_ATTRIBUTE,
+                    actual: self.page_memory_state[page],
+                });
+            }
             if self.page_mapping_source[page] != NO_MAPPING
                 || self.page_mapping_destination[page] != NO_MAPPING
                 || self.page_shared_memory[page] != 0
@@ -1560,6 +2238,7 @@ impl GuestMemory {
         let is_shared_memory = self.page_shared_memory[page] != 0;
         let is_transfer_memory =
             self.page_transfer_memory[page] != 0 || self.page_transfer_mapping[page] != 0;
+        let memory_state = self.page_memory_state[page];
 
         let mut first = page;
         while first > 0
@@ -1571,6 +2250,7 @@ impl GuestMemory {
             && ((self.page_transfer_memory[first - 1] != 0)
                 || (self.page_transfer_mapping[first - 1] != 0))
                 == is_transfer_memory
+            && self.page_memory_state[first - 1] == memory_state
         {
             first -= 1;
         }
@@ -1585,6 +2265,7 @@ impl GuestMemory {
             && ((self.page_transfer_memory[end_page] != 0)
                 || (self.page_transfer_mapping[end_page] != 0))
                 == is_transfer_memory
+            && self.page_memory_state[end_page] == memory_state
         {
             end_page += 1;
         }
@@ -1603,6 +2284,7 @@ impl GuestMemory {
             is_protected_source,
             is_shared_memory,
             is_transfer_memory,
+            memory_state,
         })
     }
 
@@ -1663,10 +2345,60 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuestMemory, MAX_GUEST_ADDRESS_SPACE, MemoryError, MemoryPermissions, PAGE_SIZE,
-        SharedMemory,
+        GuestMemory, GuestMemoryLayout, MAX_GUEST_ADDRESS_SPACE, MEMORY_STATE_ALIAS,
+        MEMORY_STATE_FREE, MEMORY_STATE_HEAP, MEMORY_STATE_IPC, MEMORY_STATE_SHARED,
+        MEMORY_STATE_STACK, MemoryError, MemoryPermissions, MemoryRange, PAGE_SIZE, SharedMemory,
     };
     use std::error::Error;
+
+    #[test]
+    fn batch_memory_state_release_validates_every_range_before_mutation()
+    -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 8) as u64)?;
+        let first = memory.reserve_highest_free_range(PAGE_SIZE, MEMORY_STATE_IPC)?;
+        let second = memory.reserve_highest_free_range(PAGE_SIZE, MEMORY_STATE_IPC)?;
+        memory.write_u32(first, 0x1122_3344)?;
+        memory.write_u32(second, 0x5566_7788)?;
+        assert_eq!(memory.resident_pages(), 2);
+
+        assert!(matches!(
+            memory.release_memory_states_atomic(&[
+                (first, PAGE_SIZE, MEMORY_STATE_IPC),
+                (second, PAGE_SIZE, MEMORY_STATE_HEAP),
+            ]),
+            Err(MemoryError::InvalidMemoryState { .. })
+        ));
+        assert_eq!(memory.query_region(first)?.memory_state, MEMORY_STATE_IPC);
+        assert_eq!(memory.query_region(second)?.memory_state, MEMORY_STATE_IPC);
+        assert_eq!(memory.resident_pages(), 2);
+
+        memory.release_memory_states_atomic(&[
+            (first, PAGE_SIZE, MEMORY_STATE_IPC),
+            (second, PAGE_SIZE, MEMORY_STATE_IPC),
+        ])?;
+        assert_eq!(memory.resident_pages(), 0);
+        assert_eq!(memory.query_region(first)?.memory_state, MEMORY_STATE_FREE);
+        assert_eq!(memory.query_region(second)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn highest_free_range_reserves_from_top_and_rejects_exhaustion_atomically()
+    -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 8) as u64)?;
+        let first = memory.reserve_highest_free_range(PAGE_SIZE * 2, MEMORY_STATE_IPC)?;
+        assert_eq!(first, (PAGE_SIZE * 6) as u64);
+        let second = memory.reserve_highest_free_range(PAGE_SIZE * 2, MEMORY_STATE_IPC)?;
+        assert_eq!(second, (PAGE_SIZE * 4) as u64);
+        let third = memory.reserve_highest_free_range(PAGE_SIZE * 4, MEMORY_STATE_IPC)?;
+        assert_eq!(third, 0);
+        assert!(matches!(
+            memory.reserve_highest_free_range(PAGE_SIZE, MEMORY_STATE_IPC),
+            Err(MemoryError::NoFreeRange { length: PAGE_SIZE })
+        ));
+        assert_eq!(memory.query_region(0)?.memory_state, MEMORY_STATE_IPC);
+        Ok(())
+    }
 
     #[test]
     fn sparse_reads_are_zero_and_writes_allocate_only_touched_pages() -> Result<(), Box<dyn Error>>
@@ -1728,6 +2460,7 @@ mod tests {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 4) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 3) as u64;
+        memory.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0x1234_5678)?;
         assert_eq!(memory.resident_pages(), 1);
 
@@ -1760,6 +2493,7 @@ mod tests {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 6) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 4) as u64;
+        memory.reserve_memory_state(source, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0x1111_1111)?;
         memory.write_u32(source + PAGE_SIZE as u64, 0x2222_2222)?;
         memory.map_memory(destination, source, PAGE_SIZE * 2)?;
@@ -1790,6 +2524,7 @@ mod tests {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 5) as u64)?;
         let source = PAGE_SIZE as u64;
         let destination = (PAGE_SIZE * 3) as u64;
+        memory.reserve_memory_state(source, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
         memory.write_u32(source, 0xAABB_CCDD)?;
 
         let result = memory.map_memory(destination, source, PAGE_SIZE * 2);
@@ -1803,11 +2538,202 @@ mod tests {
     #[test]
     fn page_attributes_and_query_regions_are_consistent() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new((PAGE_SIZE * 3) as u64)?;
+        memory.reserve_memory_state(PAGE_SIZE as u64, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.set_attributes(PAGE_SIZE as u64, PAGE_SIZE, 0x08, 0x08)?;
         let region = memory.query_region(PAGE_SIZE as u64)?;
         assert_eq!(region.base_address, PAGE_SIZE as u64);
         assert_eq!(region.size, PAGE_SIZE as u64);
         assert_eq!(region.attributes, 0x08);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_state_reservation_resize_and_release_are_atomic() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 16) as u64)?;
+        let base = (PAGE_SIZE * 4) as u64;
+
+        memory.reserve_memory_state(base, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
+        let region = memory.query_region(base + 8)?;
+        assert_eq!(region.base_address, base);
+        assert_eq!(region.size, (PAGE_SIZE * 2) as u64);
+        assert_eq!(region.memory_state, MEMORY_STATE_HEAP);
+
+        assert!(matches!(
+            memory.reserve_memory_state(base + PAGE_SIZE as u64, PAGE_SIZE, MEMORY_STATE_SHARED),
+            Err(MemoryError::InvalidMemoryState {
+                expected: MEMORY_STATE_FREE,
+                actual: MEMORY_STATE_HEAP,
+                ..
+            })
+        ));
+
+        memory.resize_memory_state(base, PAGE_SIZE * 2, PAGE_SIZE * 3, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.query_region(base)?.size, (PAGE_SIZE * 3) as u64);
+        memory.resize_memory_state(base, PAGE_SIZE * 3, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.query_region(base)?.size, PAGE_SIZE as u64);
+        memory.release_memory_state(base, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.query_region(base)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn configured_stack_bounds_are_enforced_by_map_memory() -> Result<(), Box<dyn Error>> {
+        let layout = GuestMemoryLayout {
+            process_id: None,
+            heap_region: None,
+            stack_region: Some(MemoryRange {
+                base_address: 0x8000,
+                size: 0x4000,
+            }),
+            alias_region: None,
+        };
+        let mut memory = GuestMemory::try_new_with_layout(0x20_000, layout)?;
+        let source = 0x2000;
+        memory.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        memory.write_u32(source, 0xDEAD_BEEF)?;
+
+        assert!(matches!(
+            memory.map_memory(0x4000, source, PAGE_SIZE),
+            Err(MemoryError::InvalidMemoryState {
+                expected: MEMORY_STATE_STACK,
+                ..
+            })
+        ));
+
+        memory.map_memory(0x8000, source, PAGE_SIZE)?;
+        assert_eq!(
+            memory.query_region(0x8000)?.memory_state,
+            MEMORY_STATE_STACK
+        );
+        memory.unmap_memory(0x8000, source, PAGE_SIZE)?;
+        assert_eq!(memory.query_region(0x8000)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_alias_region_uses_the_firmware_alias_memory_state() -> Result<(), Box<dyn Error>> {
+        let layout = GuestMemoryLayout {
+            process_id: None,
+            heap_region: None,
+            stack_region: None,
+            alias_region: Some(MemoryRange {
+                base_address: 0x8000,
+                size: 0x4000,
+            }),
+        };
+        let mut memory = GuestMemory::try_new_with_layout(0x20_000, layout)?;
+        memory.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        memory.write_u32(0x2000, 0xABCD_EF01)?;
+        memory.map_memory(0x8000, 0x2000, PAGE_SIZE)?;
+        let mapped = memory.query_region(0x8000)?;
+        assert_eq!(mapped.memory_state, MEMORY_STATE_ALIAS);
+        assert_eq!(mapped.memory_state & 0xFF, 0x07);
+        memory.unmap_memory(0x8000, 0x2000, PAGE_SIZE)?;
+        assert_eq!(memory.query_region(0x8000)?.memory_state, MEMORY_STATE_FREE);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_and_transfer_mapping_regions_report_distinct_horizon_states()
+    -> Result<(), Box<dyn Error>> {
+        let permissions = MemoryPermissions::from_bits(3)
+            .ok_or_else(|| std::io::Error::other("invalid test permissions"))?;
+        let shared = SharedMemory::try_new(PAGE_SIZE, permissions, permissions)?;
+        let mut shared_space = GuestMemory::try_new(0x10_000)?;
+        shared_space.map_shared_memory(0x4000, &shared, permissions)?;
+        assert_eq!(
+            shared_space.query_region(0x4000)?.memory_state,
+            MEMORY_STATE_SHARED
+        );
+        shared_space.unmap_shared_memory(0x4000, &shared)?;
+        assert_eq!(
+            shared_space.query_region(0x4000)?.memory_state,
+            MEMORY_STATE_FREE
+        );
+
+        let mut owner = GuestMemory::try_new(0x10_000)?;
+        let mut receiver = GuestMemory::try_new(0x10_000)?;
+        owner.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        owner.write_u32(0x2000, 0x1234_5678)?;
+        let transfer = owner.create_transfer_memory(0x2000, PAGE_SIZE, MemoryPermissions::READ)?;
+        receiver.map_transfer_memory(0x6000, &transfer, PAGE_SIZE, MemoryPermissions::READ)?;
+        assert_eq!(
+            receiver.query_region(0x6000)?.memory_state,
+            super::MEMORY_STATE_SHARED_TRANSFERRED
+        );
+        receiver.unmap_transfer_memory(0x6000, &transfer, PAGE_SIZE)?;
+        assert_eq!(
+            receiver.query_region(0x6000)?.memory_state,
+            MEMORY_STATE_FREE
+        );
+        owner.release_transfer_memory(&transfer)?;
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_or_shrinking_heap_state_reclaims_backing_pages() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new((PAGE_SIZE * 16) as u64)?;
+        let base = (PAGE_SIZE * 4) as u64;
+        memory.reserve_memory_state(base, PAGE_SIZE * 2, MEMORY_STATE_HEAP)?;
+        memory.write_u32(base, 0x1122_3344)?;
+        memory.write_u32(base + PAGE_SIZE as u64, 0xAABB_CCDD)?;
+        assert_eq!(memory.resident_pages(), 2);
+
+        memory.resize_memory_state(base, PAGE_SIZE * 2, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.resident_pages(), 1);
+        assert_eq!(memory.read_u32(base + PAGE_SIZE as u64)?, 0);
+        assert_eq!(
+            memory.query_region(base + PAGE_SIZE as u64)?.memory_state,
+            MEMORY_STATE_FREE
+        );
+
+        memory.release_memory_state(base, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert_eq!(memory.resident_pages(), 0);
+        assert_eq!(memory.read_u32(base)?, 0);
+        assert_eq!(
+            memory.query_region(base)?.permissions,
+            MemoryPermissions::ALL
+        );
+        assert_eq!(memory.query_region(base)?.attributes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reservation_rejects_stale_backing_in_a_free_region() -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x2000;
+        memory.write_u32(address, 0xDEAD_BEEF)?;
+        assert!(matches!(
+            memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP),
+            Err(MemoryError::MappingConflict { .. })
+        ));
+        assert_eq!(
+            memory.query_region(address)?.memory_state,
+            MEMORY_STATE_FREE
+        );
+        assert_eq!(memory.read_u32(address)?, 0xDEAD_BEEF);
+        Ok(())
+    }
+
+    #[test]
+    fn set_memory_permission_honours_allowed_modes_and_locked_attributes()
+    -> Result<(), Box<dyn Error>> {
+        let mut memory = GuestMemory::try_new(0x10_000)?;
+        let address = 0x2000;
+        memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
+        assert!(matches!(
+            memory.set_permissions_horizon(address, PAGE_SIZE, MemoryPermissions::WRITE),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        assert!(matches!(
+            memory.set_permissions_horizon(address, PAGE_SIZE, MemoryPermissions::ALL),
+            Err(MemoryError::InvalidPermission { .. })
+        ));
+        memory.set_attributes(address, PAGE_SIZE, 0x18, 0x18)?;
+        assert!(matches!(
+            memory.set_permissions_horizon(address, PAGE_SIZE, MemoryPermissions::READ),
+            Err(MemoryError::InvalidMemoryState { .. })
+        ));
         Ok(())
     }
 
@@ -1895,6 +2821,7 @@ mod tests {
     {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
+        memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(address, 0x1234_5678)?;
         assert!(matches!(
             memory.create_transfer_memory(address, PAGE_SIZE, MemoryPermissions::WRITE),
@@ -1915,6 +2842,7 @@ mod tests {
         let mut receiver = GuestMemory::try_new(0x10_000)?;
         let source = 0x2000;
         let destination = 0x6000;
+        owner.reserve_memory_state(source, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         owner.write_u32(source, 0xCAFE_BABE)?;
         let transfer = owner.create_transfer_memory(source, PAGE_SIZE, read_only)?;
 
@@ -1953,6 +2881,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let read_only = MemoryPermissions::READ;
         let mut owner = GuestMemory::try_new(0x10_000)?;
+        owner.reserve_memory_state(0x2000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         owner.write_u32(0x2000, 0x1234_5678)?;
         let transfer = owner.create_transfer_memory(0x2000, PAGE_SIZE, read_only)?;
         {
@@ -1969,6 +2898,7 @@ mod tests {
     fn transfer_memory_retains_existing_backing_and_checks_rights() -> Result<(), Box<dyn Error>> {
         let mut memory = GuestMemory::try_new(0x10_000)?;
         let address = 0x2000;
+        memory.reserve_memory_state(address, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         memory.write_u32(address, 0xAABB_CCDD)?;
         memory.set_permissions(address, PAGE_SIZE, MemoryPermissions::READ)?;
         let transfer =
@@ -1993,6 +2923,7 @@ mod tests {
             memory.write_u8(address, 0x55),
             Err(MemoryError::PermissionDenied { .. })
         ));
+        memory.reserve_memory_state(0x4000, PAGE_SIZE, MEMORY_STATE_HEAP)?;
         assert!(matches!(
             memory.create_transfer_memory(0x4000, PAGE_SIZE, MemoryPermissions::READ),
             Err(MemoryError::UnbackedPage { .. })
