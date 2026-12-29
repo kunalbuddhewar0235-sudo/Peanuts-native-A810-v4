@@ -4782,13 +4782,14 @@ impl Kernel {
                 self.pending_async_ipc_responses
                     .try_reserve(1)
                     .map_err(|_| KernelError::AllocationFailed)?;
-                self.pending_async_ipc_responses.push(PendingAsyncIpcResponse {
-                    client_process_id: self.current_process_id,
-                    message_address: client_buffer_address,
-                    message: response,
-                    buffer_writes: Vec::new(),
-                    event_handle: event,
-                });
+                self.pending_async_ipc_responses
+                    .push(PendingAsyncIpcResponse {
+                        client_process_id: self.current_process_id,
+                        message_address: client_buffer_address,
+                        message: response,
+                        buffer_writes: Vec::new(),
+                        event_handle: event,
+                    });
                 self.signal_event_internal(event)?;
             }
             cpu.set_register(0, u64::from(RESULT_SUCCESS))?;
@@ -11357,10 +11358,7 @@ mod hipc_transport_tests {
         let hipc = super::ipc::HipcMessage::parse(&response)?;
         assert_eq!(hipc.message_type, 1);
         assert_eq!(&hipc.raw_data[0..4], b"SFCO");
-        assert_eq!(
-            u32::from_le_bytes(hipc.raw_data[16..20].try_into()?),
-            1
-        );
+        assert_eq!(u32::from_le_bytes(hipc.raw_data[16..20].try_into()?), 1);
         kernel.set_current_process(server_process)?;
         assert!(kernel.domain_object_exists(server_session, 1));
         assert_eq!(kernel.convert_session_to_domain(server_session)?, 1);
