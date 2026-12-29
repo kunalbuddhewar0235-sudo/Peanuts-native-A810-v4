@@ -5288,11 +5288,7 @@ impl Kernel {
         server_handle: u32,
         object_id: u32,
     ) -> Result<(), KernelError> {
-        self.release_domain_object_for_process(
-            self.current_process_id,
-            server_handle,
-            object_id,
-        )
+        self.release_domain_object_for_process(self.current_process_id, server_handle, object_id)
     }
 
     fn release_domain_object_for_process(
@@ -5344,7 +5340,6 @@ impl Kernel {
         message[32..48].copy_from_slice(&ipc::encode_cmif_reply_header(1, RESULT_SUCCESS, 0));
         Ok(message)
     }
-
 
     /// Returns whether an object ID is live in a session owned by the caller.
     pub fn domain_object_exists(&self, server_handle: u32, object_id: u32) -> bool {
